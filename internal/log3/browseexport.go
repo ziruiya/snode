@@ -466,17 +466,7 @@ func (e *BrowseExporter) candidateHours() ([]int64, map[int64][]Row, error) {
 		return nil, nil, err
 	}
 	applyBrowseOffsets(e.ring.Dir(), rows)
-	byHour := make(map[int64][]Row)
-	for _, row := range rows {
-		hourTime, perr := time.Parse(time.RFC3339, row.WindowStartUTC)
-		if perr != nil {
-			continue
-		}
-		hour := hourTime.Unix()
-		if hour+3600 <= sealed.Unix() {
-			byHour[hour] = append(byHour[hour], row)
-		}
-	}
+	byHour := groupBrowseRowsByHour(rows, sealed)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	candidates := make(map[int64]bool)
@@ -511,6 +501,31 @@ func (e *BrowseExporter) candidateHours() ([]int64, map[int64][]Row, error) {
 	}
 	sort.Slice(hours, func(i, j int) bool { return hours[i] < hours[j] })
 	return hours, byHour, nil
+}
+
+// groupBrowseRowsByHour buckets ring rows by their window hour,
+// keeping only hours that are fully sealed. A row whose
+// WindowStartUTC does not parse cannot be attributed to any hour;
+// it used to be skipped silently (F-N-19-01), so its hour could be
+// swept up as an empty hour, exported and marked exported with the
+// row's data lost and no trace anywhere. The skip is now logged
+// with the row's identifying fields, matching the visibility rule
+// for lost browse data (NU-6 M-3425/M-3443).
+func groupBrowseRowsByHour(rows []Row, sealed time.Time) map[int64][]Row {
+	byHour := make(map[int64][]Row)
+	for _, row := range rows {
+		hourTime, perr := time.Parse(time.RFC3339, row.WindowStartUTC)
+		if perr != nil {
+			nlog.Core().Warn("browse exporter dropped ring row with unparseable window start; row is excluded from export",
+				"window_start_utc", row.WindowStartUTC, "user_id", row.UserID, "error", perr.Error())
+			continue
+		}
+		hour := hourTime.Unix()
+		if hour+3600 <= sealed.Unix() {
+			byHour[hour] = append(byHour[hour], row)
+		}
+	}
+	return byHour
 }
 
 // RunOnce exports every pending sealed hour, handling repair

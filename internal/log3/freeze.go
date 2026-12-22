@@ -204,6 +204,13 @@ func (c *FreezeClient) ReleaseExpired() {
 	}
 }
 
+// authURL builds the request URL with only the non-secret routing
+// identifiers (machine_id, node_id) in the query. The machine token
+// used to be a query parameter too (F-N-19-10): every FreezeClient
+// request (command polls, slice uploads, acks) carried the
+// credential in the URL, where it lands in panel and proxy access
+// logs and other URL records. The token now travels in the
+// Authorization header instead (see doRaw).
 func (c *FreezeClient) authURL(path string) string {
 	u, err := url.Parse(c.baseURL + path)
 	if err != nil {
@@ -211,7 +218,6 @@ func (c *FreezeClient) authURL(path string) string {
 	}
 	q := u.Query()
 	q.Set("machine_id", strconv.Itoa(c.machineID))
-	q.Set("token", c.token)
 	q.Set("node_id", strconv.Itoa(c.nodeID))
 	u.RawQuery = q.Encode()
 	return u.String()
@@ -244,6 +250,9 @@ func (c *FreezeClient) doRaw(ctx context.Context, method, path string, body []by
 		return 0, err
 	}
 	httpua.Apply(req)
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
 	if hasBody {
 		req.Header.Set("Content-Type", "application/json")
 	}
