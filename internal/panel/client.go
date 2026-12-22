@@ -89,7 +89,11 @@ func (c *Client) ResetConfigETag() {
 
 // Handshake calls the new v2 API to get WS config + initial data in one shot.
 func (c *Client) Handshake() (*HandshakeResponse, error) {
-	resp, err := c.doRequest("POST", "/api/v2/server/handshake", nil, "")
+	return c.HandshakeContext(context.Background())
+}
+
+func (c *Client) HandshakeContext(ctx context.Context) (*HandshakeResponse, error) {
+	resp, err := c.doRequestContext(ctx, "POST", "/api/v2/server/handshake", nil, "")
 	if err != nil {
 		return nil, fmt.Errorf("handshake: %w", err)
 	}
@@ -256,15 +260,27 @@ func (c *Client) GetConfig(stage ...*string) (*NodeConfig, error) {
 	return c.FetchConfig(false, stage...)
 }
 
+func (c *Client) GetConfigContext(ctx context.Context, stage ...*string) (*NodeConfig, error) {
+	return c.FetchConfigContext(ctx, false, stage...)
+}
+
+func (c *Client) FetchConfigContext(ctx context.Context, full bool, stage ...*string) (*NodeConfig, error) {
+	return c.fetchConfig(ctx, full, stage...)
+}
+
 // FetchConfig can bypass the committed validator for an unconditional request.
 func (c *Client) FetchConfig(full bool, stage ...*string) (*NodeConfig, error) {
+	return c.fetchConfig(context.Background(), full, stage...)
+}
+
+func (c *Client) fetchConfig(ctx context.Context, full bool, stage ...*string) (*NodeConfig, error) {
 	var etag string
 	if !full {
 		c.etagMu.Lock()
 		etag = c.configETag
 		c.etagMu.Unlock()
 	}
-	resp, err := c.doRequest("GET", c.configPath(), nil, etag)
+	resp, err := c.doRequestContext(ctx, "GET", c.configPath(), nil, etag)
 	if err != nil {
 		return nil, fmt.Errorf("get config: %w", err)
 	}
@@ -321,15 +337,27 @@ func (c *Client) GetUsersWithRevision(revision **uint64, stage ...*string) ([]Us
 	return c.FetchUsers(false, revision, stage...)
 }
 
+func (c *Client) GetUsersWithRevisionContext(ctx context.Context, revision **uint64, stage ...*string) ([]User, error) {
+	return c.FetchUsersContext(ctx, false, revision, stage...)
+}
+
+func (c *Client) FetchUsersContext(ctx context.Context, full bool, revision **uint64, stage ...*string) ([]User, error) {
+	return c.fetchUsers(ctx, full, revision, stage...)
+}
+
 // FetchUsers can bypass the committed validator for an unconditional request.
 func (c *Client) FetchUsers(full bool, revision **uint64, stage ...*string) ([]User, error) {
+	return c.fetchUsers(context.Background(), full, revision, stage...)
+}
+
+func (c *Client) fetchUsers(ctx context.Context, full bool, revision **uint64, stage ...*string) ([]User, error) {
 	var etag string
 	if !full {
 		c.etagMu.Lock()
 		etag = c.userETag
 		c.etagMu.Unlock()
 	}
-	resp, err := c.doRequest("GET", c.userPath(), nil, etag)
+	resp, err := c.doRequestContext(ctx, "GET", c.userPath(), nil, etag)
 	if err != nil {
 		return nil, fmt.Errorf("get users: %w", err)
 	}

@@ -54,8 +54,17 @@ func (p *MachinePanelControlPlane) Initial(
 	// In machine mode the orchestrator handles the shared WS handshake, but each
 	// node service still needs one initial REST snapshot so newly discovered nodes
 	// can start immediately instead of waiting for a subsequent WS full-sync.
-	hs, err := p.client.Handshake()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return Bootstrap{}, err
+	}
+	hs, err := p.client.HandshakeContext(ctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			return Bootstrap{}, ctx.Err()
+		}
 		nlog.Core().Debug("machine node handshake skipped, using REST", "error", err)
 	}
 
@@ -65,14 +74,20 @@ func (p *MachinePanelControlPlane) Initial(
 		bootstrap.PullInterval = hs.Settings.PullInterval
 	}
 
-	configSnapshot, err := p.client.GetConfig()
+	if err := ctx.Err(); err != nil {
+		return Bootstrap{}, err
+	}
+	configSnapshot, err := p.client.GetConfigContext(ctx)
 	if err != nil {
 		return Bootstrap{}, fmt.Errorf("machine initial config: %w", err)
 	}
 	if configSnapshot == nil {
 		return Bootstrap{}, fmt.Errorf("machine initial config is nil")
 	}
-	users, err := p.client.GetUsersWithRevision(&bootstrap.UserRevision)
+	if err := ctx.Err(); err != nil {
+		return Bootstrap{}, err
+	}
+	users, err := p.client.GetUsersWithRevisionContext(ctx, &bootstrap.UserRevision)
 	if err != nil {
 		return Bootstrap{}, fmt.Errorf("machine initial users: %w", err)
 	}

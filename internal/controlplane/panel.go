@@ -39,9 +39,21 @@ func (p *PanelControlPlane) SupportsReporting() bool     { return true }
 func (p *PanelControlPlane) SupportsDeviceReports() bool { return true }
 
 func (p *PanelControlPlane) Initial(ctx context.Context, metricsFn func() map[string]interface{}, events chan<- Event, statuses chan<- StatusChange) (Bootstrap, error) {
-	hs, err := p.client.Handshake()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return Bootstrap{}, err
+	}
+	hs, err := p.client.HandshakeContext(ctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			return Bootstrap{}, ctx.Err()
+		}
 		return Bootstrap{}, fmt.Errorf("handshake: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return Bootstrap{}, err
 	}
 
 	bootstrap := Bootstrap{PushInterval: hs.Settings.PushInterval, PullInterval: hs.Settings.PullInterval}
@@ -51,15 +63,24 @@ func (p *PanelControlPlane) Initial(ctx context.Context, metricsFn func() map[st
 	}
 
 	nlog.Core().Info("websocket disabled, using REST API")
-	configSnapshot, err := p.client.GetConfig()
+	configSnapshot, err := p.client.GetConfigContext(ctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			return Bootstrap{}, ctx.Err()
+		}
 		return Bootstrap{}, fmt.Errorf("initial config fetch: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return Bootstrap{}, err
 	}
 	if configSnapshot == nil {
 		return Bootstrap{}, fmt.Errorf("initial config is nil")
 	}
-	users, err := p.client.GetUsersWithRevision(&bootstrap.UserRevision)
+	users, err := p.client.GetUsersWithRevisionContext(ctx, &bootstrap.UserRevision)
 	if err != nil {
+		if ctx.Err() != nil {
+			return Bootstrap{}, ctx.Err()
+		}
 		return Bootstrap{}, fmt.Errorf("initial user fetch: %w", err)
 	}
 	bootstrap.Config, err = model.NodeSpecFromPanelValidated(configSnapshot, p.kcfg)
@@ -189,10 +210,7 @@ func (p *PanelControlPlane) newPushClient(metricsFn func() map[string]interface{
 			}
 		},
 		func(status panel.WSStatusChange) {
-			select {
-			case statuses <- StatusChange{Connected: status.Connected}:
-			default:
-			}
+			push.forwardStatus(statuses, status)
 		},
 		metricsFn,
 	)
@@ -215,6 +233,19 @@ func TranslateWSEvent(event panel.WSEvent, kcfg config.KernelConfig) (Event, err
 		translated.DeltaUsers = model.UserSpecsFromPanel(event.DeltaUsers)
 	}
 	return translated, nil
+}
+
+// forwardStatus delivers a WS status change without blocking. If the
+// channel is full the change (possibly a disconnect notice) is flagged
+// via dropped, so the service loop's drop check schedules a REST resync
+// instead of believing the WS is still in its last reported state.
+func (p *panelPushClient) forwardStatus(statuses chan<- StatusChange, status panel.WSStatusChange) {
+	select {
+	case statuses <- StatusChange{Connected: status.Connected}:
+	default:
+		nlog.Core().Warn("ws status channel full, dropping status change", "connected", status.Connected)
+		p.dropped.Store(true)
+	}
 }
 
 func (p *panelPushClient) Run(ctx context.Context) { p.inner.Run(ctx) }

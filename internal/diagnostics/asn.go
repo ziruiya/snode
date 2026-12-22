@@ -125,10 +125,19 @@ func LoadASNTable(path string) (*ASNTable, error) {
 // rejectDuplicateJSONKeys walks the JSON token stream and fails when any
 // single object repeats a key. encoding/json silently keeps the last
 // value, which would let a duplicated group or range shadow the first.
+// maxJSONNestingDepth bounds rejectDuplicateJSONKeys recursion. The
+// table format nests at most a handful of levels; anything deeper is
+// hostile or corrupt, and unbounded recursion on a byte-capped but
+// deeply nested document would exhaust the goroutine stack.
+const maxJSONNestingDepth = 128
+
 func rejectDuplicateJSONKeys(data []byte) error {
 	decoder := json.NewDecoder(bytes.NewReader(data))
-	var walk func() error
-	walk = func() error {
+	var walk func(depth int) error
+	walk = func(depth int) error {
+		if depth > maxJSONNestingDepth {
+			return errors.New("diagnostic ASN table exceeds maximum JSON nesting depth")
+		}
 		token, err := decoder.Token()
 		if err != nil {
 			return errors.New("invalid diagnostic ASN table")
@@ -151,7 +160,7 @@ func rejectDuplicateJSONKeys(data []byte) error {
 						return fmt.Errorf("duplicate key %q in diagnostic ASN table", key)
 					}
 					seen[key] = true
-					if err := walk(); err != nil {
+					if err := walk(depth + 1); err != nil {
 						return err
 					}
 				}
@@ -160,7 +169,7 @@ func rejectDuplicateJSONKeys(data []byte) error {
 				}
 			case '[':
 				for decoder.More() {
-					if err := walk(); err != nil {
+					if err := walk(depth + 1); err != nil {
 						return err
 					}
 				}
@@ -171,7 +180,7 @@ func rejectDuplicateJSONKeys(data []byte) error {
 		}
 		return nil
 	}
-	if err := walk(); err != nil {
+	if err := walk(0); err != nil {
 		return err
 	}
 	return nil

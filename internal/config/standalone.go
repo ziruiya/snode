@@ -1,6 +1,9 @@
 package config
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 // StandaloneConfig describes a locally-managed node that runs without panel
 // handshake, polling, reporting, or WebSocket sync.
@@ -107,6 +110,40 @@ func (c *Config) IsStandalone() bool {
 	return c.Standalone != nil && c.Standalone.Enabled
 }
 
+// protocolRequiresUUID reports whether the protocol consumes the user
+// credential as a UUID (vmess/vless id, tuic uuid). Other protocols
+// (shadowsocks, trojan, hysteria, anytls, naive, mieru, socks, http)
+// consume it as a password/auth string, where any non-empty value is
+// legitimate and a UUID-format requirement would reject valid configs.
+func protocolRequiresUUID(protocol string) bool {
+	switch strings.ToLower(protocol) {
+	case "vmess", "vless", "tuic":
+		return true
+	}
+	return false
+}
+
+// isValidUUIDFormat checks the canonical 8-4-4-4-12 hex UUID form.
+func isValidUUIDFormat(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		default:
+			if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (c *Config) validateStandalone() error {
 	if c.Standalone == nil {
 		return fmt.Errorf("standalone config is required when standalone mode is enabled")
@@ -137,6 +174,9 @@ func (c *Config) validateStandalone() error {
 		}
 		if user.UUID == "" {
 			return fmt.Errorf("standalone.users[%d].uuid is required", i)
+		}
+		if protocolRequiresUUID(node.Protocol) && !isValidUUIDFormat(user.UUID) {
+			return fmt.Errorf("standalone.users[%d].uuid must be a valid UUID for protocol %q", i, node.Protocol)
 		}
 		if _, exists := ids[user.ID]; exists {
 			return fmt.Errorf("standalone.users[%d].id duplicates %d", i, user.ID)

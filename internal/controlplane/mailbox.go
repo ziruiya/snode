@@ -85,8 +85,19 @@ func (m *NodeMailbox) SyncBaseline(users []model.UserSpec, config *model.NodeSpe
 			m.hasFullUserState = true
 		}
 	}
-	if config != nil && !m.dirtyConfig {
-		m.config = cloneNodeSpec(config)
+	if config != nil {
+		if m.dirtyConfig {
+			// Mirror the users branch: a pending WS config may be
+			// newer than this REST snapshot, so keep it — but a
+			// reconcile must follow the drain so the two sources
+			// are re-ordered by a fresh authoritative snapshot.
+			if !m.needsReconcile {
+				m.needsReconcile = true
+				changed = true
+			}
+		} else {
+			m.config = cloneNodeSpec(config)
+		}
 	}
 	m.mu.Unlock()
 
@@ -111,6 +122,7 @@ func (m *NodeMailbox) Apply(event Event) {
 		event.Config = cloneNodeSpec(event.Config)
 		event.Users = cloneUsers(event.Users)
 		event.DeltaUsers = cloneUsers(event.DeltaUsers)
+		event.DeviceUsers = cloneDeviceUsers(event.DeviceUsers)
 		m.events = append(m.events, event)
 		changed = true
 	case event.Type == EventSyncConfig:
@@ -134,6 +146,12 @@ func (m *NodeMailbox) Apply(event Event) {
 		}
 	case event.Type == EventSyncUserDelta:
 		// Legacy deltas carry no base revision, even with a full local baseline.
+		m.needsReconcile = true
+		changed = true
+	default:
+		// Unknown event types must not be silently dropped: the local
+		// state may be stale, so request a reconcile and wake the
+		// service loop instead of running on old config/users forever.
 		m.needsReconcile = true
 		changed = true
 	}
@@ -188,20 +206,37 @@ func cloneNodeSpec(spec *model.NodeSpec) *model.NodeSpec {
 	if spec.NetworkSettings != nil {
 		clone.NetworkSettings = make(map[string]interface{}, len(spec.NetworkSettings))
 		for k, v := range spec.NetworkSettings {
-			clone.NetworkSettings[k] = v
+			clone.NetworkSettings[k] = cloneAnyValue(v)
 		}
 	}
 	if spec.TLSSettings != nil {
 		clone.TLSSettings = make(map[string]interface{}, len(spec.TLSSettings))
 		for k, v := range spec.TLSSettings {
-			clone.TLSSettings[k] = v
+			clone.TLSSettings[k] = cloneAnyValue(v)
 		}
 	}
 	if spec.Routes != nil {
-		clone.Routes = append([]model.RouteRule(nil), spec.Routes...)
+		clone.Routes = make([]model.RouteRule, len(spec.Routes))
+		for i, route := range spec.Routes {
+			copied := route
+			if route.Match != nil {
+				copied.Match = append([]string(nil), route.Match...)
+			}
+			clone.Routes[i] = copied
+		}
 	}
 	if spec.CustomOutbounds != nil {
-		clone.CustomOutbounds = append([]model.OutboundConfig(nil), spec.CustomOutbounds...)
+		clone.CustomOutbounds = make([]model.OutboundConfig, len(spec.CustomOutbounds))
+		for i, outbound := range spec.CustomOutbounds {
+			copied := outbound
+			if outbound.Settings != nil {
+				copied.Settings = make(map[string]any, len(outbound.Settings))
+				for k, v := range outbound.Settings {
+					copied.Settings[k] = cloneAnyValue(v)
+				}
+			}
+			clone.CustomOutbounds[i] = copied
+		}
 	}
 	if spec.CustomRoutes != nil {
 		clone.CustomRoutes = make([]map[string]any, len(spec.CustomRoutes))
@@ -211,13 +246,24 @@ func cloneNodeSpec(spec *model.NodeSpec) *model.NodeSpec {
 			}
 			copied := make(map[string]any, len(route))
 			for k, v := range route {
-				copied[k] = v
+				copied[k] = cloneAnyValue(v)
 			}
 			clone.CustomRoutes[i] = copied
 		}
 	}
 	if spec.CustomRouteRules != nil {
-		clone.CustomRouteRules = append([]model.CustomRouteRule(nil), spec.CustomRouteRules...)
+		clone.CustomRouteRules = make([]model.CustomRouteRule, len(spec.CustomRouteRules))
+		for i, rule := range spec.CustomRouteRules {
+			copied := rule
+			copied.Match.Domains = append([]string(nil), rule.Match.Domains...)
+			copied.Match.DomainSuffixes = append([]string(nil), rule.Match.DomainSuffixes...)
+			copied.Match.IPCIDRs = append([]string(nil), rule.Match.IPCIDRs...)
+			copied.Match.Ports = append([]string(nil), rule.Match.Ports...)
+			copied.Match.Networks = append([]string(nil), rule.Match.Networks...)
+			copied.Match.SourceCIDRs = append([]string(nil), rule.Match.SourceCIDRs...)
+			copied.Match.SourcePorts = append([]string(nil), rule.Match.SourcePorts...)
+			clone.CustomRouteRules[i] = copied
+		}
 	}
 	if spec.CertConfig != nil {
 		certCopy := *spec.CertConfig
@@ -238,6 +284,30 @@ func cloneNodeSpec(spec *model.NodeSpec) *model.NodeSpec {
 		clone.Multiplex = &muxCopy
 	}
 	return &clone
+}
+
+// cloneAnyValue deep-copies JSON-shaped values (nested maps and
+// slices) so a cloned NodeSpec shares no mutable backing storage with
+// the original. Scalars are returned as-is.
+func cloneAnyValue(v any) any {
+	switch value := v.(type) {
+	case map[string]any:
+		copied := make(map[string]any, len(value))
+		for k, elem := range value {
+			copied[k] = cloneAnyValue(elem)
+		}
+		return copied
+	case []any:
+		copied := make([]any, len(value))
+		for i, elem := range value {
+			copied[i] = cloneAnyValue(elem)
+		}
+		return copied
+	case []string:
+		return append([]string(nil), value...)
+	default:
+		return v
+	}
 }
 
 func cloneUsers(users []model.UserSpec) []model.UserSpec {
