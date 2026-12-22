@@ -969,11 +969,17 @@ func (c *Config) ExpandNodes() []*Config {
 		}
 		if nodeCfg.Cert.CertDir == "" {
 			nodeCfg.Cert.CertDir = filepath.Join(nodeCfg.Kernel.ConfigDir, "certs")
-		} else if entry.Cert == nil && nodeCfg.Cert.CertDir == filepath.Join(c.Kernel.ConfigDir, "certs") {
-			// F-N-03-27: the inherited CertDir is only the parent's
-			// default (setDefaultsFrom filled it from the parent's
-			// ConfigDir); re-derive it from this node's own ConfigDir
+		} else if (entry.Cert == nil || entry.Cert.CertDir == "") && nodeCfg.Cert.CertDir == filepath.Join(c.Kernel.ConfigDir, "certs") {
+			// F-N-03-27 / R2-P2-013 R-1: the inherited CertDir is only
+			// the parent's default (setDefaultsFrom filled it from the
+			// parent's ConfigDir). This must also fire when a per-node
+			// cert override exists but does not itself specify CertDir
+			// (a partial override such as Domain-only): after the
+			// field-level merge the merged CertDir is still that global
+			// default, so re-derive it from this node's own ConfigDir
 			// so nodes do not silently share one certificate directory.
+			// A per-node CertDir explicitly set in entry.Cert survives
+			// the merge as a non-default value and is never overridden.
 			nodeCfg.Cert.CertDir = filepath.Join(nodeCfg.Kernel.ConfigDir, "certs")
 		}
 

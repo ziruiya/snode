@@ -187,3 +187,105 @@ func TestR2P2013ValidateStartupLayoutSameInstanceNodeDirConflict(t *testing.T) {
 		t.Fatalf("single node: unexpected error %v", err)
 	}
 }
+
+// R2-P2-013 R-1 (F-N-04-41 rework): regression through the real Load()
+// path. Load runs setDefaultsFrom, which pre-fills the global
+// Cert.CertDir with <config file dir>/certs. A per-node partial cert
+// override (Domain only, no CertDir) must still get its own derived
+// per-node CertDir after the field-level merge — hand-building a Config
+// with an empty global CertDir (as the original merge test does) masks
+// this, because the empty-CertDir branch then derives it anyway.
+func TestR2P2013LoadPartialPerNodeCertDerivesCertDir(t *testing.T) {
+	path := writeTemp(t, `
+panel:
+  url: "https://panel.example.com"
+  token: "tok"
+  node_id: 1
+cert:
+  cert_mode: dns
+  domain: "global.example.com"
+  dns_provider: cloudflare
+nodes:
+  - node_id: 1
+    cert:
+      domain: "node1.example.com"
+  - node_id: 2
+    cert:
+      domain: "node2.example.com"
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	baseDir := filepath.Dir(path)
+	// Precondition: the real Load path must have pre-filled the global
+	// CertDir via setDefaultsFrom — otherwise this test is not covering
+	// the R-1 failure mode.
+	if want := filepath.Join(baseDir, "certs"); cfg.Cert.CertDir != want {
+		t.Fatalf("precondition: global CertDir after Load = %q, want pre-filled %q", cfg.Cert.CertDir, want)
+	}
+	nodes := cfg.ExpandNodes()
+	if len(nodes) != 2 {
+		t.Fatalf("ExpandNodes: got %d nodes, want 2", len(nodes))
+	}
+	for i, wantDomain := range []string{"node1.example.com", "node2.example.com"} {
+		if nodes[i].Cert.Domain != wantDomain {
+			t.Errorf("node %d: Domain = %q, want override %q", nodes[i].Panel.NodeID, nodes[i].Cert.Domain, wantDomain)
+		}
+		if nodes[i].Cert.CertMode != "dns" || nodes[i].Cert.DNSProvider != "cloudflare" {
+			t.Errorf("node %d: inherited cert fields lost: mode=%q provider=%q", nodes[i].Panel.NodeID, nodes[i].Cert.CertMode, nodes[i].Cert.DNSProvider)
+		}
+	}
+	if want := filepath.Join(baseDir, "node-1", "certs"); nodes[0].Cert.CertDir != want {
+		t.Errorf("node 1: CertDir = %q, want per-node derived %q", nodes[0].Cert.CertDir, want)
+	}
+	if want := filepath.Join(baseDir, "node-2", "certs"); nodes[1].Cert.CertDir != want {
+		t.Errorf("node 2: CertDir = %q, want per-node derived %q", nodes[1].Cert.CertDir, want)
+	}
+	if nodes[0].Cert.CertDir == nodes[1].Cert.CertDir {
+		t.Errorf("nodes share CertDir %q, want distinct per-node dirs", nodes[0].Cert.CertDir)
+	}
+	// The expanded layout must not be rejected as a cert_dir conflict
+	// (F-N-04-45 registration must not false-positive on this shape).
+	if err := ValidateStartupLayout([]*Config{cfg}); err != nil {
+		t.Fatalf("ValidateStartupLayout: unexpected conflict for Load-derived nodes: %v", err)
+	}
+}
+
+// R2-P2-013 R-1: a per-node CertDir explicitly set in the YAML must not
+// be overridden by the per-node derivation, again through real Load().
+func TestR2P2013LoadExplicitPerNodeCertDirNotOverridden(t *testing.T) {
+	path := writeTemp(t, `
+panel:
+  url: "https://panel.example.com"
+  token: "tok"
+  node_id: 1
+cert:
+  cert_mode: dns
+  domain: "global.example.com"
+  dns_provider: cloudflare
+nodes:
+  - node_id: 1
+    cert:
+      domain: "node1.example.com"
+      cert_dir: "/srv/explicit-node-certs"
+  - node_id: 2
+    cert:
+      domain: "node2.example.com"
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	nodes := cfg.ExpandNodes()
+	if len(nodes) != 2 {
+		t.Fatalf("ExpandNodes: got %d nodes, want 2", len(nodes))
+	}
+	if nodes[0].Cert.CertDir != "/srv/explicit-node-certs" {
+		t.Errorf("node 1: explicit CertDir overridden: got %q, want %q", nodes[0].Cert.CertDir, "/srv/explicit-node-certs")
+	}
+	baseDir := filepath.Dir(path)
+	if want := filepath.Join(baseDir, "node-2", "certs"); nodes[1].Cert.CertDir != want {
+		t.Errorf("node 2: CertDir = %q, want per-node derived %q", nodes[1].Cert.CertDir, want)
+	}
+}
