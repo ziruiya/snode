@@ -737,8 +737,23 @@ func buildRoutingWithBlockTag(rules []model.RouteRule, customRouteRules []model.
 		xrayRules = append(xrayRules, compilePanelRouteRule(rule)...)
 	}
 
+	// F-N-16-22: domainStrategy is IPIfNonMatch, not AsIs. With
+	// AsIs the router never resolves domain targets, so the
+	// ip-only private-range block above could never match a
+	// domain that resolves to a private/loopback address, and
+	// the freedom outbound resolved it straight into the
+	// internal network (SSRF guard bypass). IPIfNonMatch keeps
+	// the first pass identical to AsIs — every existing domain
+	// rule decides exactly as before — and only when NO rule
+	// matches the domain as-is does Xray resolve it and re-run
+	// the whole rule list against the resolved IPs, where the
+	// private-range block (emitted ahead of all panel rules)
+	// catches private resolutions. IPOnDemand was rejected: it
+	// would force a DNS lookup at the first ip rule for EVERY
+	// domain target and change first-pass domain-rule
+	// behaviour for all traffic, not just unmatched domains.
 	return M{
-		"domainStrategy": "AsIs",
+		"domainStrategy": "IPIfNonMatch",
 		"rules":          xrayRules,
 	}
 }
