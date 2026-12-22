@@ -3,8 +3,10 @@ package cert
 import (
 	"context"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -56,9 +58,12 @@ type Manager struct {
 	// Atomic so the ACME renewal goroutine can swap without racing readers.
 	mat atomic.Pointer[certMaterial]
 
-	magic            *certmagic.Config
-	renewalVersion   atomic.Uint64
-	confirmedRenewal uint64 // accessed by the service loop
+	magic          *certmagic.Config
+	renewalVersion atomic.Uint64
+	// F-N-03-17: atomic like renewalVersion — PendingRenewal is called
+	// from the service loop while ConfirmRenewal runs on the renewal
+	// path; a plain uint64 here was a data race.
+	confirmedRenewal atomic.Uint64
 	acmeStarted      bool
 	acmeFingerprint  string
 	acmeCancel       context.CancelFunc
@@ -104,9 +109,28 @@ func (m *Manager) persistPEM(cert, key []byte) {
 }
 
 // atomicWriteFile writes data to a temp file and renames, preventing partial reads.
+// F-N-03-16: the temp name is unique per call (os.CreateTemp, O_EXCL) —
+// the old fixed path+".tmp" let concurrent persistPEM calls trample each
+// other, followed a pre-planted symlink, and kept a pre-existing tmp
+// file's wider permissions, so key.pem could land redirected or with a
+// mode wider than 0600. The mode is pinned with Chmod before the rename
+// swaps the temp file into place.
 func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, perm); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if err := f.Chmod(perm); err != nil {
+		f.Close()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)
@@ -277,7 +301,7 @@ func (m *Manager) HasCert() bool {
 // PendingRenewal peeks at the newest renewal without consuming it.
 func (m *Manager) PendingRenewal() uint64 {
 	version := m.renewalVersion.Load()
-	if version <= m.confirmedRenewal {
+	if version <= m.confirmedRenewal.Load() {
 		return 0
 	}
 	return version
@@ -285,8 +309,14 @@ func (m *Manager) PendingRenewal() uint64 {
 
 // ConfirmRenewal acknowledges only the version observed before applying PEM.
 func (m *Manager) ConfirmRenewal(version uint64) {
-	if version > m.confirmedRenewal {
-		m.confirmedRenewal = version
+	for {
+		cur := m.confirmedRenewal.Load()
+		if version <= cur {
+			return
+		}
+		if m.confirmedRenewal.CompareAndSwap(cur, version) {
+			return
+		}
 	}
 }
 
@@ -486,6 +516,17 @@ func (m *Manager) startACME(ctx context.Context, dnsSolver *certmagic.DNS01Solve
 			if issuerKey == "" {
 				return nil
 			}
+			// F-N-03-18: serialise against Reconfigure, which mutates
+			// m.cfg under m.mu. The reload chain below
+			// (loadPEMFromStorage -> storePEM -> persistPEM) reads
+			// m.cfg.CertDir, so it must run under the same lock the
+			// F-N-02-7 comment already claimed for this path. The lock
+			// is taken only after the renewal checks above: certmagic
+			// also fires this callback synchronously for non-renewal
+			// events while Reconfigure may hold m.mu, and those events
+			// return before this point.
+			m.mu.Lock()
+			defer m.mu.Unlock()
 			// F-N-02-15: a failed reload previously left the old PEM in
 			// memory until expiry with no retry. Retry a few times and
 			// surface the failure instead of swallowing it.
@@ -619,8 +660,44 @@ func validatePersistedCertLifetime(certPEM []byte, now time.Time) error {
 }
 
 func validateKeyPair(certPEM, keyPEM []byte) error {
-	if _, err := tls.X509KeyPair(certPEM, keyPEM); err != nil {
+	pair, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
 		return err
+	}
+	// F-N-03-19: X509KeyPair only proves cert and key match. Also reject
+	// material that must never be served over TLS: an expired or
+	// not-yet-valid leaf certificate, or a weak key (RSA below 2048
+	// bits, ECDSA below P-256, or an unrecognised key type). The file,
+	// content and storage load paths all gate on this function.
+	if len(pair.Certificate) == 0 {
+		return fmt.Errorf("no certificate in key pair")
+	}
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		return fmt.Errorf("parse leaf certificate: %w", err)
+	}
+	now := time.Now()
+	if now.Before(leaf.NotBefore) {
+		return fmt.Errorf("certificate not valid before %s", leaf.NotBefore.Format(time.RFC3339))
+	}
+	if now.After(leaf.NotAfter) {
+		return fmt.Errorf("certificate expired at %s", leaf.NotAfter.Format(time.RFC3339))
+	}
+	switch pub := leaf.PublicKey.(type) {
+	case *rsa.PublicKey:
+		if pub.N.BitLen() < 2048 {
+			return fmt.Errorf("RSA key too weak: %d bits (minimum 2048)", pub.N.BitLen())
+		}
+	case *ecdsa.PublicKey:
+		switch pub.Curve {
+		case elliptic.P256(), elliptic.P384(), elliptic.P521():
+		default:
+			return fmt.Errorf("ECDSA curve too weak (minimum P-256)")
+		}
+	case ed25519.PublicKey:
+		// Ed25519 has a fixed security level; accept.
+	default:
+		return fmt.Errorf("unsupported public key type %T", leaf.PublicKey)
 	}
 	return nil
 }

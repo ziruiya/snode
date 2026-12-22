@@ -4,11 +4,13 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,10 +53,15 @@ func main() {
 		fmt.Fprintf(os.Stderr, "failed to normalize config: %v\n", err)
 		os.Exit(1)
 	}
-	config.InitLogger(instances[0].Log)
+	first, err := firstInstance(instances)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to normalize config: %v\n", err)
+		os.Exit(1)
+	}
+	config.InitLogger(first.Log)
 
 	// Apply runtime memory tuning before anything else allocates.
-	applyRuntimeConfig(instances[0].Runtime)
+	applyRuntimeConfig(first.Runtime)
 
 	if err := config.ValidateStartupLayout(instances); err != nil {
 		nlog.Core().Error("startup layout validation failed", "error", err)
@@ -252,10 +259,15 @@ func runWithReload(instances []*config.Config, configPath string) {
 			cancel()
 			// F-N-01-109: bound the wait — a service that ignores ctx
 			// must not wedge the reload loop forever.
-			select {
-			case <-doneCh:
-			case <-time.After(30 * time.Second):
-				nlog.Core().Warn("timed out waiting for services to stop during reload, proceeding with new generation")
+			// F-N-03-10: on timeout the old generation may still be
+			// running and touching the shared traffic state. Releasing
+			// the generation leases and starting a new generation here
+			// would let two generations own the same state at once, so
+			// exit instead and let the supervisor restart the process
+			// cleanly (mirrors the 15s force-exit on shutdown timeout).
+			if !waitForGenerationStop(doneCh, 30*time.Second) {
+				nlog.Core().Error("timed out waiting for services to stop during reload; exiting to avoid two generations sharing traffic state")
+				os.Exit(2)
 			}
 		case <-doneCh:
 		}
@@ -279,8 +291,13 @@ func runWithReload(instances []*config.Config, configPath string) {
 			return
 		}
 
-		config.InitLogger(newInstances[0].Log)
-		applyRuntimeConfig(newInstances[0].Runtime)
+		firstNew, err := firstInstance(newInstances)
+		if err != nil {
+			nlog.Core().Error("config reload produced no instances, exiting instead of starting an empty generation", "error", err)
+			os.Exit(1)
+		}
+		config.InitLogger(firstNew.Log)
+		applyRuntimeConfig(firstNew.Runtime)
 		instances = newInstances
 		nlog.Core().Info("reload complete, services restarting with new config")
 	}
@@ -333,6 +350,26 @@ func applyRuntimeConfig(rt config.RuntimeConfig) {
 	}
 }
 
+// firstInstance returns instances[0], or an error when the slice is
+// empty (F-N-03-08: indexing an empty slice panics; startup and reload
+// must fail cleanly with an error exit instead).
+func firstInstance(instances []*config.Config) (*config.Config, error) {
+	if len(instances) == 0 {
+		return nil, fmt.Errorf("no instances configured")
+	}
+	return instances[0], nil
+}
+
+// waitForGenerationStop reports whether doneCh closed within timeout.
+func waitForGenerationStop(doneCh <-chan struct{}, timeout time.Duration) bool {
+	select {
+	case <-doneCh:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
+}
+
 // parseMemLimit converts a human-readable size string to bytes.
 // Supported suffixes: B, KiB, MiB, GiB, TiB (case-insensitive).
 func parseMemLimit(s string) (int64, error) {
@@ -352,17 +389,28 @@ func parseMemLimit(s string) (int64, error) {
 		if strings.HasSuffix(upper, strings.ToUpper(sf.suffix)) {
 			numStr := strings.TrimSuffix(upper, strings.ToUpper(sf.suffix))
 			numStr = strings.TrimSpace(numStr)
-			var n int64
-			if _, err := fmt.Sscanf(numStr, "%d", &n); err != nil {
-				return 0, fmt.Errorf("parse number %q: %w", numStr, err)
-			}
-			return n * sf.mult, nil
+			return parseMemBytes(numStr, sf.mult, s)
 		}
 	}
 	// No suffix: treat as raw bytes.
-	var n int64
-	if _, err := fmt.Sscanf(s, "%d", &n); err != nil {
-		return 0, fmt.Errorf("unrecognised size format %q", s)
+	return parseMemBytes(s, 1, s)
+}
+
+// parseMemBytes parses a bare non-negative integer and scales it by mult.
+// F-N-03-11: the previous Sscanf("%d") parse accepted trailing garbage
+// ("12abcMiB") and negatives, and n*mult could wrap negative — a wrapped
+// value passed to debug.SetMemoryLimit would silently drop or distort
+// the memory cap instead of being rejected at startup.
+func parseMemBytes(numStr string, mult int64, orig string) (int64, error) {
+	n, err := strconv.ParseInt(numStr, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("parse memory limit %q: %w", orig, err)
 	}
-	return n, nil
+	if n < 0 {
+		return 0, fmt.Errorf("memory limit must not be negative: %q", orig)
+	}
+	if n > math.MaxInt64/mult {
+		return 0, fmt.Errorf("memory limit %q overflows int64 bytes", orig)
+	}
+	return n * mult, nil
 }

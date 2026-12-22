@@ -22,8 +22,21 @@ func TestMigrateLegacyInstallFilesRename(t *testing.T) {
 	}
 	legacyBin := filepath.Join(base, "xboard-node-bin")
 	legacyUnit := filepath.Join(base, "xboard-node.service")
-	_ = os.WriteFile(legacyBin, []byte("bin"), 0o755)
-	_ = os.WriteFile(legacyUnit, []byte("unit"), 0o644)
+	// F-N-03-06: fixture writes must not discard errors — if the legacy
+	// binary/unit were never created, the post-migration "not exists"
+	// assertions below would pass vacuously without proving migration
+	// moved anything.
+	if err := os.WriteFile(legacyBin, []byte("bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyUnit, []byte("unit"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, fixture := range []string{legacyBin, legacyUnit} {
+		if _, err := os.Stat(fixture); err != nil {
+			t.Fatalf("legacy fixture missing before migration: %s: %v", fixture, err)
+		}
+	}
 	if err := migrateLegacyInstallFilesAt(legacyRoot, newRoot, []string{legacyBin}, legacyUnit,
 		filepath.Join(base, "snode.service"), filepath.Join(base, "snode"), filepath.Join(base, "sctl")); err != nil {
 		t.Fatal(err)
@@ -40,6 +53,10 @@ func TestMigrateLegacyInstallFilesRename(t *testing.T) {
 	if _, err := os.Stat(legacyUnit); !os.IsNotExist(err) {
 		t.Fatalf("legacy unit still exists: %v", err)
 	}
+	// migrateLegacyInstallFilesAt removes the legacy binary/unit files
+	// outright (the new-layout files are installed separately); the
+	// pre-migration existence checks above are what make the removal
+	// assertions meaningful.
 }
 
 // FP-N-27 migration merge: existing new-layout files win, missing
@@ -48,16 +65,29 @@ func TestMigrateLegacyInstallFilesMergeKeepsNew(t *testing.T) {
 	base := t.TempDir()
 	legacyRoot := filepath.Join(base, "xboard-node")
 	newRoot := filepath.Join(base, "snode")
-	_ = os.MkdirAll(legacyRoot, 0o755)
-	_ = os.MkdirAll(newRoot, 0o755)
-	_ = os.WriteFile(filepath.Join(legacyRoot, "config.yml"), []byte("old"), 0o600)
-	_ = os.WriteFile(filepath.Join(newRoot, "config.yml"), []byte("new"), 0o600)
-	_ = os.WriteFile(filepath.Join(legacyRoot, "credentials.env"), []byte("creds"), 0o600)
+	if err := os.MkdirAll(legacyRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(newRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyRoot, "config.yml"), []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(newRoot, "config.yml"), []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyRoot, "credentials.env"), []byte("creds"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := migrateLegacyInstallFilesAt(legacyRoot, newRoot, nil, "", "",
 		filepath.Join(base, "snode"), filepath.Join(base, "sctl")); err != nil {
 		t.Fatal(err)
 	}
-	got, _ := os.ReadFile(filepath.Join(newRoot, "config.yml"))
+	got, err := os.ReadFile(filepath.Join(newRoot, "config.yml"))
+	if err != nil {
+		t.Fatalf("read merged config: %v", err)
+	}
 	if string(got) != "new" {
 		t.Fatalf("new config overwritten: %q", got)
 	}
