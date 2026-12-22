@@ -164,6 +164,11 @@ type ConnTracker struct {
 	uuidMap     map[string]int     // UUID → userID (for lookup in RoutedConnection)
 	connMap     map[string]connRef // connID → live connection
 
+	// gateMu serializes admission: authorization lookup, the device
+	// gate decision, and the source-IP reservation (userStats.addConn)
+	// form one atomic step under this mutex (F-N-14-06/F-N-14-07).
+	gateMu sync.Mutex
+
 	idCounter atomic.Int64
 
 	// speedLimitFunc resolves a user UUID to a *rate.Limiter.
@@ -385,10 +390,7 @@ func (t *ConnTracker) RoutedConnection(
 	uuid := metadata.User
 	sourceIP := metadata.Source.Addr.String()
 
-	t.usersMu.RLock()
-	uid := t.uuidMap[uuid]
-	us := t.users[uid]
-	t.usersMu.RUnlock()
+	uid, us, decision := t.admitConnection(uuid, sourceIP)
 
 	target := metadata.Destination.Addr
 	if !target.IsValid() && len(metadata.DestinationAddresses) > 0 {
@@ -400,27 +402,22 @@ func (t *ConnTracker) RoutedConnection(
 	} else {
 		diagnostic = t.diagnostics.Open(uid, metadata.Source.Addr, target, false, metadata.Destination.Port)
 	}
-	log3Obs := t.registerDestlog(uid, metadata)
 
-	// Device limit gate-keeping
-	if dlf := t.deviceLimitFunc.Load(); dlf != nil {
-		if limit, hasLimit := (*dlf)(uuid); hasLimit {
-			if t.checkDeviceGate(us, uid, sourceIP, limit) {
-				nlog.Core().Info("singbox: device limit gate-keep, rejecting connection",
-					"user_id", uid, "ip", sourceIP, "limit", limit)
-				// Local policy rejection before any outbound setup was
-				// attempted: not a connect error.
-				diagnostic.CloseWithReason(diagnostics.ReasonPolicy)
-				conn.Close()
-				return conn
-			}
+	if decision != admitAllowed {
+		if decision == admitDeviceLimit {
+			nlog.Core().Info("singbox: device limit gate-keep, rejecting connection",
+				"user_id", uid, "ip", sourceIP)
+		} else {
+			nlog.Core().Info("singbox: rejecting connection from unauthorized user",
+				"ip", sourceIP)
 		}
+		// Local policy rejection before any outbound setup was
+		// attempted: not a connect error.
+		diagnostic.CloseWithReason(diagnostics.ReasonPolicy)
+		conn.Close()
+		return conn
 	}
-
-	// Register connection
-	if us != nil {
-		us.addConn(sourceIP)
-	}
+	log3Obs := t.registerDestlog(uid, metadata)
 
 	connID := t.nextID()
 
@@ -451,12 +448,7 @@ func (t *ConnTracker) RoutedPacketConnection(
 	uuid := metadata.User
 	sourceIP := metadata.Source.Addr.String()
 
-	t.usersMu.RLock()
-	uid := t.uuidMap[uuid]
-	us := t.users[uid]
-	t.usersMu.RUnlock()
-
-	conn = t.recordSniffedDNSQuery(uid, metadata, conn)
+	uid, us, decision := t.admitConnection(uuid, sourceIP)
 
 	target := metadata.Destination.Addr
 	if !target.IsValid() && len(metadata.DestinationAddresses) > 0 {
@@ -468,26 +460,24 @@ func (t *ConnTracker) RoutedPacketConnection(
 	} else {
 		diagnostic = t.diagnostics.Open(uid, metadata.Source.Addr, target, true, metadata.Destination.Port)
 	}
-	log3Obs := t.registerDestlog(uid, metadata)
 
-	// Device limit gate-keeping
-	if dlf := t.deviceLimitFunc.Load(); dlf != nil {
-		if limit, hasLimit := (*dlf)(uuid); hasLimit {
-			if t.checkDeviceGate(us, uid, sourceIP, limit) {
-				nlog.Core().Info("singbox: device limit gate-keep, rejecting UDP connection",
-					"user_id", uid, "ip", sourceIP, "limit", limit)
-				// Local policy rejection before any outbound setup was
-				// attempted: not a connect error.
-				diagnostic.CloseWithReason(diagnostics.ReasonPolicy)
-				conn.Close()
-				return conn
-			}
+	if decision != admitAllowed {
+		if decision == admitDeviceLimit {
+			nlog.Core().Info("singbox: device limit gate-keep, rejecting UDP connection",
+				"user_id", uid, "ip", sourceIP)
+		} else {
+			nlog.Core().Info("singbox: rejecting UDP connection from unauthorized user",
+				"ip", sourceIP)
 		}
+		// Local policy rejection before any outbound setup was
+		// attempted: not a connect error.
+		diagnostic.CloseWithReason(diagnostics.ReasonPolicy)
+		conn.Close()
+		return conn
 	}
 
-	if us != nil {
-		us.addConn(sourceIP)
-	}
+	conn = t.recordSniffedDNSQuery(uid, metadata, conn)
+	log3Obs := t.registerDestlog(uid, metadata)
 
 	connID := t.nextID()
 
@@ -507,6 +497,55 @@ func (t *ConnTracker) RoutedPacketConnection(
 		tracked.Close()
 	}
 	return tracked
+}
+
+// admitDecision is the outcome of ConnTracker.admitConnection.
+type admitDecision int
+
+const (
+	admitAllowed admitDecision = iota
+	admitUnauthorized
+	admitDeviceLimit
+)
+
+// admitConnection decides whether a routed connection may proceed and,
+// when it may, reserves its source IP in the user's device accounting.
+//
+// F-N-14-06: the device gate decision and the IP registration used to be
+// two separate steps (checkDeviceGate, then addConn), so concurrent
+// connections from new IPs could all observe localCount < limit and all
+// pass. Holding gateMu across lookup, gate, and addConn makes the three
+// one atomic step; the gate's lexicographic priority semantics are
+// unchanged.
+//
+// F-N-14-07: an empty UUID, or one absent from uuidMap, used to fall
+// through with uid 0 and a nil userStats — the device gate skipped it
+// (us == nil), its traffic was never counted, and SetUserMap revocation
+// could never match it (registerConn only rejected non-empty UUIDs).
+// Admission now fails closed for such connections, before any tracking
+// state is created.
+func (t *ConnTracker) admitConnection(uuid string, sourceIP string) (int, *userStats, admitDecision) {
+	t.gateMu.Lock()
+	defer t.gateMu.Unlock()
+
+	t.usersMu.RLock()
+	uid, authorized := t.uuidMap[uuid]
+	var us *userStats
+	if authorized {
+		us = t.users[uid]
+	}
+	t.usersMu.RUnlock()
+
+	if uuid == "" || !authorized || us == nil {
+		return 0, nil, admitUnauthorized
+	}
+	if dlf := t.deviceLimitFunc.Load(); dlf != nil {
+		if limit, hasLimit := (*dlf)(uuid); hasLimit && t.checkDeviceGate(us, uid, sourceIP, limit) {
+			return uid, us, admitDeviceLimit
+		}
+	}
+	us.addConn(sourceIP)
+	return uid, us, admitAllowed
 }
 
 // Recheck authorization under the same lock that publishes revocations.
@@ -835,9 +874,13 @@ type RateLimitedReadCloser struct {
 
 // Read implements io.Reader with rate limiting.
 func (r *RateLimitedReadCloser) Read(b []byte) (int, error) {
-	// Truncate to burst size
-	if burst := r.limiter.Burst(); len(b) > burst {
-		b = b[:burst]
+	// Truncate to burst size (F-N-14-05: the limiter may be nil —
+	// check before dereferencing it, as RateLimitedWriter.Write and
+	// trackedConn.Read already do).
+	if r.limiter != nil {
+		if burst := r.limiter.Burst(); len(b) > burst {
+			b = b[:burst]
+		}
 	}
 
 	n, err := r.reader.Read(b)

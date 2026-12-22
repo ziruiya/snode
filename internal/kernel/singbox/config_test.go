@@ -579,18 +579,23 @@ func TestBuildConfig_AllProtocols_ValidJSON(t *testing.T) {
 	protocols := []struct {
 		name string
 		nc   *panel.NodeConfig
+		// wantType is the sing-box inbound type buildInbound must emit
+		// for this protocol (F-N-14-01: a protocol silently dropped by
+		// buildInbound — nil inbound — must fail this test, not pass on
+		// JSON round-trip alone).
+		wantType string
 	}{
-		{"shadowsocks", &panel.NodeConfig{Protocol: "shadowsocks", ServerPort: 111, Cipher: "aes-128-gcm"}},
-		{"vmess", &panel.NodeConfig{Protocol: "vmess", ServerPort: 443}},
-		{"vless", &panel.NodeConfig{Protocol: "vless", ServerPort: 443}},
-		{"trojan", &panel.NodeConfig{Protocol: "trojan", ServerPort: 443}},
-		{"hysteria2", &panel.NodeConfig{Protocol: "hysteria", ServerPort: 444, Version: 2}},
-		{"hysteria1", &panel.NodeConfig{Protocol: "hysteria", ServerPort: 444, Version: 1}},
-		{"tuic", &panel.NodeConfig{Protocol: "tuic", ServerPort: 555}},
-		{"anytls", &panel.NodeConfig{Protocol: "anytls", ServerPort: 443}},
-		{"naive", &panel.NodeConfig{Protocol: "naive", ServerPort: 443}},
-		{"socks", &panel.NodeConfig{Protocol: "socks", ServerPort: 1080}},
-		{"http", &panel.NodeConfig{Protocol: "http", ServerPort: 8080}},
+		{"shadowsocks", &panel.NodeConfig{Protocol: "shadowsocks", ServerPort: 111, Cipher: "aes-128-gcm"}, "shadowsocks"},
+		{"vmess", &panel.NodeConfig{Protocol: "vmess", ServerPort: 443}, "vmess"},
+		{"vless", &panel.NodeConfig{Protocol: "vless", ServerPort: 443}, "vless"},
+		{"trojan", &panel.NodeConfig{Protocol: "trojan", ServerPort: 443}, "trojan"},
+		{"hysteria2", &panel.NodeConfig{Protocol: "hysteria", ServerPort: 444, Version: 2}, "hysteria2"},
+		{"hysteria1", &panel.NodeConfig{Protocol: "hysteria", ServerPort: 444, Version: 1}, "hysteria"},
+		{"tuic", &panel.NodeConfig{Protocol: "tuic", ServerPort: 555}, "tuic"},
+		{"anytls", &panel.NodeConfig{Protocol: "anytls", ServerPort: 443}, "anytls"},
+		{"naive", &panel.NodeConfig{Protocol: "naive", ServerPort: 443}, "naive"},
+		{"socks", &panel.NodeConfig{Protocol: "socks", ServerPort: 1080}, "socks"},
+		{"http", &panel.NodeConfig{Protocol: "http", ServerPort: 8080}, "http"},
 	}
 
 	for _, tc := range protocols {
@@ -603,6 +608,24 @@ func TestBuildConfig_AllProtocols_ValidJSON(t *testing.T) {
 			var parsed map[string]interface{}
 			if err := json.Unmarshal(data, &parsed); err != nil {
 				t.Fatalf("round-trip %s: %v", tc.name, err)
+			}
+
+			inbounds, ok := parsed["inbounds"].([]interface{})
+			if !ok || len(inbounds) != 1 {
+				t.Fatalf("%s: expected exactly 1 inbound, got %v", tc.name, parsed["inbounds"])
+			}
+			inbound, ok := inbounds[0].(map[string]interface{})
+			if !ok {
+				t.Fatalf("%s: inbound is %T, want JSON object", tc.name, inbounds[0])
+			}
+			if got := inbound["type"]; got != tc.wantType {
+				t.Errorf("%s: inbound type = %v, want %q", tc.name, got, tc.wantType)
+			}
+			if want := tc.nc.Protocol + "-in"; inbound["tag"] != want {
+				t.Errorf("%s: inbound tag = %v, want %q", tc.name, inbound["tag"], want)
+			}
+			if got := inbound["listen_port"]; got != float64(tc.nc.ServerPort) {
+				t.Errorf("%s: inbound listen_port = %v, want %d", tc.name, got, tc.nc.ServerPort)
 			}
 		})
 	}
