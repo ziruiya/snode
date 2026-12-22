@@ -69,6 +69,12 @@ const pinStateFilename = ".pins.enc"
 // evidence.
 const maxRecordFileSize = 1 << 20
 
+// F-N-20-06: bound destination strings so a single row cannot
+// bypass MemoryBudget with unbounded strings or exceed the
+// record file size cap.
+const maxDestDomainLen = 1024
+const maxDestIPLen = 45
+
 // syncDirPath flushes a directory entry change (create/rename) to
 // disk; several persistence paths renamed files into place without
 // it, so a crash could lose the newest state.
@@ -379,11 +385,30 @@ func (r *Ring) Append(row Row) error {
 	// is never a real attribution. Both failures are permanent
 	// (ErrInvalidRecord): Flush dead-letters such rows instead of
 	// requeueing them forever (F-N-20-04).
-	if _, err := time.Parse(time.RFC3339, row.WindowStartUTC); err != nil {
+	wt, err := time.Parse(time.RFC3339, row.WindowStartUTC)
+	if err != nil {
 		return fmt.Errorf("%w: ring record window_start_utc %q does not parse: %w", ErrInvalidRecord, row.WindowStartUTC, err)
+	}
+	if !wt.Equal(HourStart(wt)) {
+		return fmt.Errorf("%w: ring record window_start_utc %q is not a UTC hour boundary", ErrInvalidRecord, row.WindowStartUTC)
 	}
 	if row.UserID < 0 {
 		return fmt.Errorf("%w: ring record has negative user_id %d", ErrInvalidRecord, row.UserID)
+	}
+	if row.DestPort < 0 || row.DestPort > 65535 {
+		return fmt.Errorf("ring record has out-of-range dest_port %d", row.DestPort)
+	}
+	if row.Sessions < 0 || row.Established < 0 || row.DialFail < 0 || row.BytesUp < 0 || row.BytesDown < 0 {
+		return fmt.Errorf("ring record has negative counters")
+	}
+	if !validFact(row.FactSource) {
+		return fmt.Errorf("ring record has invalid fact_source %q", row.FactSource)
+	}
+	if len(row.DestDomain) > maxDestDomainLen || len(row.DestIP) > maxDestIPLen {
+		return fmt.Errorf("ring record destination exceeds length limits")
+	}
+	if row.DestIP != "" && net.ParseIP(row.DestIP) == nil {
+		return fmt.Errorf("ring record has invalid dest_ip %q", row.DestIP)
 	}
 	row.Category = ""
 	b, err := json.Marshal(row)
@@ -393,6 +418,9 @@ func (r *Ring) Append(row Row) error {
 	ciphertext, err := Encrypt(r.key, b)
 	if err != nil {
 		return err
+	}
+	if len(ciphertext) > maxRecordFileSize {
+		return fmt.Errorf("ring record of %d bytes exceeds the maximum record size", len(ciphertext))
 	}
 	// The record name must be unique: it used
 	// to be derived from a single UnixNano reading, so two appends
@@ -542,11 +570,42 @@ func (r *Ring) foldedLogName(g groupKey) string {
 	return ".folded-" + hex.EncodeToString(sum[:]) + ".log"
 }
 
+// foldedName is the on-disk folded-log name (F-N-20-02): keyed
+// HMAC under the ring key instead of the unsalted group hash, so
+// a directory listing cannot be dictionary-attacked back to
+// node/user/hour groupings. Legacy unsalted names are not read.
+func (r *Ring) foldedName(g groupKey) string {
+	return foldedKeyedName(r.key, g)
+}
+
+func foldedKeyedName(key [32]byte, g groupKey) string {
+	if g.spill {
+		return ".spill.log"
+	}
+	mac := hmac.New(sha256.New, key[:])
+	b, _ := json.Marshal(g)
+	mac.Write(b)
+	sum := mac.Sum(nil)
+	return ".folded-" + hex.EncodeToString(sum[:foldedHashSize]) + ".log"
+}
+
+// lstatRegular stats without following symlinks (F-N-20-08).
+func lstatRegular(path string) (os.FileInfo, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("folded-key log is not a regular file")
+	}
+	return info, nil
+}
+
 func (r *Ring) appendFoldedHash(g groupKey, hash [foldedHashSize]byte) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	path := filepath.Join(r.dir, r.foldedLogName(g))
-	info, err := os.Stat(path)
+	info, err := lstatRegular(path)
 	size := int64(0)
 	if err == nil {
 		if !info.Mode().IsRegular() {
@@ -610,7 +669,7 @@ func (r *Ring) appendFoldedHash(g groupKey, hash [foldedHashSize]byte) (bool, er
 func (r *Ring) foldedLogSize(g groupKey) (int64, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	info, err := os.Stat(filepath.Join(r.dir, r.foldedLogName(g)))
+	info, err := lstatRegular(filepath.Join(r.dir, r.foldedLogName(g)))
 	if errors.Is(err, os.ErrNotExist) {
 		return 0, nil
 	}
@@ -677,6 +736,9 @@ func (r *Ring) readFoldedHashes(g groupKey, size int64, extra [][foldedHashSize]
 	}
 	if size == 0 && len(extra) == 0 {
 		return 0, nil
+	}
+	if _, err := lstatRegular(filepath.Join(r.dir, r.foldedLogName(g))); err != nil && size > 0 {
+		return 0, err
 	}
 	f, err := os.Open(filepath.Join(r.dir, r.foldedLogName(g)))
 	if err != nil && !(size == 0 && errors.Is(err, os.ErrNotExist)) {
@@ -887,7 +949,7 @@ func (r *Ring) consumeFoldedLog(g groupKey, consumed int64) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	path := filepath.Join(r.dir, r.foldedLogName(g))
-	info, err := os.Stat(path)
+	info, err := lstatRegular(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -1081,6 +1143,9 @@ func (r *Ring) evictForAppendLocked(now time.Time, needed int64) error {
 // false for unreadable or undecryptable files; callers fall back to
 // the conservative name-based checks.
 func (r *Ring) readRecordRowLocked(name string) (*Row, bool) {
+	if info, err := os.Lstat(filepath.Join(r.dir, name)); err != nil || !info.Mode().IsRegular() || info.Size() > maxRecordFileSize {
+		return nil, false
+	}
 	ct, err := os.ReadFile(filepath.Join(r.dir, name))
 	if err != nil {
 		return nil, false
@@ -1150,6 +1215,9 @@ func (r *Ring) isPinnedRowLocked(row *Row, now time.Time) bool {
 }
 
 func (r *Ring) isPinnedLocked(name string, now time.Time) bool {
+	if info, err := os.Lstat(filepath.Join(r.dir, name)); err != nil || !info.Mode().IsRegular() || info.Size() > maxRecordFileSize {
+		return r.isRecentlyModifiedLocked(name)
+	}
 	ct, err := os.ReadFile(filepath.Join(r.dir, name))
 	if err != nil {
 		return r.isRecentlyModifiedLocked(name)
@@ -1209,6 +1277,9 @@ func validatePinArgs(commandID string, start, end time.Time) error {
 }
 
 func (r *Ring) Pin(commandID, userSetKey string, start, end time.Time) error {
+	if r.disabled {
+		return nil
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err := validatePinArgs(commandID, start, end); err != nil {
@@ -1244,6 +1315,9 @@ func (r *Ring) Pin(commandID, userSetKey string, start, end time.Time) error {
 // PinSlice pins the matching rows by command/user/window. Files carry no
 // plaintext keys, so pinning protects matching encrypted records by time/user.
 func (r *Ring) PinSlice(commandID string, userIDs []int, start, end time.Time) error {
+	if r.disabled {
+		return nil
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err := validatePinArgs(commandID, start, end); err != nil {
@@ -1302,6 +1376,9 @@ func (r *Ring) PinSlice(commandID string, userIDs []int, start, end time.Time) e
 }
 
 func (r *Ring) Unpin(commandID string) error {
+	if r.disabled {
+		return nil
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	removedPins := make(map[string]time.Time)
@@ -1353,6 +1430,9 @@ func (r *Ring) PinPayload(commandID string, start, end time.Time) ([]byte, bool)
 const maxPinPayloadSize = Capacity
 
 func (r *Ring) StorePinPayload(commandID string, start, end time.Time, payload []byte) ([]byte, error) {
+	if r.disabled {
+		return nil, nil
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	pinKey := r.pinKey(commandID, start, end)
@@ -1525,6 +1605,9 @@ func (r *Ring) quarantinePinStateLocked(path, reason string) {
 }
 
 func (r *Ring) savePinsLocked() error {
+	if r.disabled {
+		return nil
+	}
 	wasUpdating := r.pinStateUpdating
 	r.pinStateUpdating = true
 	defer func() { r.pinStateUpdating = wasUpdating }()
@@ -1665,7 +1748,7 @@ func (r *Ring) readSlice(userIDs []int, start, end time.Time) ([]Row, error) {
 	}
 	rows := make([]Row, 0)
 	for _, e := range entries {
-		if e.IsDir() {
+		if e.IsDir() || !isRecordName(e.Name()) || e.Type()&os.ModeSymlink != 0 {
 			continue
 		}
 		// Only regular files of plausible record size are loaded
@@ -1705,9 +1788,10 @@ func (r *Ring) readSlice(userIDs []int, start, end time.Time) ([]Row, error) {
 		}
 		ts, err := time.Parse(time.RFC3339, row.WindowStartUTC)
 		if err != nil {
-			if fileInWindow(e.Name(), start, end) {
-				return nil, fmt.Errorf("parse ring record window %q: %w", e.Name(), err)
-			}
+			// F-N-20-10: error/abort decisions follow the
+			// content window, not the filename hour; a row
+			// whose content window cannot be parsed has no
+			// content window in range and is skipped.
 			continue
 		}
 		if !ts.Before(start) && ts.Before(end) {
@@ -1775,6 +1859,7 @@ func (r *Ring) CoverageHours(now time.Time) (int, error) {
 		}
 		info, err := e.Info()
 		if err != nil || !info.Mode().IsRegular() || info.Size() > maxRecordFileSize {
+			noteErr("stat ring record %q: unreadable, non-regular or oversized", e.Name())
 			continue
 		}
 		ct, err := os.ReadFile(filepath.Join(r.dir, e.Name()))
@@ -2048,6 +2133,10 @@ func (a *Aggregator) Record(obs Observation) {
 		res.DestIP = ip
 		res.FactSource = "resolved_ip"
 		res.ResolvedIPs = nil
+		// F-N-20-13: counters live only on the primary row;
+		// copying them onto every resolved_ip row multiplied
+		// sessions/bytes in any per-row downstream sum.
+		res.Sessions, res.Established, res.DialFail, res.BytesUp, res.BytesDown = 0, 0, 0, 0, 0
 		a.recordLocked(res, off)
 	}
 }
@@ -2086,6 +2175,12 @@ func (a *Aggregator) recordLocked(obs Observation, off int) {
 	// so admitting one here would freeze every Flush (and the
 	// SealedThrough watermark) behind it forever.
 	if obs.UserID < 0 || obs.NodeID < 0 {
+		return
+	}
+	if obs.DestIP != "" && net.ParseIP(obs.DestIP) == nil {
+		return
+	}
+	if len(obs.DestDomain) > maxDestDomainLen || len(obs.DestIP) > maxDestIPLen {
 		return
 	}
 	if obs.Sessions < 0 || obs.Established < 0 || obs.DialFail < 0 || obs.BytesUp < 0 || obs.BytesDown < 0 {
@@ -2305,7 +2400,9 @@ func (a *Aggregator) Flush() error {
 	keptRows := make(map[groupKey][]*Row, len(groups))
 	omittedRowsByGroup := make(map[groupKey][]*Row, len(groups))
 	for g, rs := range groups {
-		sort.Slice(rs, func(i, j int) bool { return rs[i].BytesUp+rs[i].BytesDown > rs[j].BytesUp+rs[j].BytesDown })
+		sort.Slice(rs, func(i, j int) bool {
+			return addSatInt64(rs[i].BytesUp, rs[i].BytesDown) > addSatInt64(rs[j].BytesUp, rs[j].BytesDown)
+		})
 		keptRows[g] = rs
 		if len(rs) > TopK {
 			keptRows[g] = rs[:TopK]
@@ -2823,7 +2920,7 @@ func (a *Aggregator) Flush() error {
 	// When recording folded hashes failed during this
 	// window (recordErr), some keys were not persisted — advancing
 	// sealedThrough would falsely certify the window as complete.
-	if recordErr == nil && swapTime.After(a.sealedThrough) {
+	if recordErr == nil && a.recordErr == nil && swapTime.After(a.sealedThrough) {
 		a.sealedThrough = swapTime
 	}
 	a.mu.Unlock()

@@ -199,7 +199,7 @@ func TestRingAppendFailureLeavesNoRecordAndPreservesByteCount(t *testing.T) {
 	}
 	r.dir = blocker
 	before := r.DiskBytes()
-	err = r.Append(Row{WindowStartUTC: time.Now().UTC().Format(time.RFC3339), UserID: 1, FactSource: "requested_ip"})
+	err = r.Append(Row{WindowStartUTC: HourStart(time.Now()).Format(time.RFC3339), UserID: 1, FactSource: "requested_ip"})
 	if err == nil {
 		t.Fatal("Append unexpectedly succeeded in a file path")
 	}
@@ -223,7 +223,7 @@ func TestRingAppendFailureAccountsForUndeletedTempFile(t *testing.T) {
 	}
 	r.renameFile = func(string, string) error { return errors.New("injected rename failure") }
 	r.removeFile = func(string) error { return errors.New("injected remove failure") }
-	err = r.Append(Row{WindowStartUTC: time.Now().UTC().Format(time.RFC3339), UserID: 1, FactSource: "requested_ip"})
+	err = r.Append(Row{WindowStartUTC: HourStart(time.Now()).Format(time.RFC3339), UserID: 1, FactSource: "requested_ip"})
 	if err == nil {
 		t.Fatal("Append unexpectedly succeeded")
 	}
