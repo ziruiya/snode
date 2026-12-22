@@ -200,6 +200,21 @@ func (s *Service) firePendingApply(epoch uint64) {
 	select {
 	case s.debouncedApplyChannel() <- pending:
 	case <-pending.ctx.Done():
+		// The snapshot is dropped, so its pending identity must go
+		// with it (F-N-26-22): the timer is already disarmed, and
+		// leaving s.pendingApply set would keep hasPendingConfig /
+		// pendingConfigRevision reporting a dead snapshot as pending
+		// until some unrelated apply or cancel happened to clear it.
+		// Clear only if the slot still holds THIS snapshot — a newer
+		// apply may have superseded it while the delivery was blocked —
+		// and advance the epoch like cancelPendingApply does, so the
+		// dropped snapshot can never be mistaken for current intent.
+		s.applyMu.Lock()
+		if s.pendingApply == pending {
+			s.pendingApply = nil
+			s.applyEpoch++
+		}
+		s.applyMu.Unlock()
 		nlog.Core().Debug("config apply: debounced reload dropped, service shutting down")
 	}
 }

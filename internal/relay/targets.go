@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/ziruiya/xboard-node/internal/panel"
@@ -26,8 +27,8 @@ func resolveRelayTargets(ctx context.Context, desired map[string]panel.RelayRule
 	}
 	local := make(map[netip.Addr]bool, len(addrs))
 	for _, addr := range addrs {
-		if prefix, err := netip.ParsePrefix(addr.String()); err == nil {
-			local[prefix.Addr().Unmap()] = true
+		if ip, ok := interfaceAddrIP(addr); ok {
+			local[ip] = true
 		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -82,4 +83,53 @@ func checkRelayTarget(spec panel.RelayRule, ip netip.Addr, local map[netip.Addr]
 		}
 	}
 	return nil
+}
+
+// interfaceAddrIP extracts the IP from one address returned by
+// net.InterfaceAddrs (or a test double for it). Those values come in
+// two shapes: *net.IPNet, whose String carries a "/mask" suffix, and
+// *net.IPAddr, whose String is the bare IP with no mask. The previous
+// code only accepted the ParsePrefix form, so every *net.IPAddr entry
+// was silently dropped from the local set, and checkRelayTarget then
+// missed targets resolving to such an address — a relay rule could
+// loop back into a local listener undetected (F-N-26-16). The zone is
+// stripped so the result compares equal to the zone-stripped target
+// IPs in checkRelayTarget.
+func interfaceAddrIP(addr net.Addr) (netip.Addr, bool) {
+	if addr == nil {
+		return netip.Addr{}, false
+	}
+	var ip net.IP
+	switch a := addr.(type) {
+	case *net.IPNet:
+		if a == nil {
+			return netip.Addr{}, false
+		}
+		ip = a.IP
+	case *net.IPAddr:
+		if a == nil {
+			return netip.Addr{}, false
+		}
+		ip = a.IP
+	default:
+		text := addr.String()
+		if i := strings.IndexByte(text, '/'); i >= 0 {
+			text = text[:i]
+		}
+		if parsed, err := netip.ParseAddr(text); err == nil {
+			return parsed.Unmap().WithZone(""), true
+		}
+		if prefix, err := netip.ParsePrefix(addr.String()); err == nil {
+			return prefix.Addr().Unmap().WithZone(""), true
+		}
+		return netip.Addr{}, false
+	}
+	if len(ip) == 0 {
+		return netip.Addr{}, false
+	}
+	parsed, err := netip.ParseAddr(ip.String())
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return parsed.Unmap().WithZone(""), true
 }
