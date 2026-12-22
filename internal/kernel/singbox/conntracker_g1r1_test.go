@@ -3,6 +3,8 @@ package singbox
 import (
 	"bytes"
 	"context"
+	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -111,6 +113,30 @@ func TestWaitForTokens_OverBurstRequestIsChunked(t *testing.T) {
 	}
 }
 
+// waitUntilWaitForTokensBlocked blocks until a goroutine is
+// observably inside rate.Limiter.WaitN called from waitForTokens
+// (its stack shows both frames), i.e. a wait is genuinely in
+// flight. It fails the test if no such wait appears — there is no
+// sleep-and-hope fallback (F-N-15-09).
+func waitUntilWaitForTokensBlocked(t *testing.T) {
+	t.Helper()
+	start := time.Now()
+	deadline := start.Add(10 * time.Second)
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		stack := string(buf[:n])
+		if strings.Contains(stack, "waitForTokens(") && strings.Contains(stack, "rate.(*Limiter).WaitN(") {
+			t.Logf("waitForTokens observed blocked in rate.Limiter.WaitN after %v (wait genuinely in flight)", time.Since(start))
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("waitForTokens goroutine never observed blocked in rate.Limiter.WaitN; mid-wait shrink cannot be proven")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // G1-R2 P0-04-R1: the burst can shrink mid-wait (governance
 // activation lowers limit AND burst). waitForTokens must re-chunk
 // against the current burst and keep pacing — the R1 version read
@@ -126,7 +152,14 @@ func TestWaitForTokens_BurstShrinksMidWait(t *testing.T) {
 	start := time.Now()
 	go func() { done <- waitForTokens(context.Background(), lim, 800000) }()
 	// Governance-style shrink while the wait is in flight.
-	time.Sleep(150 * time.Millisecond)
+	// F-N-15-09: the shrink must provably land MID-WAIT. The former
+	// time.Sleep(150ms) merely assumed the goroutine had entered
+	// its wait; under extreme scheduling the shrink could land
+	// before the wait began and the test silently degenerated into
+	// an ordinary (pre-shrunk) wait that still passes. Instead,
+	// wait until the goroutine is observably blocked inside
+	// rate.Limiter.WaitN under waitForTokens before shrinking.
+	waitUntilWaitForTokensBlocked(t)
 	lim.SetBurst(50000)
 	select {
 	case err := <-done:

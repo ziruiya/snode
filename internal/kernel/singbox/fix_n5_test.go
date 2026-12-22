@@ -1,7 +1,9 @@
 package singbox
 
 // FIX-N5 regression tests (findings F-N-12-4, F-N-12-9, F-N-12-10,
-// F-N-12-11, F-N-12-19):
+// F-N-12-11, F-N-12-19; F-N-15-22: first-match verdicts are produced
+// by the REAL sing-box router built from buildRoutes output — see
+// fixN5RealRouter below — never by a hand-written mirror):
 //   - a custom route rule's match dimensions combine with AND semantics
 //     (one combined sing-box rule), never as independent OR rules;
 //   - the private-range block rules precede every custom rule, so a
@@ -12,12 +14,19 @@ package singbox
 
 import (
 	"context"
-	"net"
-	"strconv"
-	"strings"
+	"encoding/json"
+	"net/netip"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	box "github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/include"
+	"github.com/sagernet/sing-box/option"
+	routeRule "github.com/sagernet/sing-box/route/rule"
+	singJSON "github.com/sagernet/sing/common/json"
+	singM "github.com/sagernet/sing/common/metadata"
 
 	"github.com/ziruiya/xboard-node/internal/log3"
 	"github.com/ziruiya/xboard-node/internal/model"
@@ -32,124 +41,105 @@ type fixN5Flow struct {
 	srcPort int
 }
 
-func fixN5IPInCIDRs(ip string, cidrs []string) bool {
-	parsed := net.ParseIP(ip)
-	if parsed == nil {
-		return false
-	}
-	for _, c := range cidrs {
-		_, network, err := net.ParseCIDR(c)
-		if err == nil && network.Contains(parsed) {
-			return true
-		}
-	}
-	return false
+// fixN5RealRouter evaluates flows with the REAL sing-box router:
+// the route object produced by buildRoutes is marshalled into a
+// complete sing-box configuration (with the same direct/block
+// outbounds buildConfig emits), parsed and started as an actual
+// sing-box instance, and first-match verdicts come from the engine's
+// own compiled rules (Router().Rules(), Rule.Match, Rule.Action).
+// F-N-15-22: the previous hand-written mirror (fixN5RuleMatches /
+// fixN5FirstOutbound) re-implemented route evaluation for only the
+// field shapes it knew about and silently skipped everything else,
+// so the SSRF private-range verdicts were only ever proven against
+// the mirror — a shared misunderstanding between mirror and
+// buildRoutes would have passed green. No field semantics are
+// re-implemented here: unknown fields, new match dimensions and
+// action-only rules are all handled by the engine itself.
+type fixN5RealRouter struct {
+	rules []adapter.Rule
 }
 
-func fixN5PortIn(port int, ports []int, ranges []string) bool {
-	for _, p := range ports {
-		if p == port {
-			return true
-		}
+// newFixN5RealRouter starts a real sing-box instance whose route
+// section is exactly route (the buildRoutes result under test).
+func newFixN5RealRouter(t *testing.T, route M) *fixN5RealRouter {
+	t.Helper()
+	cfg := M{
+		"log": M{"level": "warn"},
+		"outbounds": []M{
+			{"type": "direct", "tag": "direct"},
+			{"type": "block", "tag": "block"},
+		},
+		"route": route,
 	}
-	for _, r := range ranges {
-		parts := strings.SplitN(r, ":", 2)
-		if len(parts) != 2 {
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal sing-box config: %v", err)
+	}
+	ctx := include.Context(context.Background())
+	opts, err := singJSON.UnmarshalExtendedContext[option.Options](ctx, data)
+	if err != nil {
+		t.Fatalf("parse sing-box options (real engine rejected buildRoutes output): %v", err)
+	}
+	instance, err := box.New(box.Options{Context: ctx, Options: opts})
+	if err != nil {
+		t.Fatalf("create sing-box instance: %v", err)
+	}
+	if err := instance.Start(); err != nil {
+		instance.Close()
+		t.Fatalf("start sing-box instance: %v", err)
+	}
+	t.Cleanup(func() { instance.Close() })
+	return &fixN5RealRouter{rules: instance.Router().Rules()}
+}
+
+// FirstOutbound returns the outbound of the first rule — in the
+// engine's own compiled order — whose real sing-box Match accepts
+// the flow. Non-final actions (sniff/resolve/route-options) do not
+// decide a flow and are skipped via the engine's own
+// adapter.IsFinalAction classification. ok=false means no rule
+// matched; the route's "final" fallback is deliberately NOT
+// reported as a rule match, so a test can distinguish "the custom
+// rule applied" from "nothing matched".
+func (r *fixN5RealRouter) FirstOutbound(f fixN5Flow) (string, bool) {
+	md := &adapter.InboundContext{Network: f.network, Domain: f.domain}
+	switch {
+	case f.ip != "":
+		addr, err := netip.ParseAddr(f.ip)
+		if err != nil {
+			return "", false
+		}
+		md.Destination = singM.Socksaddr{Addr: addr, Port: uint16(f.port)}
+		// A resolved destination: ip_cidr matching in the real
+		// engine consults DestinationAddresses for domain flows.
+		md.DestinationAddresses = []netip.Addr{addr}
+	case f.domain != "":
+		md.Destination = singM.ParseSocksaddrHostPort(f.domain, uint16(f.port))
+	default:
+		md.Destination = singM.Socksaddr{Port: uint16(f.port)}
+	}
+	if f.srcIP != "" {
+		if addr, err := netip.ParseAddr(f.srcIP); err == nil {
+			md.Source = singM.Socksaddr{Addr: addr, Port: uint16(f.srcPort)}
+		}
+	} else if f.srcPort != 0 {
+		md.Source = singM.Socksaddr{Port: uint16(f.srcPort)}
+	}
+	for _, rule := range r.rules {
+		probe := *md // Match may populate per-rule cache fields; isolate each rule.
+		if !rule.Match(&probe) {
 			continue
 		}
-		lo, err1 := strconv.Atoi(parts[0])
-		hi, err2 := strconv.Atoi(parts[1])
-		if err1 == nil && err2 == nil && port >= lo && port <= hi {
-			return true
+		action := rule.Action()
+		if !adapter.IsFinalAction(action) {
+			continue
 		}
-	}
-	return false
-}
-
-// fixN5RuleMatches mirrors sing-box route evaluation for the field
-// shapes buildRoutes emits: every field present in a rule must match
-// (AND); absent fields impose no condition.
-func fixN5RuleMatches(rule M, f fixN5Flow) bool {
-	if v, ok := rule["domain"].([]string); ok {
-		found := false
-		for _, d := range v {
-			if f.domain == d {
-				found = true
-			}
+		if routeAction, ok := action.(*routeRule.RuleActionRoute); ok {
+			return routeAction.Outbound, true
 		}
-		if !found {
-			return false
+		if _, ok := action.(*routeRule.RuleActionReject); ok {
+			return "reject", true
 		}
-	}
-	if v, ok := rule["domain_suffix"].([]string); ok {
-		found := false
-		for _, s := range v {
-			if f.domain == s || strings.HasSuffix(f.domain, "."+s) {
-				found = true
-			}
-		}
-		if !found {
-			return false
-		}
-	}
-	if v, ok := rule["ip_cidr"].([]string); ok {
-		if f.ip == "" || !fixN5IPInCIDRs(f.ip, v) {
-			return false
-		}
-	}
-	if v, ok := rule["network"].([]string); ok {
-		found := false
-		for _, n := range v {
-			if f.network == n {
-				found = true
-			}
-		}
-		if !found {
-			return false
-		}
-	}
-	if _, hasPort := rule["port"]; hasPort {
-		ports, _ := rule["port"].([]int)
-		ranges, _ := rule["port_range"].([]string)
-		if !fixN5PortIn(f.port, ports, ranges) {
-			return false
-		}
-	} else if v, ok := rule["port_range"].([]string); ok {
-		if !fixN5PortIn(f.port, nil, v) {
-			return false
-		}
-	}
-	if v, ok := rule["source_ip_cidr"].([]string); ok {
-		if f.srcIP == "" || !fixN5IPInCIDRs(f.srcIP, v) {
-			return false
-		}
-	}
-	if _, hasPort := rule["source_port"]; hasPort {
-		ports, _ := rule["source_port"].([]int)
-		ranges, _ := rule["source_port_range"].([]string)
-		if !fixN5PortIn(f.srcPort, ports, ranges) {
-			return false
-		}
-	} else if v, ok := rule["source_port_range"].([]string); ok {
-		if !fixN5PortIn(f.srcPort, nil, v) {
-			return false
-		}
-	}
-	return true
-}
-
-// fixN5FirstOutbound returns the outbound of the first rule (in
-// generated order) that matches the flow, mirroring sing-box's
-// first-match route evaluation.
-func fixN5FirstOutbound(rules []M, f fixN5Flow) (string, bool) {
-	for _, rule := range rules {
-		outbound, ok := rule["outbound"].(string)
-		if !ok {
-			continue // action-only rules (sniff/resolve) carry no outbound
-		}
-		if fixN5RuleMatches(rule, f) {
-			return outbound, true
-		}
+		return action.Type(), true
 	}
 	return "", false
 }
@@ -165,17 +155,18 @@ func TestFIXN5_NetworkOnlyCustomRuleCannotBypassPrivateBlock(t *testing.T) {
 	if len(rules) != 3 {
 		t.Fatalf("rules count: got %d, want 3 (2 private blocks + 1 combined custom rule)", len(rules))
 	}
+	evaluator := newFixN5RealRouter(t, route)
 
 	// Private destinations over TCP hit the block rules first, even
 	// though the custom rule would match them on network alone.
 	for _, ip := range []string{"10.0.0.5", "172.16.0.9", "192.168.1.10", "127.0.0.1", "fd00::1", "::1"} {
-		outbound, ok := fixN5FirstOutbound(rules, fixN5Flow{ip: ip, network: "tcp", port: 443})
+		outbound, ok := evaluator.FirstOutbound(fixN5Flow{ip: ip, network: "tcp", port: 443})
 		if !ok || outbound != "block" {
 			t.Errorf("private flow to %s: first outbound = %q (matched %v), want block", ip, outbound, ok)
 		}
 	}
 	// The same custom rule still applies to public destinations.
-	outbound, ok := fixN5FirstOutbound(rules, fixN5Flow{ip: "1.1.1.1", network: "tcp", port: 443})
+	outbound, ok := evaluator.FirstOutbound(fixN5Flow{ip: "1.1.1.1", network: "tcp", port: 443})
 	if !ok || outbound != "direct" {
 		t.Fatalf("public TCP flow: first outbound = %q (matched %v), want direct", outbound, ok)
 	}
@@ -196,9 +187,10 @@ func TestFIXN5_CustomRuleMatchDimensionsAreANDed(t *testing.T) {
 	if len(rules) != 3 {
 		t.Fatalf("rules count: got %d, want 3 (2 private blocks + 1 combined custom rule)", len(rules))
 	}
+	evaluator := newFixN5RealRouter(t, route)
 
 	// All dimensions satisfied -> the custom rule applies.
-	outbound, ok := fixN5FirstOutbound(rules, fixN5Flow{domain: "example.com", ip: "93.184.216.34", network: "tcp", port: 443})
+	outbound, ok := evaluator.FirstOutbound(fixN5Flow{domain: "example.com", ip: "93.184.216.34", network: "tcp", port: 443})
 	if !ok || outbound != "direct" {
 		t.Fatalf("fully matching flow: first outbound = %q (matched %v), want direct", outbound, ok)
 	}
@@ -210,7 +202,7 @@ func TestFIXN5_CustomRuleMatchDimensionsAreANDed(t *testing.T) {
 		"wrong port":    {domain: "example.com", ip: "93.184.216.34", network: "tcp", port: 80},
 		"wrong domain":  {domain: "other.example", ip: "93.184.216.34", network: "tcp", port: 443},
 	} {
-		if outbound, ok := fixN5FirstOutbound(rules, f); ok && outbound == "direct" {
+		if outbound, ok := evaluator.FirstOutbound(f); ok && outbound == "direct" {
 			t.Errorf("%s: custom rule applied (outbound direct), want no match", name)
 		}
 	}
@@ -317,12 +309,16 @@ func TestFIXN5_RawEscapeHatchStillOverridesPrivateBlock(t *testing.T) {
 	raw := []map[string]any{{"ip_cidr": []string{"127.0.0.1/32"}, "port": []int{8080}, "outbound": "direct"}}
 	route := buildRoutes(nil, nil, raw, nil)
 	rules := route["rules"].([]M)
-	outbound, ok := fixN5FirstOutbound(rules, fixN5Flow{ip: "127.0.0.1", network: "tcp", port: 8080})
+	if len(rules) != 3 {
+		t.Fatalf("rules count: got %d, want 3 (1 local raw + 2 private blocks)", len(rules))
+	}
+	evaluator := newFixN5RealRouter(t, route)
+	outbound, ok := evaluator.FirstOutbound(fixN5Flow{ip: "127.0.0.1", network: "tcp", port: 8080})
 	if !ok || outbound != "direct" {
 		t.Fatalf("raw escape hatch flow: first outbound = %q (matched %v), want direct", outbound, ok)
 	}
 	// Any other private destination stays blocked.
-	outbound, ok = fixN5FirstOutbound(rules, fixN5Flow{ip: "127.0.0.1", network: "tcp", port: 9090})
+	outbound, ok = evaluator.FirstOutbound(fixN5Flow{ip: "127.0.0.1", network: "tcp", port: 9090})
 	if !ok || outbound != "block" {
 		t.Fatalf("non-allowlisted loopback flow: first outbound = %q (matched %v), want block", outbound, ok)
 	}

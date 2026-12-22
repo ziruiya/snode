@@ -7,6 +7,11 @@ package singbox
 // nc.CustomRouteRules alike — is emitted after the blocks, so the
 // panel can no longer shadow the SSRF guard, while panel rules for
 // public destinations keep working behind it.
+//
+// F-N-15-20: every first-match verdict below is produced by the REAL
+// sing-box router (newFixN5RealRouter in fix_n5_test.go), not by the
+// former hand-written mirror — the SSRF conclusion is proven against
+// the engine that will actually evaluate these rules in production.
 
 import (
 	"testing"
@@ -43,6 +48,7 @@ func TestFIX2N1_PanelPrivateRulesAreBlockedByPrivateBlock(t *testing.T) {
 	}
 	route := buildRoutes(nil, structured, nil, panelRaw)
 	rules := route["rules"].([]M)
+	evaluator := newFixN5RealRouter(t, route)
 
 	// Both private block rules precede every panel-issued rule.
 	structuredIdx := fix2N1IndexOfOutbound(rules, "direct", "10.0.0.0/8")
@@ -54,7 +60,7 @@ func TestFIX2N1_PanelPrivateRulesAreBlockedByPrivateBlock(t *testing.T) {
 	// First-match evaluation: private destinations hit the block,
 	// not the panel's direct rules.
 	for _, ip := range []string{"10.0.0.5", "192.168.1.5"} {
-		outbound, ok := fixN5FirstOutbound(rules, fixN5Flow{ip: ip, network: "tcp", port: 443})
+		outbound, ok := evaluator.FirstOutbound(fixN5Flow{ip: ip, network: "tcp", port: 443})
 		if !ok || outbound != "block" {
 			t.Errorf("panel private flow to %s: first outbound = %q (matched %v), want block", ip, outbound, ok)
 		}
@@ -67,16 +73,17 @@ func TestFIX2N1_LocalPrivateRuleStillPrecedesPrivateBlock(t *testing.T) {
 	}
 	route := buildRoutes(nil, nil, localRaw, nil)
 	rules := route["rules"].([]M)
+	evaluator := newFixN5RealRouter(t, route)
 
 	if idx := fix2N1IndexOfOutbound(rules, "direct", "127.0.0.1/32"); idx != 0 {
 		t.Fatalf("local raw rule index = %d, want 0 (before the private blocks)", idx)
 	}
-	outbound, ok := fixN5FirstOutbound(rules, fixN5Flow{ip: "127.0.0.1", network: "tcp", port: 8080})
+	outbound, ok := evaluator.FirstOutbound(fixN5Flow{ip: "127.0.0.1", network: "tcp", port: 8080})
 	if !ok || outbound != "direct" {
 		t.Fatalf("local allowlisted flow: first outbound = %q (matched %v), want direct", outbound, ok)
 	}
 	// The local hatch is narrow: any other loopback port stays blocked.
-	outbound, ok = fixN5FirstOutbound(rules, fixN5Flow{ip: "127.0.0.1", network: "tcp", port: 9090})
+	outbound, ok = evaluator.FirstOutbound(fixN5Flow{ip: "127.0.0.1", network: "tcp", port: 9090})
 	if !ok || outbound != "block" {
 		t.Fatalf("non-allowlisted loopback flow: first outbound = %q (matched %v), want block", outbound, ok)
 	}
@@ -93,6 +100,7 @@ func TestFIX2N1_PanelPublicRulesStillApplyAfterBlock(t *testing.T) {
 	}
 	route := buildRoutes(nil, structured, nil, panelRaw)
 	rules := route["rules"].([]M)
+	evaluator := newFixN5RealRouter(t, route)
 
 	// Panel raw keeps its original relative order ahead of the
 	// structured panel rules, both behind the blocks.
@@ -107,11 +115,11 @@ func TestFIX2N1_PanelPublicRulesStillApplyAfterBlock(t *testing.T) {
 		t.Fatalf("panel order after blocks: raw at %d, structured at %d, want 2 <= raw < structured", rawIdx, structuredIdx)
 	}
 
-	outbound, ok := fixN5FirstOutbound(rules, fixN5Flow{domain: "panel.example", ip: "93.184.216.34", network: "tcp", port: 443})
+	outbound, ok := evaluator.FirstOutbound(fixN5Flow{domain: "panel.example", ip: "93.184.216.34", network: "tcp", port: 443})
 	if !ok || outbound != "direct" {
 		t.Fatalf("panel raw public flow: first outbound = %q (matched %v), want direct", outbound, ok)
 	}
-	outbound, ok = fixN5FirstOutbound(rules, fixN5Flow{ip: "1.1.1.1", network: "tcp", port: 443})
+	outbound, ok = evaluator.FirstOutbound(fixN5Flow{ip: "1.1.1.1", network: "tcp", port: 443})
 	if !ok || outbound != "direct" {
 		t.Fatalf("panel structured public flow: first outbound = %q (matched %v), want direct", outbound, ok)
 	}
