@@ -99,13 +99,48 @@ func TestPERS_T4DirtyMarkFailureDegradesLog2(t *testing.T) {
 }
 
 func TestPERS_T6ProcessLineageMarkerPersistsAcrossWindows(t *testing.T) {
-	ch := &Channel{historicalUnverified: true}
+	// F-N-10-06: the previous body only re-read the same snapshot
+	// three times without ever advancing a window. Here each
+	// window is a real persistence cycle: drops accumulate, the
+	// single owner persists the new watermark to the state file,
+	// and the process-lineage marker (historicalUnverified) must
+	// still be reported after every cycle.
+	resetA3TestLedger(t)
+	dir := t.TempDir()
+	ch := &Channel{
+		historicalUnverified:  true,
+		forensicState:         filepath.Join(dir, "diag-forensic-dropped-906"),
+		forensicPersistSignal: make(chan forensicPersistRequest, 1),
+		forensicWake:          make(chan struct{}, 1),
+		ownerExited:           make(chan struct{}),
+	}
 	ch.forensicPersisted = 10
 	ch.forensicDrops.Store(10)
-	for i := 0; i < 3; i++ {
-		if _, u := ch.forensicWatermarkSnapshot(); !u {
-			t.Fatalf("window %d lost process-lineage marker", i)
+	if !ch.startForensicOwner() {
+		t.Fatal("persistence owner did not start")
+	}
+	defer func() {
+		close(ch.forensicPersistSignal)
+		rd2Await(t, ch.ownerExited, 2*time.Second, "owner exit")
+	}()
+	persistCycle := func(drops int, wantPersisted uint64) {
+		t.Helper()
+		for i := 0; i < drops; i++ {
+			ch.recordForensicDrop()
 		}
+		rdWaitFor(t, "owner persists new watermark", func() bool {
+			d, _ := ch.forensicWatermarkSnapshot()
+			return d == wantPersisted
+		})
+		if d, u := ch.forensicWatermarkSnapshot(); d != wantPersisted || !u {
+			t.Fatalf("after persist cycle snapshot=(%d,%v), want=(%d,true)", d, u, wantPersisted)
+		}
+	}
+	persistCycle(5, 15)
+	persistCycle(3, 18)
+	persistCycle(2, 20)
+	if state := rd2ReadState(t, ch.forensicState); state.Value != 20 || !state.CounterBaseUnverified {
+		t.Fatalf("state file=%+v, want value=20 with lineage marker set", state)
 	}
 }
 
@@ -200,12 +235,57 @@ func TestPERS_T7SecondOwnerForbidden(t *testing.T) {
 }
 
 func TestPERS_T8CoalescingRecoveryBounds(t *testing.T) {
-	ch := &Channel{forensicPersisted: 10, historicalUnverified: false}
+	// F-N-10-07: the previous body compared three literals and
+	// never invoked any recovery logic. Here the real owner
+	// executes real persist requests: a recovery to 12 of 15
+	// live drops must be ACKed and land exactly at 12 (between
+	// the old durable watermark 10 and the live total 15), and
+	// a stale recovery to 11 must be refused without moving
+	// the watermark.
+	resetA3TestLedger(t)
+	dir := t.TempDir()
+	ch := &Channel{
+		forensicState:         filepath.Join(dir, "diag-forensic-dropped-908"),
+		forensicPersistSignal: make(chan forensicPersistRequest, 1),
+		forensicWake:          make(chan struct{}, 1),
+		ownerExited:           make(chan struct{}),
+	}
+	ch.forensicPersisted = 10
 	ch.forensicDrops.Store(15)
-	acked := uint64(12)
-	if ch.forensicPersisted > acked || acked > ch.forensicDrops.Load() {
-		t.Fatalf("ACK recovery bound violated: persisted=%d ack=%d live=%d",
-			ch.forensicPersisted, acked, ch.forensicDrops.Load())
+	if !ch.startForensicOwner() {
+		t.Fatal("persistence owner did not start")
+	}
+	defer func() {
+		close(ch.forensicPersistSignal)
+		rd2Await(t, ch.ownerExited, 2*time.Second, "owner exit")
+	}()
+	send := func(seq, value uint64) forensicPersistAck {
+		t.Helper()
+		ack := make(chan forensicPersistAck, 1)
+		ch.forensicPersistSignal <- forensicPersistRequest{seq: seq, value: value, ack: ack}
+		select {
+		case got := <-ack:
+			return got
+		case <-time.After(2 * time.Second):
+			t.Fatalf("no ACK for persist seq=%d value=%d", seq, value)
+			return forensicPersistAck{}
+		}
+	}
+	acked := send(1, 12)
+	if acked.Seq != 1 || acked.Value != 12 {
+		t.Fatalf("recovery ACK=%+v, want seq=1 value=12", acked)
+	}
+	d, _ := ch.forensicWatermarkSnapshot()
+	if ch.forensicPersisted > acked.Value || acked.Value > ch.forensicDrops.Load() || d != acked.Value {
+		t.Fatalf("ACK recovery bound violated: persisted=%d ack=%d live=%d snapshot=%d",
+			ch.forensicPersisted, acked.Value, ch.forensicDrops.Load(), d)
+	}
+	stale := send(2, 11)
+	if stale.Value != 0 {
+		t.Fatalf("stale recovery ACK=%+v, want zero ACK (refused)", stale)
+	}
+	if d, _ := ch.forensicWatermarkSnapshot(); d != 12 {
+		t.Fatalf("stale recovery moved watermark to %d, want 12", d)
 	}
 }
 
@@ -339,10 +419,35 @@ func TestLIFE_L1LegalTransitions(t *testing.T) {
 }
 
 func TestLIFE_L4AbandonedWindowNoReport(t *testing.T) {
-	c := NewCollector(&Channel{}, nil, 1)
+	// F-N-10-08: the previous body only checked the state
+	// label. Here the abandoned window is actually sealed
+	// through the production path: the M1 report must still be
+	// queued (the seal really ran) while no forensic report may
+	// be queued and no forensic drop may be recorded for the
+	// abandoned window.
+	resetA3TestLedger(t)
+	ch := &Channel{subsystemState: SubsystemActive, queue: newReportQueue(), forensicQueue: newReportQueue()}
+	c := NewCollector(ch, nil, 1)
+	now := time.Now().UTC().Truncate(windowSize)
+	c.enabled = true
+	c.start, c.since, c.last = now, now, now
+	c.observed = 3
 	c.SetForensicEnabled(false)
 	if c.windowState != WindowAbandoned {
 		t.Fatalf("window=%s want=ABANDONED", c.windowState)
+	}
+	c.seal(now.Add(windowSize))
+	if got := ch.queue.len(); got != 1 {
+		t.Fatalf("M1 queue len=%d, want 1 (seal did not run)", got)
+	}
+	if got := ch.forensicQueue.len(); got != 0 {
+		t.Fatalf("abandoned window queued %d forensic reports, want 0", got)
+	}
+	if got := ch.forensicDrops.Load(); got != 0 {
+		t.Fatalf("abandoned window recorded %d forensic drops, want 0", got)
+	}
+	if c.windowState != WindowAbandoned {
+		t.Fatalf("seal overwrote window state: %s", c.windowState)
 	}
 }
 
@@ -370,31 +475,86 @@ func TestLIFE_L2ShutdownConcurrentSessionAndRollover(t *testing.T) {
 }
 
 func TestLIFE_L3DrainingRejectsNewSketch(t *testing.T) {
+	// F-N-10-09: the previous body set forensicEnabled=false
+	// itself and then asserted that very write (a tautology).
+	// Here the collector stays locally enabled and the DRAINING
+	// channel state alone must refuse new forensic work: no
+	// sketch may be created for a new session and the channel
+	// must refuse a forensic enqueue.
+	resetA3TestLedger(t)
 	ch := &Channel{subsystemState: SubsystemDraining}
 	c := NewCollector(ch, nil, 1)
-	if ch.currentSubsystemState() == SubsystemActive {
-		t.Fatal("DRAINING was incorrectly ACTIVE")
+	now := time.Now().UTC()
+	c.reset(now, now)
+	c.enabled = true
+	if !c.forensicEnabled {
+		t.Fatal("precondition: collector must start locally enabled")
 	}
-	c.mu.Lock()
-	c.forensicEnabled = false
-	c.mu.Unlock()
-	if c.forensicEnabled {
-		t.Fatal("DRAINING state did not stop forensic collection")
+	if c.forensicCollecting() {
+		t.Fatal("DRAINING channel admitted forensic collection")
+	}
+	s := c.openSession(now, 7, rd2Source, rd2Target, false, 443, true, "", false)
+	if s == nil {
+		t.Fatal("DRAINING must not reject the M1 session itself")
+	}
+	if c.forensicUsers != nil && c.forensicUsers.Len() != 0 {
+		t.Fatalf("DRAINING created %d forensic sketches, want 0", c.forensicUsers.Len())
+	}
+	if status := ch.enqueueForensic(ForensicReport{NodeID: 1}); status != ForensicStopping {
+		t.Fatalf("enqueueForensic in DRAINING=%v, want ForensicStopping", status)
+	}
+	if ch.forensicQueue != nil && ch.forensicQueue.len() != 0 {
+		t.Fatalf("DRAINING queued %d forensic reports, want 0", ch.forensicQueue.len())
+	}
+	if ch.currentSubsystemState() != SubsystemDraining {
+		t.Fatal("channel state changed during rejection checks")
 	}
 }
 
 func TestLIFE_L5SealedQueueSetReconciliation(t *testing.T) {
+	// F-N-10-10: the previous body reconciled hard-coded
+	// literals (delivered=0, dropped=0) against one real
+	// pending count. Here every term comes from the queue
+	// itself or from the real delivery/drop paths: generated
+	// counts admission attempts, delivered counts reports
+	// actually popped, dropped counts the queue's own onDrop
+	// accounting, and pending is the live queue length.
 	resetA3TestLedger(t)
 	q := newReportQueue()
 	q.maxReports = 2
-	q.enqueueForensic(ForensicReport{NodeID: 1, Rows: []ForensicRow{{UserID: 1}}},
-		time.Now(), func() {})
-	q.enqueueForensic(ForensicReport{NodeID: 2, Rows: []ForensicRow{{UserID: 2}}},
-		time.Now(), func() {})
-	generated, delivered, pending, dropped := 2, 0, q.len(), 0
+	var droppedCount atomic.Int64
+	onDrop := func() { droppedCount.Add(1) }
+	generated, delivered := 0, 0
+	enqueue := func(node int) {
+		generated++
+		q.enqueueForensic(ForensicReport{NodeID: node, Rows: []ForensicRow{{UserID: node}}},
+			time.Now(), onDrop)
+	}
+	deliver := func() {
+		if _, ok := q.popForensic(); ok {
+			delivered++
+		}
+	}
+	enqueue(1)
+	enqueue(2)
+	deliver()
+	enqueue(3)
+	// The queue is now full (2/2): the next admission must be
+	// accounted as exactly one drop (eviction or rejection).
+	enqueue(4)
+	if got := droppedCount.Load(); got != 1 {
+		t.Fatalf("dropped=%d, want exactly 1 for the over-capacity admission", got)
+	}
+	deliver()
+	deliver()
+	pending := q.len()
+	dropped := int(droppedCount.Load())
 	if generated != delivered+pending+dropped {
 		t.Fatalf("generated=%d delivered=%d pending=%d dropped=%d",
 			generated, delivered, pending, dropped)
+	}
+	if delivered != 3 || pending != 0 {
+		t.Fatalf("delivered=%d pending=%d, want 3/0", delivered, pending)
 	}
 }
 
@@ -408,13 +568,36 @@ func TestLIFE_L7SameWindowDisableEnableAbandonsWindow(t *testing.T) {
 }
 
 func TestLIFE_L8StoppedLateCallDoesNotChangeM1(t *testing.T) {
-	ch := &Channel{subsystemState: SubsystemStopped}
-	before := ch.drops.Load()
-	if ch.currentSubsystemState() != SubsystemStopped {
-		t.Fatal("wrong stopped state")
+	// F-N-10-11: the previous body never issued a late call.
+	// Here real late calls are issued against a STOPPED
+	// channel — an M1 report enqueue, a forensic drop and a
+	// forensic enqueue — and every counter and queue must be
+	// exactly unchanged.
+	resetA3TestLedger(t)
+	ch := &Channel{subsystemState: SubsystemStopped, queue: newReportQueue(), forensicQueue: newReportQueue()}
+	ch.drops.Store(7)
+	ch.forensicDrops.Store(9)
+	beforeDrops := ch.drops.Load()
+	beforeForensicDrops := ch.forensicDrops.Load()
+	ch.enqueue(Report{NodeID: 1, Type: "diag.m1.v1"})
+	ch.dropForensic()
+	if status := ch.enqueueForensic(ForensicReport{NodeID: 1}); status != ForensicStopping {
+		t.Fatalf("late forensic enqueue=%v, want ForensicStopping", status)
 	}
-	if ch.drops.Load() != before {
-		t.Fatal("late internal call changed M1 state")
+	if ch.drops.Load() != beforeDrops {
+		t.Fatalf("late calls changed M1 drops: %d -> %d", beforeDrops, ch.drops.Load())
+	}
+	if ch.forensicDrops.Load() != beforeForensicDrops {
+		t.Fatalf("late calls changed forensic drops: %d -> %d", beforeForensicDrops, ch.forensicDrops.Load())
+	}
+	if got := ch.queue.len(); got != 0 {
+		t.Fatalf("late M1 report was queued: len=%d", got)
+	}
+	if got := ch.forensicQueue.len(); got != 0 {
+		t.Fatalf("late forensic report was queued: len=%d", got)
+	}
+	if ch.currentSubsystemState() != SubsystemStopped {
+		t.Fatal("late calls changed subsystem state")
 	}
 }
 

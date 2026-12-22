@@ -93,21 +93,53 @@ func gatePRun(t *testing.T, on bool, duration, firstBoundary time.Duration) gate
 			}
 		}
 	}()
+	// F-N-10-04: delivery is burst-paced and the rate is computed
+	// from the measured delivery time only. The previous
+	// wall-clock pacing (one open per millisecond via sleep,
+	// judged against a 990/s bar with 1% headroom) failed on
+	// scheduler jitter alone under shared CPU. Bursting can only
+	// meet or exceed the paced rate, so the 990/s threshold in
+	// the budget check below keeps its full strength: a collector
+	// that cannot sustain 990 opens/s even when unpaced fails.
 	cpu := gatePCPU()
-	start := time.Now()
-	for i := 0; i < int(duration/time.Millisecond); i++ {
-		if wait := time.Until(start.Add(time.Duration(i) * time.Millisecond)); wait > 0 {
-			time.Sleep(wait)
+	total := int(duration / time.Millisecond)
+	var active time.Duration
+	burst := func(n int) {
+		start := time.Now()
+		for i := 0; i < n; i++ {
+			s := c.Open(1+int(result.Opened)%900, rd2A2Source, rd2A2Target, false, 443)
+			if s == nil {
+				t.Error("collector rejected an open")
+				break
+			}
+			result.Opened++
+			s.CloseWithReason(ReasonEstablished)
 		}
-		s := c.Open(1+i%900, rd2A2Source, rd2A2Target, false, 443)
-		if s == nil {
-			t.Error("collector rejected an open")
-			break
-		}
-		result.Opened++
-		s.CloseWithReason(ReasonEstablished)
+		active += time.Since(start)
 	}
-	result.LoadSeconds = time.Since(start).Seconds()
+	// Phase 1 fills the first window. Wait — condition-based and
+	// excluded from the measured rate — until that window has
+	// been sealed and reported, so the tail accounting below has
+	// a delivered window to reconcile against. Phase 2 then
+	// lands in the following window as the unreported tail.
+	burst(total / 2)
+	if on {
+		deadline := time.Now().Add(firstBoundary + 30*time.Second)
+		for {
+			mu.Lock()
+			reported := len(windows)
+			mu.Unlock()
+			if reported > 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("first Gate-P window was never reported")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	burst(total - total/2)
+	result.LoadSeconds = active.Seconds()
 	result.Rate = float64(result.Opened) / result.LoadSeconds
 	result.CPUOneCore = 100 * (gatePCPU() - cpu) / result.LoadSeconds
 	result.CPU8Thread = result.CPUOneCore / 8

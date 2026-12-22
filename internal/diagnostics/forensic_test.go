@@ -133,8 +133,25 @@ func TestSpaceSavingTopK(t *testing.T) {
 		s.Add(key)
 	}
 	top := s.Top(5)
-	if len(top) == 0 || top[0].key != 1 && top[0].key != 2 {
-		t.Fatalf("unexpected top: %+v", top)
+	// F-N-10-02: key=1 was added 900 times and key=2 exactly 100
+	// times, so the ranking is fully determined: first place must
+	// be key=1 with total 900, second key=2 with total 100, and
+	// the whole result must be in descending total order. The
+	// previous condition also accepted key=2 in first place,
+	// letting a Top ordering regression pass.
+	if len(top) != 2 {
+		t.Fatalf("top=%+v, want exactly the 2 distinct keys", top)
+	}
+	if top[0].key != 1 || top[0].count+top[0].estimate != 900 {
+		t.Fatalf("top[0]=%+v, want key=1 total=900", top[0])
+	}
+	if top[1].key != 2 || top[1].count+top[1].estimate != 100 {
+		t.Fatalf("top[1]=%+v, want key=2 total=100", top[1])
+	}
+	for i := 1; i < len(top); i++ {
+		if top[i-1].count+top[i-1].estimate < top[i].count+top[i].estimate {
+			t.Fatalf("top not in descending order: %+v", top)
+		}
 	}
 	found1, found2 := false, false
 	for _, v := range top {
@@ -166,10 +183,40 @@ func TestSpaceSavingConcentrationScenarios(t *testing.T) {
 			if len(sketch.counters) != len(scenario.counts) {
 				t.Fatalf("counter count=%d, want %d", len(sketch.counters), len(scenario.counts))
 			}
+			// F-N-10-03: verify the actual per-key counts and
+			// the Top ordering, not just the counter
+			// cardinality: a defect that misattributes counts
+			// between keys (or misorders Top) must fail here.
+			got := make(map[uint64]uint64, len(sketch.counters))
 			for _, counter := range sketch.counters {
 				if counter.estimate != 0 {
 					t.Fatalf("no-replacement estimate=%d", counter.estimate)
 				}
+				got[counter.key] = counter.count
+			}
+			for key, want := range scenario.counts {
+				if got[key] != uint64(want) {
+					t.Fatalf("key=%d count=%d, want %d", key, got[key], want)
+				}
+			}
+			top := sketch.Top(len(scenario.counts))
+			if len(top) != len(scenario.counts) {
+				t.Fatalf("top len=%d, want %d", len(top), len(scenario.counts))
+			}
+			for i := 1; i < len(top); i++ {
+				if top[i-1].count+top[i-1].estimate < top[i].count+top[i].estimate {
+					t.Fatalf("top not in descending order: %+v", top)
+				}
+			}
+			wantMax := 0
+			for _, count := range scenario.counts {
+				if count > wantMax {
+					wantMax = count
+				}
+			}
+			if top[0].count+top[0].estimate != uint64(wantMax) {
+				t.Fatalf("top[0] total=%d, want scenario max %d: %+v",
+					top[0].count+top[0].estimate, wantMax, top)
 			}
 		})
 	}
@@ -190,6 +237,26 @@ func TestSpaceSavingConcentrationScenarios(t *testing.T) {
 		for _, counter := range sketch.counters {
 			if counter.count == 0 || counter.count+counter.estimate == 0 {
 				t.Fatalf("invalid counter: %+v", counter)
+			}
+		}
+		// F-N-10-03 (replacement path): every add must be
+		// accounted — the counters' totals sum to the number of
+		// adds — and Top must return all retained counters in
+		// descending total order.
+		var total uint64
+		for _, counter := range sketch.counters {
+			total += counter.count + counter.estimate
+		}
+		if want := uint64(20 * len(exact)); total != want {
+			t.Fatalf("counter totals sum=%d, want %d adds", total, want)
+		}
+		top := sketch.Top(SpaceSavingCapacity)
+		if len(top) != SpaceSavingCapacity {
+			t.Fatalf("top len=%d, want %d", len(top), SpaceSavingCapacity)
+		}
+		for i := 1; i < len(top); i++ {
+			if top[i-1].count+top[i-1].estimate < top[i].count+top[i].estimate {
+				t.Fatalf("top not in descending order at %d: %+v", i, top)
 			}
 		}
 	})
