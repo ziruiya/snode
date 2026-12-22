@@ -32,12 +32,19 @@ import (
 )
 
 const (
+	serviceName       = "snode.service"
+	legacyServiceName = "xboard-node.service"
+)
+
+// Install paths are vars (with the production values as defaults) so
+// tests can redirect them into temp dirs; production code never
+// reassigns them.
+var (
 	defaultConfigPath      = "/etc/snode/config.yml"
 	defaultMetaPath        = "/etc/snode/install-meta.json"
 	defaultCredentialsPath = "/etc/snode/credentials.env"
 	defaultBinaryPath      = "/usr/local/bin/snode"
 	defaultCLIPath         = "/usr/local/bin/sctl"
-	serviceName            = "snode.service"
 	serviceFilePath        = "/etc/systemd/system/snode.service"
 	defaultInstallRoot     = "/etc/snode"
 
@@ -48,7 +55,6 @@ const (
 	legacyCredentialsPath = "/etc/xboard-node/credentials.env"
 	legacyBinaryPath      = "/usr/local/bin/xboard-node"
 	legacyCLIPath         = "/usr/local/bin/xbctl"
-	legacyServiceName     = "xboard-node.service"
 	legacyServiceFilePath = "/etc/systemd/system/xboard-node.service"
 	legacyInstallRoot     = "/etc/xboard-node"
 	legacyCLISymlink      = "/usr/bin/xbctl"
@@ -139,7 +145,14 @@ type fileRootConfig struct {
 	Log3       *config.Log3Config       `yaml:"log3,omitempty"`
 	HealthPort int                      `yaml:"health_port,omitempty"`
 	Standalone *config.StandaloneConfig `yaml:"standalone,omitempty"`
-	Instances  []fileInstance           `yaml:"instances,omitempty"`
+	// F-N-02-27: the top-level panel/machine/nodes sections (the
+	// legacy single-instance config embedded in RootConfig) were
+	// accepted by validatePreservableConfigKeys but had no field
+	// here, so any rewrite silently dropped all three.
+	Panel     *filePanelConfig   `yaml:"panel,omitempty"`
+	Machine   *fileMachineConfig `yaml:"machine,omitempty"`
+	Nodes     []config.NodeEntry `yaml:"nodes,omitempty"`
+	Instances []fileInstance     `yaml:"instances,omitempty"`
 }
 
 type fileInstance struct {
@@ -775,6 +788,20 @@ func runBindAdd(mode string, args []string) error {
 			return fmt.Errorf("flag %s is managed by bind and cannot be overridden", name)
 		}
 	}
+	// F-N-02-09: hold the operation lock for the WHOLE bind. The lock
+	// inside runConfigInit is released when it returns, so snapshot →
+	// rewrite → restart → rollback used to sit outside any critical
+	// section: a concurrent bind/unbind could interleave and this
+	// bind's rollback would restore its stale snapshot over the other
+	// section: a concurrent bind/unbind could interleave and this
+	// bind's rollback would restore its stale snapshot over the other
+	// operation's committed binding. runConfigInitLocked is used so
+	// the inner cycle does not try to take the same flock twice.
+	releaseLock, err := acquireOpLock(opLockPath(defaultMetaPath))
+	if err != nil {
+		return err
+	}
+	defer releaseLock()
 	// Build configInit args from bind args
 	initArgs := []string{
 		"--mode", mode,
@@ -788,18 +815,33 @@ func runBindAdd(mode string, args []string) error {
 	// Pass through remaining args (--panel-url, --token, --node-id, --machine-id, --kernel, etc.)
 	initArgs = append(initArgs, args...)
 
-	restore := snapshotFiles(defaultConfigPath, defaultCredentialsPath, defaultMetaPath)
-	if err := runConfigInit(initArgs); err != nil {
+	restore, snapErr := snapshotFiles(defaultConfigPath, defaultCredentialsPath, defaultMetaPath)
+	if snapErr != nil {
+		return fmt.Errorf("bind failed: %w", snapErr)
+	}
+	if err := runConfigInitLocked(initArgs); err != nil {
 		return fmt.Errorf("bind failed: %w", err)
 	}
 	// Restart service to pick up new config
 	fmt.Println("Restarting service...")
-	if err := runCommandTimeout(120*time.Second, "systemctl", "restart", serviceName); err != nil {
+	if err := systemctlRun(120*time.Second, "restart", serviceName); err != nil {
 		// F-N-01-12: a failed restart previously left the new binding
 		// on disk, silently taking effect at the next restart. Roll
 		// the files back and restart once more on the old config.
-		restore()
-		_ = runCommandTimeout(120*time.Second, "systemctl", "restart", serviceName)
+		// F-N-02-10: the rollback restart's result must not be
+		// discarded — if it also fails the service may be stopped on
+		// the restored files, and the operator must hear that, not
+		// just "binding rolled back".
+		// F-N-02-25: a failed restore is likewise reported, never
+		// folded into a bare "rolled back" claim.
+		rerr := restore()
+		serr := systemctlRun(120*time.Second, "restart", serviceName)
+		if rerr != nil {
+			return fmt.Errorf("service restart failed (%v) and rolling the binding back also failed: %w (restart on the restored files also reported: %v)", err, rerr, serr)
+		}
+		if serr != nil {
+			return fmt.Errorf("service restart failed, binding rolled back, but the service did not restart on the previous binding (it may be stopped): %w", serr)
+		}
 		return fmt.Errorf("service restart failed, binding rolled back: %w", err)
 	}
 	fmt.Println("Binding added successfully")
@@ -808,9 +850,6 @@ func runBindAdd(mode string, args []string) error {
 
 func runUpgrade(args []string) error {
 	if err := ensureRoot("upgrade"); err != nil {
-		return err
-	}
-	if err := migrateLegacyInstallIfPresent(); err != nil {
 		return err
 	}
 
@@ -839,6 +878,16 @@ func runUpgrade(args []string) error {
 	}
 	defer releaseLock()
 
+	// F-N-02-11: the legacy migration stops the old service and
+	// moves/deletes files, so it must run only AFTER the arguments
+	// have been parsed and validated and the operation lock is held —
+	// previously a mistyped --version triggered the irreversible
+	// migration first, and the migration ran unlocked against
+	// concurrent bind/unbind operations.
+	if err := migrateLegacyInstallIfPresent(); err != nil {
+		return err
+	}
+
 	arch := runtime.GOARCH
 	if arch != "amd64" && arch != "arm64" {
 		return fmt.Errorf("unsupported architecture: %s", arch)
@@ -862,13 +911,25 @@ func runUpgrade(args []string) error {
 	_ = os.Remove(newBinary)
 	_ = os.Remove(newCLI)
 
+	// F-N-02-12: fetch the SHA256SUMS manifest ONCE, before either
+	// artifact, and verify both artifacts against that single
+	// snapshot. Downloading each artifact first and fetching the
+	// manifest separately per artifact (four independent requests,
+	// no version pinning) let a publisher updating the "latest"
+	// release mid-upgrade mix artifacts and checksums from different
+	// builds and still pass verification.
+	manifest, err := fetchChecksumsManifest(targetVersion)
+	if err != nil {
+		return err
+	}
+
 	fmt.Printf("Downloading %s...\n", binaryURL)
-	if err := downloadVerifiedFile(binaryURL, binaryArtifact, targetVersion, newBinary); err != nil {
+	if err := downloadVerifiedFileWithManifest(binaryURL, binaryArtifact, newBinary, manifest); err != nil {
 		return fmt.Errorf("download binary: %w", err)
 	}
 
 	fmt.Printf("Downloading %s...\n", cliURL)
-	if err := downloadVerifiedFile(cliURL, cliArtifact, targetVersion, newCLI); err != nil {
+	if err := downloadVerifiedFileWithManifest(cliURL, cliArtifact, newCLI, manifest); err != nil {
 		os.Remove(newBinary)
 		return fmt.Errorf("download sctl: %w", err)
 	}
@@ -901,6 +962,23 @@ func runUpgrade(args []string) error {
 		}
 		if targetVersion != "latest" && !sameVersion(got, targetVersion) {
 			return cleanupFiles(newBinary, newCLI, fmt.Errorf("%s version check failed: got %s, want %s", probe.name, got, targetVersion))
+		}
+	}
+	// F-N-02-12: for "latest" there is no requested version to compare
+	// against, so at minimum the two artifacts must report the SAME
+	// version as each other — a mixed-build pair (binary from one
+	// release, sctl from another) must not be installed.
+	if targetVersion == "latest" {
+		binVer, err := runVersionProbe(newBinary, "-v")
+		if err != nil {
+			return cleanupFiles(newBinary, newCLI, fmt.Errorf("binary version check failed: %w", err))
+		}
+		cliVer, err := runVersionProbe(newCLI, "version")
+		if err != nil {
+			return cleanupFiles(newBinary, newCLI, fmt.Errorf("sctl version check failed: %w", err))
+		}
+		if binVer == "" || cliVer == "" || !sameVersion(binVer, cliVer) {
+			return cleanupFiles(newBinary, newCLI, fmt.Errorf("downloaded artifacts report different versions (snode %q, sctl %q); refusing a mixed-build upgrade", binVer, cliVer))
 		}
 	}
 
@@ -1104,29 +1182,48 @@ func runUninstall(args []string) error {
 
 	var warnings []string
 
-	// Stop and disable service
-	if fileExists(serviceFilePath) {
-		if err := runCommandTimeout(120*time.Second, "systemctl", "stop", serviceName); err != nil {
-			// F-N-01-27: if the service is still running, deleting its
-			// unit file and binaries leaves a live orphan process.
-			// Abort before any destructive step instead of warning
-			// and continuing.
-			return fmt.Errorf("uninstall aborted, service could not be stopped (process may still be running): %w", err)
+	// F-N-02-15: stop and disable BOTH layouts' services before
+	// removing anything. Previously only the new-layout unit was
+	// handled, and only when its unit file existed: a unit file
+	// missing while the process still ran, or a legacy-layout-only
+	// install, went straight to deleting binaries and symlinks,
+	// leaving an orphaned process or an install the old unit kept
+	// resurrecting. A service that cannot be proven stopped aborts
+	// the uninstall before any destructive step (F-N-01-27 rule,
+	// extended to both layouts).
+	for _, svc := range []struct{ name, unit string }{
+		{serviceName, serviceFilePath},
+		{legacyServiceName, legacyServiceFilePath},
+	} {
+		unitExists := fileExists(svc.unit)
+		active, stateErr := systemctlIsActive(svc.name)
+		if stateErr == nil && !active && !unitExists {
+			continue
 		}
-		if err := runCommandTimeout(60*time.Second, "systemctl", "disable", serviceName); err != nil {
-			warnings = append(warnings, fmt.Sprintf("disable service: %v", err))
+		if err := systemctlRun(120*time.Second, "stop", svc.name); err != nil {
+			stillActive, checkErr := systemctlIsActive(svc.name)
+			if checkErr != nil || stillActive {
+				return fmt.Errorf("uninstall aborted, service %s could not be stopped (process may still be running): %w", svc.name, err)
+			}
+		} else if stillActive, _ := systemctlIsActive(svc.name); stillActive {
+			return fmt.Errorf("uninstall aborted, service %s is still active after stop", svc.name)
 		}
-		if err := os.Remove(serviceFilePath); err != nil {
-			warnings = append(warnings, fmt.Sprintf("remove service file: %v", err))
+		if err := systemctlRun(60*time.Second, "disable", svc.name); err != nil {
+			warnings = append(warnings, fmt.Sprintf("disable service %s: %v", svc.name, err))
 		}
-		if err := runCommandTimeout(60*time.Second, "systemctl", "daemon-reload"); err != nil {
-			warnings = append(warnings, fmt.Sprintf("daemon-reload: %v", err))
+		if unitExists {
+			if err := os.Remove(svc.unit); err != nil {
+				warnings = append(warnings, fmt.Sprintf("remove service file %s: %v", svc.unit, err))
+			}
 		}
+	}
+	if err := systemctlRun(60*time.Second, "daemon-reload"); err != nil {
+		warnings = append(warnings, fmt.Sprintf("daemon-reload: %v", err))
 	}
 
 	// Remove binaries, symlinks, and upgrade leftovers (.bak rollback
 	// copies and .new partial downloads — F-N-01-30).
-	removePaths := []string{defaultBinaryPath, defaultCLIPath, defaultCLISymlink, legacyBinaryPath, legacyCLIPath, legacyCLISymlink,
+	removePaths := []string{defaultBinaryPath, defaultCLIPath, defaultCLISymlink, legacyBinaryPath, legacyCLIPath, legacyCLISymlink, legacyServiceFilePath,
 		defaultBinaryPath + ".bak", defaultCLIPath + ".bak", legacyBinaryPath + ".bak", legacyCLIPath + ".bak",
 		filepath.Join(filepath.Dir(defaultBinaryPath), ".snode.new"),
 		filepath.Join(filepath.Dir(defaultCLIPath), ".sctl.new"),
@@ -1261,13 +1358,10 @@ func checksumsURL(version string) string {
 	return effectiveDownloadBase() + "/download/" + version + "/SHA256SUMS"
 }
 
-// fetchExpectedSHA256 downloads the release SHA256SUMS manifest and returns
-// the expected digest for artifact. It fails closed: a fetch error, a
-// malformed manifest or a missing entry is an error, never a skip.
-func fetchExpectedSHA256(artifact, version string) (string, error) {
-	if err := validateDownloadBase(); err != nil {
-		return "", fmt.Errorf("fetch checksums: %w", err)
-	}
+// fetchChecksumsManifest downloads the release SHA256SUMS manifest
+// once and returns its full text, so every artifact of one upgrade is
+// verified against the same snapshot (F-N-02-12).
+func fetchChecksumsManifest(version string) (string, error) {
 	client := downloadHTTPClient(30 * time.Second)
 	req, err := http.NewRequest(http.MethodGet, checksumsURL(version), nil)
 	if err != nil {
@@ -1286,7 +1380,21 @@ func fetchExpectedSHA256(artifact, version string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("read checksums: %w", err)
 	}
-	return parseSHA256SUMS(string(body), artifact)
+	return string(body), nil
+}
+
+// fetchExpectedSHA256 downloads the release SHA256SUMS manifest and returns
+// the expected digest for artifact. It fails closed: a fetch error, a
+// malformed manifest or a missing entry is an error, never a skip.
+func fetchExpectedSHA256(artifact, version string) (string, error) {
+	if err := validateDownloadBase(); err != nil {
+		return "", fmt.Errorf("fetch checksums: %w", err)
+	}
+	manifest, err := fetchChecksumsManifest(version)
+	if err != nil {
+		return "", err
+	}
+	return parseSHA256SUMS(manifest, artifact)
 }
 
 // parseSHA256SUMS extracts the digest for artifact from sha256sum-format
@@ -1346,11 +1454,22 @@ func verifyFileSHA256(path, expected string) error {
 // file must never be executed or installed unless this returns nil; on any
 // failure the unverified file is removed.
 func downloadVerifiedFile(url, artifact, version, dest string) error {
+	manifest, err := fetchChecksumsManifest(version)
+	if err != nil {
+		return err
+	}
+	return downloadVerifiedFileWithManifest(url, artifact, dest, manifest)
+}
+
+// downloadVerifiedFileWithManifest is downloadVerifiedFile against a
+// manifest the caller already fetched, so a multi-artifact operation
+// verifies every artifact against ONE manifest snapshot (F-N-02-12).
+func downloadVerifiedFileWithManifest(url, artifact, dest, manifest string) error {
 	if err := downloadFile(url, dest); err != nil {
 		os.Remove(dest)
 		return err
 	}
-	expected, err := fetchExpectedSHA256(artifact, version)
+	expected, err := parseSHA256SUMS(manifest, artifact)
 	if err != nil {
 		os.Remove(dest)
 		return err
@@ -1424,6 +1543,28 @@ func runCommandTimeout(timeout time.Duration, name string, args ...string) error
 		return err
 	}
 	return nil
+}
+
+// systemctlRun / systemctlIsActive are the systemctl entry points for
+// the xbctl lifecycle paths. They are package-level variables so tests
+// can substitute a fake systemctl and exercise bind/unbind/uninstall/
+// migration behaviour without a live systemd (F-N-02-09..45 tests).
+var systemctlRun = func(timeout time.Duration, args ...string) error {
+	return runCommandTimeout(timeout, "systemctl", args...)
+}
+
+var systemctlIsActive = func(name string) (bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "systemctl", "is-active", name).Output()
+	state := strings.TrimSpace(string(out))
+	if state == "active" {
+		return true, nil
+	}
+	if err != nil && state == "" {
+		return false, fmt.Errorf("systemctl is-active %s: %w", name, err)
+	}
+	return false, nil
 }
 
 func parseOutput(args []string) string {
@@ -1584,31 +1725,54 @@ func removeBinding(panelURL string, nodeID int, machineID int, instanceID string
 		}
 		return fmt.Errorf("binding not found: panel=%s machine_id=%d", panelURL, machineID)
 	}
-	restore := snapshotFiles(defaultConfigPath, defaultCredentialsPath, defaultMetaPath)
+	restore, snapErr := snapshotFiles(defaultConfigPath, defaultCredentialsPath, defaultMetaPath)
+	if snapErr != nil {
+		return snapErr
+	}
+	// rollback restores the snapshotted files and reports restore
+	// failures instead of claiming a rollback that may not have
+	// happened (F-N-02-25). When this operation stopped the service
+	// (last-binding path), it also restarts it on the restored files
+	// (F-N-02-22); on the restart-failure path the same restart
+	// doubles as the recovery attempt (F-N-02-23).
+	serviceStopped := false
+	rollback := func(origErr error) error {
+		// Attempt BOTH the file restore and (when this operation
+		// stopped the service) the restart, even if one of them
+		// fails: a stopped service must not be left down just
+		// because the restore also hit trouble (F-N-02-22).
+		rerr := restore()
+		var serr error
+		if serviceStopped {
+			serr = systemctlRun(120*time.Second, "restart", serviceName)
+		}
+		if rerr != nil || serr != nil {
+			return fmt.Errorf("%w (additionally, rollback was incomplete: restore error: %v; service restart error: %v)", origErr, rerr, serr)
+		}
+		return origErr
+	}
 	if len(kept) == 0 {
 		// Last binding removed — stop the service FIRST to prevent a
 		// crash-loop, and treat a failed stop as fatal: previously
 		// the stop error was discarded while "Service stopped." was
 		// printed regardless (F-N-01-45).
-		if err := runCommandTimeout(120*time.Second, "systemctl", "stop", serviceName); err != nil {
+		if err := systemctlRun(120*time.Second, "stop", serviceName); err != nil {
 			return fmt.Errorf("stop service before removing last binding: %w", err)
 		}
+		serviceStopped = true
 		// F-N-01-43: also clear the embedded legacy single-instance config;
 		// otherwise writeRootConfig's legacy fallback would resurrect the
 		// removed binding as the sole instance.
 		root.Instances = nil
 		root.Config = config.Config{}
 		if err := writeRootConfig(defaultConfigPath, root); err != nil {
-			restore()
-			return err
+			return rollback(err)
 		}
 		if err := pruneCredentialKeys(defaultCredentialsPath, removed, kept); err != nil {
-			restore()
-			return err
+			return rollback(err)
 		}
 		if err := writeInstallMeta(defaultMetaPath, root); err != nil {
-			restore()
-			return err
+			return rollback(err)
 		}
 		fmt.Printf("removed %d binding(s)\n", len(removed))
 		fmt.Println("All bindings removed. Service stopped.")
@@ -1619,19 +1783,21 @@ func removeBinding(panelURL string, nodeID int, machineID int, instanceID string
 	root.Instances = kept
 	// Preserve top-level shared settings (log, kernel, etc.) — instances inherit from these.
 	if err := writeRootConfig(defaultConfigPath, root); err != nil {
-		restore()
-		return err
+		return rollback(err)
 	}
 	if err := pruneCredentialKeys(defaultCredentialsPath, removed, kept); err != nil {
-		restore()
-		return err
+		return rollback(err)
 	}
 	if err := writeInstallMeta(defaultMetaPath, root); err != nil {
-		restore()
-		return err
+		return rollback(err)
 	}
-	if err := runCommandTimeout(120*time.Second, "systemctl", "restart", serviceName); err != nil {
-		return err
+	if err := systemctlRun(120*time.Second, "restart", serviceName); err != nil {
+		// F-N-02-23: a failed restart here previously just returned
+		// the error with the binding already deleted on disk and the
+		// service possibly stopped — asymmetric with the add path's
+		// rollback promise. Restore the files and restart on them.
+		serviceStopped = true
+		return rollback(err)
 	}
 	fmt.Printf("removed %d binding(s)\n", len(removed))
 	return nil
@@ -1639,13 +1805,31 @@ func removeBinding(panelURL string, nodeID int, machineID int, instanceID string
 
 // writeFileAtomic writes via a same-directory temp file + rename so a
 // crash mid-write never leaves a truncated config/credentials file.
+// The temp file is created exclusively with a random name and the
+// requested permissions (F-N-02-24): the previous fixed "<path>.tmp"
+// name was predictable — a pre-planted symlink at that path redirected
+// the write, and a pre-planted 0644 file kept its wide permissions
+// because os.WriteFile only applies perm on creation.
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, perm); err != nil {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
+	tmpName := f.Name()
+	defer os.Remove(tmpName)
+	if err := f.Chmod(perm); err != nil {
+		f.Close()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
 		return err
 	}
 	return nil
@@ -1653,8 +1837,13 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 
 // snapshotFiles captures the current bytes of the given files so a
 // multi-file update can be rolled back when a later step fails
-// (F-N-01-44/78). Missing files are recorded as absent.
-func snapshotFiles(paths ...string) func() {
+// (F-N-01-44/78). A file that genuinely does not exist is recorded as
+// absent; any OTHER read error aborts with an error (F-N-02-25) —
+// previously every read error was recorded as "absent", so the
+// restore closure would DELETE a file that actually existed but could
+// not be read, and every restore write/delete error was discarded
+// while callers still reported "rolled back".
+func snapshotFiles(paths ...string) (func() error, error) {
 	type snap struct {
 		path string
 		data []byte
@@ -1663,17 +1852,30 @@ func snapshotFiles(paths ...string) func() {
 	snaps := make([]snap, 0, len(paths))
 	for _, path := range paths {
 		data, err := os.ReadFile(path)
-		snaps = append(snaps, snap{path: path, data: data, ok: err == nil})
-	}
-	return func() {
-		for _, s := range snaps {
-			if s.ok {
-				_ = writeFileAtomic(s.path, s.data, 0o600)
-			} else {
-				_ = os.Remove(s.path)
-			}
+		switch {
+		case err == nil:
+			snaps = append(snaps, snap{path: path, data: data, ok: true})
+		case os.IsNotExist(err):
+			snaps = append(snaps, snap{path: path, ok: false})
+		default:
+			return nil, fmt.Errorf("snapshot %s: %w", path, err)
 		}
 	}
+	return func() error {
+		var firstErr error
+		for _, s := range snaps {
+			var err error
+			if s.ok {
+				err = writeFileAtomic(s.path, s.data, 0o600)
+			} else if rmErr := os.Remove(s.path); rmErr != nil && !os.IsNotExist(rmErr) {
+				err = rmErr
+			}
+			if err != nil && firstErr == nil {
+				firstErr = fmt.Errorf("restore %s: %w", s.path, err)
+			}
+		}
+		return firstErr
+	}, nil
 }
 
 // knownRootConfigKeys / knownInstanceKeys list every YAML key that
@@ -1692,6 +1894,230 @@ var knownInstanceKeys = map[string]bool{
 	"log3": true, "cert": true, "log": true, "runtime": true,
 	"ws": true, "standalone": true, "health_port": true,
 	"nodes": true, "machine": true,
+}
+
+// Subkey sets for every mapping-typed section, mirroring the yaml tags
+// of the file* structs in this file and the config.* structs they are
+// converted from/to (F-N-02-26). Fields typed map[string]any
+// (custom_route/custom_outbound entries, dns_env, network_settings,
+// tls_settings) are free-form BY DESIGN — the structs carry them
+// verbatim — so their contents are not key-checked.
+var (
+	knownPanelKeys = map[string]bool{
+		"url": true, "token": true, "token_env": true,
+		"node_id": true, "node_type": true,
+	}
+	knownMachineKeys = map[string]bool{
+		"machine_id": true, "token": true, "token_env": true,
+		"diagnostics_asn_table": true,
+	}
+	knownKernelKeys = map[string]bool{
+		"type": true, "config_dir": true, "log_level": true,
+		"geo_data_dir": true, "custom_config": true,
+		"custom_route": true, "custom_outbound": true,
+	}
+	knownKernelOverrideKeys = map[string]bool{
+		"config_dir": true, "geo_data_dir": true,
+		"log_level": true, "custom_config": true,
+	}
+	knownLogKeys  = map[string]bool{"level": true, "output": true}
+	knownNodeKeys = map[string]bool{
+		"push_interval": true, "pull_interval": true,
+		"track_interval": true, "device_report_interval": true,
+	}
+	knownRuntimeKeys = map[string]bool{"gomemlimit": true, "gogc": true}
+	knownWSKeys      = map[string]bool{
+		"status_interval": true, "handshake_timeout": true,
+		"backoff_initial": true, "backoff_max": true,
+		"discovery_interval": true,
+	}
+	knownCertKeys = map[string]bool{
+		"auto_tls": true, "domain": true, "email": true,
+		"cert_file": true, "key_file": true, "cert_dir": true,
+		"http_port": true, "cert_mode": true, "dns_provider": true,
+		"dns_env": true, "cert_content": true, "key_content": true,
+	}
+	knownLog3Keys = map[string]bool{
+		"disabled": true, "data_dir": true, "poll_every_seconds": true,
+		"browse_log_export": true, "browse_log_hits": true,
+	}
+	knownNodeEntryKeys = map[string]bool{
+		"node_id": true, "node_type": true, "kernel": true, "cert": true,
+	}
+	knownStandaloneKeys = map[string]bool{
+		"enabled": true, "node": true, "users": true,
+	}
+	knownStandaloneNodeKeys = map[string]bool{
+		"protocol": true, "listen_ip": true, "server_port": true,
+		"network": true, "network_settings": true, "routes": true,
+		"custom_route_rules": true, "cipher": true, "plugin": true,
+		"plugin_opts": true, "server_key": true, "tls": true,
+		"flow": true, "decryption": true, "tls_settings": true,
+		"host": true, "server_name": true, "version": true,
+		"up_mbps": true, "down_mbps": true, "obfs": true,
+		"obfs_password": true, "congestion_control": true,
+		"padding_scheme": true, "transport": true,
+		"traffic_pattern": true, "multiplex": true,
+		"accept_proxy_protocol": true,
+	}
+	knownStandaloneRouteKeys = map[string]bool{
+		"id": true, "match": true, "action": true, "action_value": true,
+	}
+	knownStandaloneCustomRouteKeys = map[string]bool{
+		"name": true, "disabled": true, "match": true, "action": true,
+	}
+	knownStandaloneMatchKeys = map[string]bool{
+		"domains": true, "domain_suffixes": true, "ip_cidrs": true,
+		"ports": true, "networks": true, "source_cidrs": true,
+		"source_ports": true,
+	}
+	knownStandaloneActionKeys = map[string]bool{"type": true, "target": true}
+	knownStandaloneUserKeys   = map[string]bool{
+		"id": true, "uuid": true, "speed_limit": true, "device_limit": true,
+	}
+	knownMultiplexKeys = map[string]bool{
+		"enabled": true, "protocol": true, "max_connections": true,
+		"min_streams": true, "max_streams": true, "padding": true,
+		"brutal": true,
+	}
+	knownBrutalKeys = map[string]bool{
+		"enabled": true, "up_mbps": true, "down_mbps": true,
+	}
+)
+
+// validateMappingKeys rejects any key of a mapping node that is not in
+// the allowed set, reporting the dotted path for operator clarity.
+func validateMappingKeys(node *yaml.Node, allowed map[string]bool, path string) error {
+	if node == nil || node.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		key := node.Content[i].Value
+		if !allowed[key] {
+			return fmt.Errorf("config field %q is not preserved by sctl; refusing to rewrite config", path+key)
+		}
+	}
+	return nil
+}
+
+func mappingChild(node *yaml.Node, key string) *yaml.Node {
+	if node == nil || node.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		if node.Content[i].Value == key {
+			return node.Content[i+1]
+		}
+	}
+	return nil
+}
+
+// validateSectionKeys checks the nested keys of one config section
+// (a whole Config, at top level or inside one instance) against the
+// structs that must round-trip it (F-N-02-26).
+func validateSectionKeys(section *yaml.Node, path string) error {
+	if section == nil || section.Kind != yaml.MappingNode {
+		return nil
+	}
+	checks := []struct {
+		key     string
+		allowed map[string]bool
+	}{
+		{"panel", knownPanelKeys},
+		{"machine", knownMachineKeys},
+		{"kernel", knownKernelKeys},
+		{"log", knownLogKeys},
+		{"node", knownNodeKeys},
+		{"runtime", knownRuntimeKeys},
+		{"ws", knownWSKeys},
+		{"cert", knownCertKeys},
+		{"log3", knownLog3Keys},
+	}
+	for _, c := range checks {
+		if child := mappingChild(section, c.key); child != nil {
+			if err := validateMappingKeys(child, c.allowed, path+c.key+"."); err != nil {
+				return err
+			}
+		}
+	}
+	if nodes := mappingChild(section, "nodes"); nodes != nil && nodes.Kind == yaml.SequenceNode {
+		for idx, item := range nodes.Content {
+			p := fmt.Sprintf("%snodes[%d].", path, idx)
+			if err := validateMappingKeys(item, knownNodeEntryKeys, p); err != nil {
+				return err
+			}
+			if k := mappingChild(item, "kernel"); k != nil {
+				if err := validateMappingKeys(k, knownKernelOverrideKeys, p+"kernel."); err != nil {
+					return err
+				}
+			}
+			if c := mappingChild(item, "cert"); c != nil {
+				if err := validateMappingKeys(c, knownCertKeys, p+"cert."); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if sa := mappingChild(section, "standalone"); sa != nil {
+		if err := validateStandaloneKeys(sa, path+"standalone."); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateStandaloneKeys(sa *yaml.Node, path string) error {
+	if err := validateMappingKeys(sa, knownStandaloneKeys, path); err != nil {
+		return err
+	}
+	if node := mappingChild(sa, "node"); node != nil {
+		if err := validateMappingKeys(node, knownStandaloneNodeKeys, path+"node."); err != nil {
+			return err
+		}
+		if routes := mappingChild(node, "routes"); routes != nil && routes.Kind == yaml.SequenceNode {
+			for idx, item := range routes.Content {
+				if err := validateMappingKeys(item, knownStandaloneRouteKeys, fmt.Sprintf("%snode.routes[%d].", path, idx)); err != nil {
+					return err
+				}
+			}
+		}
+		if rules := mappingChild(node, "custom_route_rules"); rules != nil && rules.Kind == yaml.SequenceNode {
+			for idx, item := range rules.Content {
+				p := fmt.Sprintf("%snode.custom_route_rules[%d].", path, idx)
+				if err := validateMappingKeys(item, knownStandaloneCustomRouteKeys, p); err != nil {
+					return err
+				}
+				if m := mappingChild(item, "match"); m != nil {
+					if err := validateMappingKeys(m, knownStandaloneMatchKeys, p+"match."); err != nil {
+						return err
+					}
+				}
+				if a := mappingChild(item, "action"); a != nil {
+					if err := validateMappingKeys(a, knownStandaloneActionKeys, p+"action."); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		if mp := mappingChild(node, "multiplex"); mp != nil {
+			if err := validateMappingKeys(mp, knownMultiplexKeys, path+"node.multiplex."); err != nil {
+				return err
+			}
+			if b := mappingChild(mp, "brutal"); b != nil {
+				if err := validateMappingKeys(b, knownBrutalKeys, path+"node.multiplex.brutal."); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if users := mappingChild(sa, "users"); users != nil && users.Kind == yaml.SequenceNode {
+		for idx, item := range users.Content {
+			if err := validateMappingKeys(item, knownStandaloneUserKeys, fmt.Sprintf("%susers[%d].", path, idx)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func validatePreservableConfigKeys(data []byte) error {
@@ -1718,7 +2144,7 @@ func validatePreservableConfigKeys(data []byte) error {
 		if seq.Kind != yaml.SequenceNode {
 			continue
 		}
-		for _, item := range seq.Content {
+		for idx, item := range seq.Content {
 			if item.Kind != yaml.MappingNode {
 				continue
 			}
@@ -1728,9 +2154,14 @@ func validatePreservableConfigKeys(data []byte) error {
 					return fmt.Errorf("instance field %q is not preserved by sctl; refusing to rewrite config", ikey)
 				}
 			}
+			if err := validateSectionKeys(item, fmt.Sprintf("instances[%d].", idx)); err != nil {
+				return err
+			}
 		}
 	}
-	return nil
+	// The top level is itself a (legacy/defaults) section: its nested
+	// keys must round-trip too.
+	return validateSectionKeys(rootNode, "")
 }
 
 func loadWritableRootConfig(path string) (*config.RootConfig, error) {
@@ -1827,6 +2258,29 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 	}
 	if p.Standalone != nil {
 		out.Standalone = p.Standalone
+	}
+	// F-N-02-27: carry the top-level panel/machine/nodes sections
+	// (legacy single-instance identity living alongside instances)
+	// through the rewrite instead of dropping them.
+	if p.Panel.URL != "" || p.Panel.Token != "" || p.Panel.TokenEnv != "" || p.Panel.NodeID != 0 || p.Panel.NodeType != "" {
+		out.Panel = &filePanelConfig{
+			URL:      p.Panel.URL,
+			Token:    p.Panel.Token,
+			TokenEnv: p.Panel.TokenEnv,
+			NodeID:   p.Panel.NodeID,
+			NodeType: p.Panel.NodeType,
+		}
+	}
+	if p.Machine != nil {
+		out.Machine = &fileMachineConfig{
+			MachineID:           p.Machine.MachineID,
+			Token:               p.Machine.Token,
+			TokenEnv:            p.Machine.TokenEnv,
+			DiagnosticsASNTable: p.Machine.DiagnosticsASNTable,
+		}
+	}
+	if len(p.Nodes) > 0 {
+		out.Nodes = p.Nodes
 	}
 
 	for _, inst := range instances {
@@ -1992,6 +2446,19 @@ func validateMarshalledConfig(data []byte, out fileRootConfig, instances []confi
 	// the same field-level loss must be caught there.
 	if top != nil {
 		gotTop := check.Config
+		// F-N-02-27: the instance-count check cannot see the top-level
+		// sections; verify panel/machine/nodes explicitly so a rewrite
+		// that would drop them is refused instead of written.
+		if gotTop.Panel != top.Panel {
+			return errors.New("validate marshalled config: top-level panel section would not round-trip; refusing to write")
+		}
+		if (gotTop.Machine == nil) != (top.Machine == nil) ||
+			(gotTop.Machine != nil && top.Machine != nil && *gotTop.Machine != *top.Machine) {
+			return errors.New("validate marshalled config: top-level machine section would not round-trip; refusing to write")
+		}
+		if len(gotTop.Nodes) != len(top.Nodes) {
+			return errors.New("validate marshalled config: top-level nodes section would not round-trip; refusing to write")
+		}
 		if gotTop.HealthPort != top.HealthPort ||
 			!configSubsectionEqual(gotTop.Kernel, top.Kernel) ||
 			!configSubsectionEqual(gotTop.Log, top.Log) ||
@@ -2070,7 +2537,12 @@ func writeFileAtomicWithBackup(path string, data []byte, perm os.FileMode) error
 		if err != nil {
 			return fmt.Errorf("read existing config for backup: %w", err)
 		}
-		if err := os.WriteFile(path+".bak", existing, perm); err != nil {
+		// F-N-02-31: write the backup through writeFileAtomic — a
+		// plain os.WriteFile follows a pre-planted symlink at
+		// <path>.bak (writing the whole current config, tokens
+		// included, wherever it points, as root) and keeps a
+		// pre-planted wide-permission .bak's permissions.
+		if err := writeFileAtomic(path+".bak", existing, perm); err != nil {
 			return fmt.Errorf("backup existing config: %w", err)
 		}
 	} else if !os.IsNotExist(err) {
@@ -2445,6 +2917,18 @@ func runConfig(args []string) error {
 //	INSTANCE_ID=<generated-id>
 //	ENV_KEY=<credential-env-var-name>
 func runConfigInit(args []string) error {
+	return runConfigInitImpl(args, false)
+}
+
+// runConfigInitLocked is runConfigInit for a caller that already
+// holds the operation lock (bind, F-N-02-09): the flock must not be
+// taken twice, but everything else — validation, merge, snapshot,
+// rollback — is identical.
+func runConfigInitLocked(args []string) error {
+	return runConfigInitImpl(args, true)
+}
+
+func runConfigInitImpl(args []string, callerHoldsLock bool) error {
 	var (
 		configIn       string
 		configOut      string
@@ -2660,9 +3144,13 @@ func runConfigInit(args []string) error {
 	if lockAnchor == "" {
 		lockAnchor = defaultConfigPath
 	}
-	releaseLock, err := acquireOpLock(opLockPath(lockAnchor))
-	if err != nil {
-		return err
+	releaseLock := func() {}
+	if !callerHoldsLock {
+		var err error
+		releaseLock, err = acquireOpLock(opLockPath(lockAnchor))
+		if err != nil {
+			return err
+		}
 	}
 	defer releaseLock()
 
@@ -2750,25 +3238,31 @@ func runConfigInit(args []string) error {
 	if metaPath != "" {
 		snapPaths = append(snapPaths, metaPath)
 	}
-	restore := snapshotFiles(snapPaths...)
-	if err := writeRootConfig(configOut, root); err != nil {
-		restore()
+	restore, snapErr := snapshotFiles(snapPaths...)
+	if snapErr != nil {
+		return snapErr
+	}
+	rollbackOnErr := func(err error) error {
+		if rerr := restore(); rerr != nil {
+			return fmt.Errorf("%w (additionally, rolling back the partial update failed: %v)", err, rerr)
+		}
 		return err
+	}
+	if err := writeRootConfig(configOut, root); err != nil {
+		return rollbackOnErr(err)
 	}
 
 	// Write credentials.
 	if token != "" && credentialsOut != "" {
 		if err := mergeCredentials(credentialsIn, credentialsOut, envKey, token); err != nil {
-			restore()
-			return err
+			return rollbackOnErr(err)
 		}
 	}
 
 	// Write install-meta.json.
 	if metaPath != "" {
 		if err := writeInstallMetaVersioned(metaPath, root, releaseVersion, instanceID); err != nil {
-			restore()
-			return err
+			return rollbackOnErr(err)
 		}
 	}
 
@@ -2839,6 +3333,16 @@ func mergeCredentials(srcPath, dstPath, key, value string) error {
 	// would be stored in a form that parses back differently.
 	if strings.ContainsAny(value, " \t#") {
 		return fmt.Errorf("credential value for %s contains a space, tab or '#', which EnvironmentFile parsing would truncate", key)
+	}
+	// F-N-02-42: an empty srcPath with a DIFFERENT existing dstPath
+	// must not start from an empty line set — the write below would
+	// silently erase every other instance's credential in dstPath,
+	// leaving only this one key. Fall back to the destination's own
+	// current content as the merge base. (The bind path passes
+	// in == out, so it never hit this; a direct `config init` with
+	// only --credentials-out did.)
+	if srcPath == "" && dstPath != "" {
+		srcPath = dstPath
 	}
 	var lines []string
 	if srcPath != "" {
@@ -3036,13 +3540,33 @@ func migrateLegacyInstallFilesAt(legacyRoot, newRoot string, legacyBins []string
 }
 
 // migrateLegacyService stops/disables the pre-rename systemd unit
-// (best effort) before migrateLegacyInstallFiles removes its file.
-func migrateLegacyService() {
+// before migrateLegacyInstallFiles removes its file. Stop/disable use
+// the same hard timeouts as every other systemctl call (F-N-02-45:
+// the unbounded runCommand could hang the migration forever) and a
+// failed stop is an ERROR, not a discarded best effort — deleting the
+// unit file under a still-running legacy process orphans it. After a
+// successful stop the unit file removal is followed by a
+// daemon-reload so systemd drops the deleted unit's in-memory state
+// even when the surrounding upgrade later fails during downloads.
+func migrateLegacyService() error {
 	if !fileExists(legacyServiceFilePath) {
-		return
+		return nil
 	}
-	_ = runCommand("systemctl", "stop", legacyServiceName)
-	_ = runCommand("systemctl", "disable", legacyServiceName)
+	if err := systemctlRun(120*time.Second, "stop", legacyServiceName); err != nil {
+		if active, checkErr := systemctlIsActive(legacyServiceName); checkErr != nil || active {
+			return fmt.Errorf("stop legacy service %s: %w", legacyServiceName, err)
+		}
+	}
+	if err := systemctlRun(60*time.Second, "disable", legacyServiceName); err != nil {
+		return fmt.Errorf("disable legacy service %s: %w", legacyServiceName, err)
+	}
+	return nil
+}
+
+func daemonReloadAfterLegacyUnitRemoval() {
+	if err := systemctlRun(60*time.Second, "daemon-reload"); err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: systemctl daemon-reload after legacy migration failed: %v\n", err)
+	}
 }
 
 // migrateLegacyInstallIfPresent runs the full legacy migration when
@@ -3051,8 +3575,17 @@ func migrateLegacyInstallIfPresent() error {
 	if _, err := os.Stat(legacyInstallRoot); err != nil && !fileExists(legacyServiceFilePath) && !fileExists(legacyBinaryPath) {
 		return nil
 	}
-	migrateLegacyService()
-	return migrateLegacyInstallFiles()
+	if err := migrateLegacyService(); err != nil {
+		return err
+	}
+	legacyUnitExisted := fileExists(legacyServiceFilePath)
+	if err := migrateLegacyInstallFiles(); err != nil {
+		return err
+	}
+	if legacyUnitExisted {
+		daemonReloadAfterLegacyUnitRemoval()
+	}
+	return nil
 }
 
 // loadInstallMetaCompat reads install meta from the new path,
