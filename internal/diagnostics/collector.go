@@ -181,6 +181,14 @@ func (c *Collector) SetGeneration(revision *uint64) {
 		}
 		return
 	}
+	if generation < c.generation {
+		// Monotonicity (F-N-08-19): a rolled-back or replayed older
+		// generation must not seal+reset over the current window or
+		// clear the churn baseline (c.previous). Only an equal
+		// generation (idempotent refresh, handled below) or a newer
+		// one may advance the lifecycle.
+		return
+	}
 	if c.enabled {
 		c.advance(now)
 		now = c.last
@@ -309,6 +317,10 @@ func (c *Collector) reset(start, since time.Time) {
 			forensic.portSeed = c.saltKey(binary.LittleEndian.AppendUint16(nil, forensic.port))
 		}
 		if c.forensicCollecting() {
+			// F-N-08-20: the forensic denominator is opened-plus-carried
+			// by contract, so a session carried into this window counts
+			// once toward forensicObserved in the new window.
+			c.forensicObserved++
 			if forensic.domainSession {
 				c.observeDomainForensic(s)
 			} else {
@@ -322,7 +334,8 @@ func (c *Collector) reset(start, since time.Time) {
 			}
 		}
 		// A carried session contributes activity, but only its start
-		// contributes to observed_connections.
+		// contributes to the M1 observed_connections; the forensic
+		// denominator above is opened-plus-carried by contract.
 	}
 }
 
@@ -437,10 +450,14 @@ func (c *Collector) openSession(now time.Time, user int, source, target netip.Ad
 	c.addActive(s)
 	c.observeShape(s)
 	c.observed++
-	c.forensicObserved++
 	c.bucket(c.users[user]).Opened++
 	s.contribution.Connections++
 	if c.forensicCollecting() && forensic != nil {
+		// F-N-08-23: only sessions actually admitted to forensic
+		// tracking dilute the forensic denominator; an open that was
+		// not collecting, or that overflowed into the untracked path,
+		// must not increment forensicObserved.
+		c.forensicObserved++
 		if forensic.domainSession && !target.IsValid() {
 			fu, counts := c.ensureForensicUser(user)
 			if fu != nil {
@@ -549,14 +566,19 @@ func (s *Session) closeWithFacts(now time.Time, setupFailed bool, reason CloseRe
 	c := s.collector
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if _, ok := c.active[s]; !ok {
+		// F-N-08-25: a close for a session that is not active (a
+		// duplicate Close, or a session that was never opened) must
+		// not release forensic budget or mutate session state;
+		// release is only ever the consequence of an actual
+		// active-session close below.
+		return
+	}
 	defer func() {
 		s.target = netip.Addr{}
 		s.targetValid = false
 		c.releaseForensicSession(s)
 	}()
-	if _, ok := c.active[s]; !ok {
-		return
-	}
 	delete(c.active, s)
 	if !c.enabled {
 		return

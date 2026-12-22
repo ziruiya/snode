@@ -520,8 +520,20 @@ func TestR3BlockedPersistCancelDoesNotSecondPersist(t *testing.T) {
 	if afterRelease != beforeRelease && afterRelease != beforeRelease+1 {
 		t.Fatalf("persist calls after release=%d, want %d or %d", afterRelease, beforeRelease, beforeRelease+1)
 	}
-	raw, err := os.ReadFile(ch.forensicState)
-	if err == nil && string(raw) != "1" {
-		t.Fatalf("persist state=%q, want 1", raw)
+	// F-N-08-12: the persisted-state assertion must not be vacuous:
+	// a read error (e.g. the state file is missing) fails the test,
+	// and the content must be exactly what the blocked persist
+	// wrote. Poll briefly because the blocked persist completes
+	// asynchronously once released.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		raw, err := os.ReadFile(ch.forensicState)
+		if err == nil && string(raw) == "1" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("persist state=%q, err=%v, want exactly \"1\"", raw, err)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }

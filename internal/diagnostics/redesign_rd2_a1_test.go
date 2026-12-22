@@ -349,7 +349,12 @@ func TestRD2_LIFE_L6_RolloverOrder(t *testing.T) {
 		}
 	}
 	ch.forensicQueue.mu.Unlock()
-	if len(receipts) != 1 || receipts[0].ObservedConnections != oldObserved ||
+	// F-N-08-23 (R2-P2-017): the forensic denominator counts only
+	// sessions actually admitted to forensic tracking. oldObserved is
+	// the M1 count (2 here, including the budget-exhausted untracked
+	// open), so the old-window forensic receipt must report 1, not the
+	// M1 count; equating the two counters was the audited defect.
+	if len(receipts) != 1 || receipts[0].ObservedConnections != 1 ||
 		!receipts[0].Start.Equal(oldStart) || !receipts[0].SketchOverflowSaturated || newObserved != 1 {
 		t.Fatalf("immutable old-window receipts=%+v, new observed=%d, drops=%d", receipts, newObserved, ch.forensicDrops.Load())
 	}
