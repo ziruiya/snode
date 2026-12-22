@@ -20,6 +20,9 @@ SERVICE_PATH="/etc/systemd/system/${SERVICE_NAME}"
 CLI_PATH="/usr/local/bin/sctl"
 INSTALLER_COPY_PATH="${INSTALL_ROOT}/install.sh"
 CLI_BINARY_SOURCE=""
+ALLOW_INSECURE_DOWNLOAD="${SNODE_ALLOW_INSECURE_DOWNLOAD:-0}"
+ALLOW_UNVERIFIED_LOCAL="${SNODE_ALLOW_UNVERIFIED_LOCAL:-0}"
+DOWNLOAD_CURL_ARGS=()
 DEFAULT_HEALTH_PORT=65530
 DEFAULT_KERNEL="singbox"
 DEFAULT_MODE="node"
@@ -37,8 +40,55 @@ LEGACY_SERVICE_PATH="/etc/systemd/system/xboard-node.service"
 # Effective download base: SNODE_DOWNLOAD_BASE (injectable) wins,
 # otherwise the built-in default above. Artifacts and the SHA256SUMS
 # manifest are always derived from this same effective base.
+#
+# TRUST-ANCHOR LIMITATION (F-NO-01-16 / cluster DB-03): the SHA256SUMS
+# manifest is served from the same origin as the artifacts it
+# describes, so the checksum is NOT an independent trust anchor:
+# whoever fully controls the release source can replace an artifact
+# and the manifest together and verification still passes. What the
+# checksum does protect against -- provided the transport cannot be
+# downgraded -- is in-flight tampering and partial compromise. The
+# mitigation implemented here is transport hardening: the base must be
+# https, and an http:// override is refused unless the operator
+# explicitly opts in (SNODE_ALLOW_INSECURE_DOWNLOAD=1 /
+# --allow-insecure-download).
 effective_download_base() {
     printf '%s' "${SNODE_DOWNLOAD_BASE:-$DEFAULT_DOWNLOAD_BASE}"
+}
+
+# validate_download_base enforces the https-only rule for the download
+# base and prepares DOWNLOAD_CURL_ARGS (curl https-only protocol and
+# redirect pinning). Exits 1 on a rejected base.
+validate_download_base() {
+    local base host
+    base=$(effective_download_base)
+    DOWNLOAD_CURL_ARGS=()
+    if [[ "$base" =~ [[:space:]] ]]; then
+        log_error "SNODE_DOWNLOAD_BASE must not contain whitespace: '${base}'"
+        exit 1
+    fi
+    case "$base" in
+        https://*)
+            host="${base#https://}"
+            host="${host%%/*}"
+            if [ -z "$host" ]; then
+                log_error "SNODE_DOWNLOAD_BASE has no host: '${base}'"
+                exit 1
+            fi
+            DOWNLOAD_CURL_ARGS=(--proto '=https' --proto-redir '=https')
+            ;;
+        http://*)
+            if [ "$ALLOW_INSECURE_DOWNLOAD" != "1" ]; then
+                log_error "SNODE_DOWNLOAD_BASE uses plaintext http://; refusing unauthenticated download source '${base}' (set SNODE_ALLOW_INSECURE_DOWNLOAD=1 or pass --allow-insecure-download to override)"
+                exit 1
+            fi
+            log_warn "INSECURE download base '${base}' accepted via explicit opt-in: artifacts and checksums travel over unauthenticated plaintext HTTP"
+            ;;
+        *)
+            log_error "SNODE_DOWNLOAD_BASE must be an https:// URL (got '${base}'); http:// requires SNODE_ALLOW_INSECURE_DOWNLOAD=1 / --allow-insecure-download"
+            exit 1
+            ;;
+    esac
 }
 
 ACTION="${DEFAULT_ACTION}"
@@ -193,6 +243,8 @@ usage() {
     --gomemlimit        Runtime GOMEMLIMIT value, e.g. 256MiB
     --gogc              Runtime GOGC value, e.g. 50
     --force-reconfigure Overwrite an existing install even if mode/target changed
+    --allow-insecure-download  Allow an http:// SNODE_DOWNLOAD_BASE (plaintext, unauthenticated; refused by default)
+    --allow-unverified-local-binary  Use a local binary (--binary/--sctl-binary or ./snode/./sctl) that has no matching SHA256SUMS entry
     --purge             With uninstall, delete /etc/snode too
     --yes, -y           Non-interactive confirmation for destructive operations
 
@@ -268,6 +320,14 @@ parse_args() {
                 ;;
             --force-reconfigure)
                 FORCE_RECONFIGURE=1
+                shift
+                ;;
+            --allow-insecure-download)
+                ALLOW_INSECURE_DOWNLOAD=1
+                shift
+                ;;
+            --allow-unverified-local-binary)
+                ALLOW_UNVERIFIED_LOCAL=1
                 shift
                 ;;
             --purge)
@@ -574,12 +634,16 @@ resolve_checksums_url() {
 # digest comes from the SHA256SUMS manifest published in the same release
 # as the artifact itself; an unreachable manifest, a missing entry or a
 # digest mismatch aborts before the artifact is executed or installed.
+# Note the trust-anchor limitation documented at effective_download_base:
+# manifest and artifact share one origin, so this is a transport /
+# partial-compromise check, not proof of publisher authenticity.
 verify_downloaded_artifact() {
     local file_path="$1"
     local artifact="$2"
+    validate_download_base
     resolve_checksums_url
     local sums_file="$TMP_DIR/SHA256SUMS.${artifact}"
-    if ! curl -fsSL "$CHECKSUMS_URL" -o "$sums_file"; then
+    if ! curl -fsSL "${DOWNLOAD_CURL_ARGS[@]}" "$CHECKSUMS_URL" -o "$sums_file"; then
         log_error "Failed to download SHA256SUMS manifest from ${CHECKSUMS_URL}; refusing unverified artifact ${artifact}"
         exit 1
     fi
@@ -597,17 +661,74 @@ verify_downloaded_artifact() {
     log_info "SHA256 verified for ${artifact}"
 }
 
+# verify_local_artifact <file> <canonical-artifact-name>
+# Local binaries (explicit --binary/--sctl-binary, or auto-detected
+# ./snode, ./snode-linux-*, ./sctl, ./sctl-linux-*) are NOT trusted by
+# default (F-NO-01-22 / F-NO-01-23): anyone able to write into the
+# directory the installer runs from could otherwise plant a trojan that
+# is executed and installed as root. The file must match a SHA256SUMS
+# entry in a manifest found next to the binary, next to this installer
+# script, or in the current directory (first manifest found wins; the
+# entry may use the file's basename or the canonical artifact name).
+# A digest mismatch is a hard failure. Only when no manifest/entry
+# exists may the operator explicitly opt in with
+# SNODE_ALLOW_UNVERIFIED_LOCAL=1 / --allow-unverified-local-binary.
+verify_local_artifact() {
+    local file_path="$1"
+    local artifact="$2"
+    local base_name
+    base_name=$(basename "$file_path")
+    local script_dir=""
+    if [ -n "${0:-}" ] && [ -f "$0" ]; then
+        script_dir=$(cd "$(dirname "$0")" && pwd)
+    fi
+    local dirs=("$(dirname "$file_path")")
+    if [ -n "$script_dir" ]; then
+        dirs+=("$script_dir")
+    fi
+    dirs+=(".")
+    local manifest="" d
+    for d in "${dirs[@]}"; do
+        if [ -f "${d}/SHA256SUMS" ]; then
+            manifest="${d}/SHA256SUMS"
+            break
+        fi
+    done
+    local expected=""
+    if [ -n "$manifest" ]; then
+        expected=$(awk -v n1="$base_name" -v n2="$artifact" '{n=$2; sub(/^\*/, "", n); if (n == n1 || n == n2) {print tolower($1); exit}}' "$manifest")
+    fi
+    if [[ "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+        local actual
+        actual=$(sha256sum "$file_path" | awk '{print tolower($1)}')
+        if [ "$actual" != "$expected" ]; then
+            log_error "SHA256 mismatch for local binary ${file_path}: manifest ${manifest} expects ${expected}, got ${actual}; refusing to run it"
+            exit 1
+        fi
+        log_info "SHA256 verified for local binary ${file_path} (manifest ${manifest})"
+        return 0
+    fi
+    if [ "$ALLOW_UNVERIFIED_LOCAL" = "1" ]; then
+        log_warn "Using UNVERIFIED local binary ${file_path} by explicit operator opt-in (--allow-unverified-local-binary)"
+        return 0
+    fi
+    log_error "Refusing unverified local binary ${file_path}: no SHA256SUMS entry for ${base_name} / ${artifact} found next to the binary, next to the installer, or in the current directory. Place a SHA256SUMS there, or pass --allow-unverified-local-binary if you accept the risk."
+    exit 1
+}
+
 stage_binary() {
     local staged="$TMP_DIR/snode"
     local local_src
     local_src=$(select_binary_source)
     if [ -n "$local_src" ]; then
         log_step "Using local binary: ${local_src}"
+        verify_local_artifact "$local_src" "snode-linux-${ARCH}"
         cp "$local_src" "$staged"
     else
+        validate_download_base
         resolve_download_url "snode-linux-${ARCH}"
         log_step "Downloading binary: ${DOWNLOAD_URL}"
-        if ! curl -fsSL "$DOWNLOAD_URL" -o "$staged"; then
+        if ! curl -fsSL "${DOWNLOAD_CURL_ARGS[@]}" "$DOWNLOAD_URL" -o "$staged"; then
             log_error "Failed to download binary from ${DOWNLOAD_URL}"
             exit 1
         fi
@@ -636,11 +757,13 @@ stage_sctl() {
     fi
     if [ -n "$local_src" ]; then
         log_step "Using local sctl binary: ${local_src}"
+        verify_local_artifact "$local_src" "sctl-linux-${ARCH}"
         cp "$local_src" "$staged"
     else
+        validate_download_base
         resolve_download_url "sctl-linux-${ARCH}"
         log_step "Downloading sctl: ${DOWNLOAD_URL}"
-        if ! curl -fsSL "$DOWNLOAD_URL" -o "$staged"; then
+        if ! curl -fsSL "${DOWNLOAD_CURL_ARGS[@]}" "$DOWNLOAD_URL" -o "$staged"; then
             log_error "Failed to download sctl from ${DOWNLOAD_URL}"
             exit 1
         fi
@@ -725,7 +848,13 @@ snapshot_files() {
     local path
     # NUL-delimited paths relative to /, including dotfiles and instance trees.
     find -H "${INSTALL_ROOT#/}" -mindepth 1 -path "${BACKUP_DIR#/}" -prune -o -print0 || return 1
-    for path in "$BINARY_PATH" "$CLI_PATH" "$SERVICE_PATH"; do
+    # Legacy layout too (F-NO-01-24): the backup is taken BEFORE
+    # migrate_legacy_install runs, so rollback can restore the
+    # pre-rename unit, binaries and config tree as well.
+    if [ -d "$LEGACY_INSTALL_ROOT" ]; then
+        find -H "${LEGACY_INSTALL_ROOT#/}" -mindepth 1 -print0 || return 1
+    fi
+    for path in "$BINARY_PATH" "$CLI_PATH" "$SERVICE_PATH" "$LEGACY_BINARY_PATH" "$LEGACY_CLI_PATH" "$LEGACY_SERVICE_PATH" "/usr/bin/xbctl"; do
         if [ -e "$path" ] || [ -L "$path" ]; then
             printf '%s\0' "${path#/}" || return 1
         fi
@@ -740,6 +869,7 @@ backup_existing_state() {
     if [ -f "$SERVICE_PATH" ]; then
         SERVICE_EXISTED=1
     fi
+    mkdir -p "$BACKUP_DIR" || return 1
     stage=$(mktemp -d "$BACKUP_DIR/.pending.XXXXXXXX") || return 1
     final="$BACKUP_DIR/$(date +%Y%m%d-%H%M%S)-${stage##*.}"
     # Flush agent state and hold writers stopped through replacement.
@@ -825,17 +955,21 @@ start_service() {
 }
 
 perform_install() {
-    migrate_legacy_install
     validate_install_request
-    detect_current_state
-    require_reconfigure_confirmation
     TMP_DIR=$(mktemp -d)
     ensure_dirs
+    # Backup BEFORE legacy migration (F-NO-01-24): migration deletes
+    # the old unit, binaries and config tree, so the state snapshot
+    # must exist first for rollback_install to restore the legacy
+    # layout too. snapshot_files covers both layouts.
+    backup_existing_state
+    migrate_legacy_install
+    detect_current_state
+    require_reconfigure_confirmation
     stage_binary
     stage_sctl
     render_config
     render_service
-    backup_existing_state
     install_staged_files
     start_service
 
@@ -850,7 +984,6 @@ perform_install() {
 }
 
 perform_upgrade() {
-    migrate_legacy_install
     detect_current_state
     if [ "$CURRENT_STATE" = "fresh" ]; then
         log_warn "No existing install found; falling back to install"
@@ -862,10 +995,14 @@ perform_upgrade() {
     fi
     TMP_DIR=$(mktemp -d)
     ensure_dirs
+    # Backup BEFORE legacy migration (F-NO-01-24), same rule as
+    # perform_install: the snapshot must cover the legacy layout
+    # before migration deletes any of it.
+    backup_existing_state
+    migrate_legacy_install
     stage_binary
     stage_sctl
     render_service
-    backup_existing_state
     install -m 755 "$TMP_DIR/snode" "$BINARY_PATH"
     install -m 755 "$TMP_DIR/sctl" "$CLI_PATH"
     ln -sf "$CLI_PATH" /usr/bin/sctl 2>/dev/null || true

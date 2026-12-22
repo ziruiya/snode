@@ -28,6 +28,10 @@ func releaseServer(t *testing.T, artifact string, payload []byte, manifest strin
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
+	// The fixture is a local plaintext test server; the production
+	// https-only download-base policy (F-N-02-04) is exercised
+	// separately in main_r2p109_test.go.
+	t.Setenv("SNODE_ALLOW_INSECURE_DOWNLOAD", "1")
 	old := downloadBase
 	downloadBase = srv.URL + "/releases"
 	t.Cleanup(func() { downloadBase = old })

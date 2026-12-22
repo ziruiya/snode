@@ -63,16 +63,60 @@ var (
 	// SNODE_DOWNLOAD_BASE, when set, overrides it (FP-N-08/09); the
 	// SHA256SUMS manifest is always derived from the same effective
 	// base as the artifacts (FIX-N1 same-source rule).
+	//
+	// TRUST-ANCHOR LIMITATION (F-N-02-04 / cluster DB-03): manifest and
+	// artifacts share one origin, so the checksum is NOT an independent
+	// trust anchor against a fully compromised release source; it only
+	// guards against in-flight tampering and partial compromise. The
+	// mitigation implemented here is transport hardening: the base must
+	// be https (an http:// override needs the explicit
+	// SNODE_ALLOW_INSECURE_DOWNLOAD=1 opt-in), and redirects may not
+	// downgrade https to http (see downloadHTTPClient).
 	downloadBase = "https://github.com/ziruiya/xboard-node/releases"
 )
 
 // effectiveDownloadBase returns SNODE_DOWNLOAD_BASE when set,
 // otherwise the built-in downloadBase default.
 func effectiveDownloadBase() string {
-	if v := os.Getenv("SNODE_DOWNLOAD_BASE"); v != "" {
+	if v := strings.TrimSpace(os.Getenv("SNODE_DOWNLOAD_BASE")); v != "" {
 		return strings.TrimSuffix(v, "/")
 	}
 	return downloadBase
+}
+
+// allowInsecureDownload reports whether the operator explicitly opted
+// in to plaintext-http download bases (SNODE_ALLOW_INSECURE_DOWNLOAD=1),
+// mirroring install.sh.
+func allowInsecureDownload() bool {
+	return os.Getenv("SNODE_ALLOW_INSECURE_DOWNLOAD") == "1"
+}
+
+// validateDownloadBase rejects a SNODE_DOWNLOAD_BASE override that is
+// not a clean https URL (F-N-02-04): no other scheme, no userinfo, no
+// empty host. http is accepted only under the explicit insecure opt-in.
+func validateDownloadBase() error {
+	raw := effectiveDownloadBase()
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid SNODE_DOWNLOAD_BASE %q: %w", raw, err)
+	}
+	if u.User != nil {
+		return fmt.Errorf("SNODE_DOWNLOAD_BASE %q must not contain userinfo", raw)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("SNODE_DOWNLOAD_BASE %q has no host", raw)
+	}
+	switch u.Scheme {
+	case "https":
+		return nil
+	case "http":
+		if allowInsecureDownload() {
+			return nil
+		}
+		return fmt.Errorf("SNODE_DOWNLOAD_BASE %q uses plaintext http; refusing unauthenticated download source (set SNODE_ALLOW_INSECURE_DOWNLOAD=1 to override)", raw)
+	default:
+		return fmt.Errorf("SNODE_DOWNLOAD_BASE %q must be an https:// URL", raw)
+	}
 }
 
 type instanceRow struct {
@@ -501,22 +545,103 @@ func systemctlPrefix() []string {
 
 // validateServicePassthrough checks extra args forwarded to
 // systemctl status / journalctl stay within the target service's
-// scope: flags are fine, but a bare positional argument could name a
-// DIFFERENT unit and must never reach a sudo'd systemctl (F-N-01-9).
+// scope. It is a flag WHITELIST (F-N-02-08): the earlier rule "any
+// dash-prefixed flag is fine" let flags such as --host/--machine
+// (retarget to another host/container), --root/--file/--directory
+// (read files outside the service's scope) and --no-block/--job-mode
+// (report success before the action completed) ride through the sudo
+// prefix -- a privilege-escalation channel for any low-privilege
+// account holding a NOPASSWD sudo rule for sctl. Only the read-only
+// display flags below are accepted; a bare positional argument could
+// name a DIFFERENT unit and must never reach a sudo'd systemctl
+// (F-N-01-9).
 var serviceValueFlags = map[string]bool{
 	"-n": true, "--lines": true, "--since": true, "--until": true,
-	"-o": true, "--output": true,
+	"-o": true, "--output": true, "-p": true, "--priority": true,
+}
+
+// serviceBoolFlags are the only value-less flags allowed through:
+// read-only display controls for systemctl status / journalctl.
+var serviceBoolFlags = map[string]bool{
+	"--no-pager": true, "-l": true, "--full": true,
+	"-f": true, "--follow": true, "--no-hostname": true,
+	"-e": true, "--pager-end": true, "-x": true, "--catalog": true,
+	"-q": true, "--quiet": true, "-r": true, "--reverse": true,
+	"--utc": true, "--no-tail": true,
+}
+
+var serviceOutputFormats = map[string]bool{
+	"short": true, "short-iso": true, "short-iso-precise": true,
+	"short-full": true, "short-precise": true, "short-monotonic": true,
+	"verbose": true, "export": true, "json": true, "json-pretty": true,
+	"json-sse": true, "cat": true, "with-unit": true,
+}
+
+var servicePriorityLevels = map[string]bool{
+	"emerg": true, "alert": true, "crit": true, "err": true,
+	"warning": true, "notice": true, "info": true, "debug": true,
+}
+
+func validateServiceFlagValue(flag, value string) error {
+	switch flag {
+	case "-n", "--lines":
+		if value == "" {
+			return fmt.Errorf("flag %s requires a numeric value", flag)
+		}
+		for _, r := range value {
+			if r < '0' || r > '9' {
+				return fmt.Errorf("invalid value %q for %s: must be a non-negative integer", value, flag)
+			}
+		}
+	case "-o", "--output":
+		if !serviceOutputFormats[value] {
+			return fmt.Errorf("invalid value %q for %s", value, flag)
+		}
+	case "-p", "--priority":
+		if len(value) == 1 && value[0] >= '0' && value[0] <= '7' {
+			return nil
+		}
+		if !servicePriorityLevels[value] {
+			return fmt.Errorf("invalid value %q for %s", value, flag)
+		}
+	case "--since", "--until":
+		if value == "" || strings.HasPrefix(value, "-") {
+			return fmt.Errorf("invalid value %q for %s", value, flag)
+		}
+	}
+	return nil
 }
 
 func validateServicePassthrough(args []string) error {
-	for i, a := range args {
-		if strings.HasPrefix(a, "-") {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			return fmt.Errorf("unexpected argument %q: only whitelisted flags for %s are accepted", a, serviceName)
+		}
+		name, value, hasValue := a, "", false
+		if eq := strings.Index(a, "="); eq >= 0 {
+			name, value, hasValue = a[:eq], a[eq+1:], true
+		}
+		if serviceBoolFlags[name] {
+			if hasValue {
+				return fmt.Errorf("flag %s does not take a value", name)
+			}
 			continue
 		}
-		if i > 0 && serviceValueFlags[args[i-1]] {
+		if serviceValueFlags[name] {
+			if !hasValue {
+				if i+1 >= len(args) {
+					return fmt.Errorf("flag %s requires a value", name)
+				}
+				i++
+				value = args[i]
+			}
+			if err := validateServiceFlagValue(name, value); err != nil {
+				return err
+			}
 			continue
 		}
-		return fmt.Errorf("unexpected argument %q: only flags for %s are accepted", a, serviceName)
+		return fmt.Errorf("flag %q is not allowed for %s: only whitelisted read-only flags are accepted", a, serviceName)
 	}
 	return nil
 }
@@ -1037,8 +1162,34 @@ func resolveDownloadURL(artifact, version string) string {
 // tens of megabytes; 1 GiB is generous headroom.
 const maxDownloadBytes = 1 << 30
 
+// downloadHTTPClient returns the client used for release downloads
+// (F-N-02-17): redirects are capped and may never downgrade https to
+// http (or carry userinfo), so a redirect served by the release CDN
+// cannot silently move the artifact or the checksum manifest onto a
+// plaintext channel where both could be replaced together.
+func downloadHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			if req.URL.User != nil {
+				return fmt.Errorf("refusing redirect to %s: userinfo not allowed", req.URL.Redacted())
+			}
+			if req.URL.Scheme != "https" && !allowInsecureDownload() {
+				return fmt.Errorf("refusing redirect to %s: downloads must stay on https (no downgrade)", req.URL.Redacted())
+			}
+			return nil
+		},
+	}
+}
+
 func downloadFile(url, dest string) error {
-	client := &http.Client{Timeout: 120 * time.Second}
+	if err := validateDownloadBase(); err != nil {
+		return err
+	}
+	client := downloadHTTPClient(120 * time.Second)
 	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
 		return err
@@ -1090,7 +1241,10 @@ func checksumsURL(version string) string {
 // the expected digest for artifact. It fails closed: a fetch error, a
 // malformed manifest or a missing entry is an error, never a skip.
 func fetchExpectedSHA256(artifact, version string) (string, error) {
-	client := &http.Client{Timeout: 30 * time.Second}
+	if err := validateDownloadBase(); err != nil {
+		return "", fmt.Errorf("fetch checksums: %w", err)
+	}
+	client := downloadHTTPClient(30 * time.Second)
 	req, err := http.NewRequest(http.MethodGet, checksumsURL(version), nil)
 	if err != nil {
 		return "", fmt.Errorf("fetch checksums: %w", err)
