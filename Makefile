@@ -6,7 +6,7 @@ LDFLAGS := -s -w -X main.version=$(VERSION) -X main.buildTime=$(BUILD_TIME) -X m
 
 # Build for current platform
 build:
-	go build -ldflags "$(LDFLAGS)" -tags "with_quic with_utls with_wireguard with_clash_api" -o snode ./cmd/xboard-node
+	go build -ldflags "$(LDFLAGS)" -tags "with_quic with_utls with_wireguard with_acme with_clash_api" -o snode ./cmd/xboard-node
 	go build -ldflags "$(LDFLAGS)" -o sctl ./cmd/xbctl
 
 # Build for Linux amd64
@@ -43,5 +43,6 @@ install: build
 	sudo mkdir -p /etc/snode
 	@if [ ! -f /etc/snode/config.yml ]; then \
 		sudo cp config.yml.example /etc/snode/config.yml; \
-		echo "Config copied to /etc/snode/config.yml - please edit it"; \
+		sudo chmod 600 /etc/snode/config.yml; \
+		echo "Config copied to /etc/snode/config.yml (0600) - please edit it"; \
 	fi

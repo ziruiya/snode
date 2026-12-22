@@ -1,5 +1,8 @@
 # Build stage
-FROM golang:1.26-alpine AS builder
+# Base images are pinned by digest (F-NO-01-01): a floating tag can be
+# silently re-pointed upstream; the digest makes builds reproducible
+# and any substitution detectable. Tags kept for readability.
+FROM golang:1.26-alpine@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe AS builder
 
 RUN apk add --no-cache git
 
@@ -15,17 +18,23 @@ COPY . .
 RUN CGO_ENABLED=0 go build -ldflags "-s -w \
     -X main.version=$(git describe --tags --always --dirty 2>/dev/null || echo dev) \
     -X main.buildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-    -tags "with_quic with_utls with_wireguard with_clash_api" \
+    -tags "with_quic with_utls with_wireguard with_acme with_clash_api" \
     -o snode ./cmd/xboard-node
 
 # Runtime stage — sing-box & xray-core are embedded as Go libraries
-FROM alpine:3.20
+FROM alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
 
 RUN apk add --no-cache ca-certificates tzdata
 
 COPY --from=builder /build/snode /usr/local/bin/snode
 
-RUN mkdir -p /etc/snode && chmod 700 /etc/snode
+# Run as a dedicated non-root user (F-NO-01-03): the process holds a
+# panel token, so a compromise must not equal host root. A mounted
+# config file must be readable by this user (own it by snode, 0600).
+RUN addgroup -S snode && adduser -S -G snode -H -h /etc/snode snode \
+    && mkdir -p /etc/snode \
+    && chown -R snode:snode /etc/snode \
+    && chmod 700 /etc/snode
 
 WORKDIR /etc/snode
 
@@ -50,6 +59,8 @@ WORKDIR /etc/snode
 #   certFile / CERT_FILE   → TLS cert path
 #   keyFile  / KEY_FILE    → TLS key path
 #   logLevel / LOG_LEVEL   → log level
+
+USER snode
 
 ENTRYPOINT ["snode"]
 CMD ["-c", "/etc/snode/config.yml"]

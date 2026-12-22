@@ -19,6 +19,7 @@ SERVICE_NAME="snode.service"
 SERVICE_PATH="/etc/systemd/system/${SERVICE_NAME}"
 CLI_PATH="/usr/local/bin/sctl"
 CLI_LINK_PATH="${CLI_LINK_PATH:-/usr/bin/sctl}"
+SERVICE_USER="snode"
 INSTALLER_COPY_PATH="${INSTALL_ROOT}/install.sh"
 CLI_BINARY_SOURCE=""
 ALLOW_INSECURE_DOWNLOAD="${SNODE_ALLOW_INSECURE_DOWNLOAD:-0}"
@@ -110,7 +111,7 @@ validate_download_base() {
 ACTION="${DEFAULT_ACTION}"
 MODE=""
 PANEL_URL=""
-TOKEN=""
+TOKEN="${SNODE_TOKEN:-}"
 NODE_ID=""
 NODE_TYPE=""
 MACHINE_ID=""
@@ -134,6 +135,7 @@ CURRENT_STATE="fresh"
 TMP_DIR=""
 BACKUP_PATH=""
 BACKUP_DIGEST=""
+BACKUP_KEEP=5
 BACKUP_STOPPED=0
 SERVICE_EXISTED=0
 LEGACY_SERVICE_EXISTED=0
@@ -166,7 +168,7 @@ load_health_port_from_config() {
     else
         parsed=$(grep -m1 'health_port:' "$cfg_path" 2>/dev/null | sed 's/.*health_port:[[:space:]]*//' | tr -cd '0-9')
     fi
-    if [ -n "$parsed" ] && [ "$parsed" -ge 0 ] 2>/dev/null; then
+    if [ -n "$parsed" ] && [ "$parsed" -ge 0 ] && [ "$parsed" -le 65535 ] 2>/dev/null; then
         HEALTH_PORT="$parsed"
         if [ "$HEALTH_PORT" -eq 0 ]; then
             HEALTH_ENABLED=0
@@ -275,6 +277,16 @@ rollback_install() {
         log_error "Backup restore failed"
         return 1
     fi
+    # Remove files this install created that are not in the snapshot
+    # (F-NO-01-29): restoring pre-existing files alone would leave a
+    # mixed new/old state behind while reporting success.
+    local created rel_path
+    for created in "$BINARY_PATH" "$CLI_PATH" "$SERVICE_PATH" "$CONFIG_FILE" "$CREDENTIALS_FILE" "$INSTALL_META" "$INSTALLER_COPY_PATH" /usr/bin/sctl; do
+        rel_path="${created#/}"
+        if ! tr '\0' '\n' <"$BACKUP_PATH/manifest" | grep -qxF "$rel_path"; then
+            rm -f "$created"
+        fi
+    done
     load_health_port_from_config "$CONFIG_FILE"
     systemctl daemon-reload || true
     if [ "$SERVICE_EXISTED" -eq 1 ] || [ -f "$SERVICE_PATH" ]; then
@@ -347,12 +359,12 @@ usage() {
 
   REQUIRED FOR NODE MODE:
     --panel, -a      Panel URL
-    --token, -t      Panel server token
+    --token, -t      Panel server token (deprecated: visible in ps/history; prefer SNODE_TOKEN env)
     --node-id, -n    Node ID
 
   REQUIRED FOR MACHINE MODE:
     --panel, -a       Panel URL
-    --token, -t       Machine token
+    --token, -t       Machine token (deprecated: visible in ps/history; prefer SNODE_TOKEN env)
     --machine-id      Machine ID
 
   OPTIONAL:
@@ -361,7 +373,7 @@ usage() {
     --version           Release version or latest (default: latest)
     --binary            Use a local snode binary path instead of downloading
     --sctl-binary      Use a local sctl binary path instead of downloading
-    --health-port       Local health port (default: 65530, use 0 to disable)
+    --health-port       Local health port (default: 65530, 0 disables, max 65535)
     --gomemlimit        Runtime GOMEMLIMIT value, e.g. 256MiB
     --gogc              Runtime GOGC value, e.g. 50
     --force-reconfigure Overwrite an existing install even if mode/target changed
@@ -371,8 +383,8 @@ usage() {
     --yes, -y           Non-interactive confirmation for destructive operations
 
   EXAMPLES:
-    sudo bash install.sh --panel https://panel.example.com --token TOKEN --node-id 1
-    sudo bash install.sh --panel https://panel.example.com --token TOKEN --machine-id 1
+    sudo env SNODE_TOKEN=TOKEN bash install.sh --panel https://panel.example.com --node-id 1
+    sudo env SNODE_TOKEN=TOKEN bash install.sh --panel https://panel.example.com --machine-id 1
     sudo bash install.sh upgrade
     sudo bash install.sh uninstall --purge --yes
 
@@ -401,6 +413,7 @@ require_arg_value() {
 
 parse_args() {
     local positional=()
+    local action_explicit=0
     while [ $# -gt 0 ]; do
         case "$1" in
             --mode|--panel|-a|--api|--token|-t|--node-id|-n|--node-type|-T|--machine-id|--kernel|-k|--version|--binary|--sctl-binary|--xbctl-binary|--health-port|--gomemlimit|--gogc)
@@ -410,6 +423,7 @@ parse_args() {
         case "$1" in
             install|upgrade|uninstall|status|help)
                 ACTION="$1"
+                action_explicit=1
                 shift
                 ;;
             --mode)
@@ -422,6 +436,7 @@ parse_args() {
                 ;;
             --token|-t)
                 TOKEN="$2"
+                log_warn "--token on the command line is visible in ps and shell history; prefer the SNODE_TOKEN environment variable"
                 shift 2
                 ;;
             --node-id|-n)
@@ -489,6 +504,11 @@ parse_args() {
                 ACTION="help"
                 shift
                 ;;
+            --*)
+                log_error "Unknown option: $1"
+                usage
+                exit 1
+                ;;
             *)
                 positional+=("$1")
                 shift
@@ -496,9 +516,26 @@ parse_args() {
         esac
     done
 
-    if [ ${#positional[@]} -gt 0 ] && [ "$ACTION" = "install" ]; then
+    if [ ${#positional[@]} -gt 0 ]; then
+        if [ "$action_explicit" -eq 1 ] || [ ${#positional[@]} -gt 1 ]; then
+            log_error "Unexpected arguments: ${positional[*]}"
+            usage
+            exit 1
+        fi
         ACTION="${positional[0]}"
     fi
+
+    # Validate the action here, before main() performs anything with
+    # system side effects (dependency installs included): a mistyped
+    # action must fail immediately (F-NO-01-18).
+    case "$ACTION" in
+        install|upgrade|uninstall|status|help) ;;
+        *)
+            log_error "Unknown action: $ACTION"
+            usage
+            exit 1
+            ;;
+    esac
 
     case "$KERNEL_TYPE" in
         singbox|SingBox|SINGBOX) KERNEL_TYPE="singbox" ;;
@@ -607,9 +644,27 @@ install_dependencies() {
     esac
 }
 
+ensure_service_user() {
+    # The systemd unit runs snode as this dedicated user (F-NO-01-27);
+    # create it idempotently before any file is installed for it.
+    if id "$SERVICE_USER" >/dev/null 2>&1; then
+        return
+    fi
+    if command -v useradd >/dev/null 2>&1; then
+        useradd --system --no-create-home --home-dir "$INSTALL_ROOT" --shell /usr/sbin/nologin "$SERVICE_USER" 2>/dev/null \
+            || useradd --system --no-create-home --home-dir "$INSTALL_ROOT" --shell /bin/false "$SERVICE_USER"
+    elif command -v adduser >/dev/null 2>&1; then
+        adduser -S -D -H -h "$INSTALL_ROOT" "$SERVICE_USER"
+    else
+        log_error "Cannot create service user ${SERVICE_USER}: neither useradd nor adduser available"
+        exit 1
+    fi
+}
+
 ensure_dirs() {
     mkdir -p "$INSTALL_ROOT" "$BACKUP_DIR"
     chmod 700 "$INSTALL_ROOT"
+    chown "$SERVICE_USER" "$INSTALL_ROOT" 2>/dev/null || true
 }
 
 validate_positive_int() {
@@ -648,8 +703,8 @@ validate_install_request() {
         log_error "Panel URL must be an http:// or https:// URL with a host, got: ${PANEL_URL}"
         exit 1
     fi
-    if ! [[ "$HEALTH_PORT" =~ ^[0-9]+$ ]]; then
-        log_error "health-port must be a non-negative integer"
+    if ! [[ "$HEALTH_PORT" =~ ^[0-9]+$ ]] || [ "${#HEALTH_PORT}" -gt 5 ] || [ "$HEALTH_PORT" -gt 65535 ]; then
+        log_error "health-port must be an integer between 0 and 65535"
         exit 1
     fi
     if [ "$HEALTH_PORT" -eq 0 ]; then
@@ -774,12 +829,21 @@ migrate_legacy_install() {
             # Any failed move aborts the migration and keeps the
             # legacy tree intact (same fail-closed rule as the Go side).
             local merge_failed=0 rel
+            # Carry symlinks as well as regular files (F-NO-01-25): the
+            # old loop matched only -type f, so symlinks were left behind
+            # and then deleted with the tree - silent data loss on the
+            # "successful" merge path.
             while IFS= read -r -d '' rel; do
-                if [ ! -e "${INSTALL_ROOT}/${rel}" ]; then
+                if [ ! -e "${INSTALL_ROOT}/${rel}" ] && [ ! -L "${INSTALL_ROOT}/${rel}" ]; then
                     mkdir -p "${INSTALL_ROOT}/$(dirname "$rel")" || { merge_failed=1; break; }
                     mv "${LEGACY_INSTALL_ROOT}/${rel}" "${INSTALL_ROOT}/${rel}" || { merge_failed=1; break; }
                 fi
-            done < <(cd "$LEGACY_INSTALL_ROOT" && find . -type f -print0)
+            done < <(cd "$LEGACY_INSTALL_ROOT" && find . \( -type f -o -type l \) -print0)
+            # Preserve empty directories too; non-empty ones are
+            # recreated implicitly by the moves above.
+            while IFS= read -r -d '' rel; do
+                mkdir -p "${INSTALL_ROOT}/${rel}" || { merge_failed=1; break; }
+            done < <(cd "$LEGACY_INSTALL_ROOT" && find . -type d -empty -print0)
             if [ "$merge_failed" -ne 0 ]; then
                 log_error "Legacy migration failed while merging ${LEGACY_INSTALL_ROOT}; legacy tree preserved, aborting"
                 return 1
@@ -1007,6 +1071,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+User=${SERVICE_USER}
+Group=${SERVICE_USER}
 WorkingDirectory=${INSTALL_ROOT}
 EnvironmentFile=-${CREDENTIALS_FILE}
 ExecStart=${BINARY_PATH} -c ${CONFIG_FILE}
@@ -1014,6 +1080,10 @@ Restart=always
 RestartSec=5
 LimitNOFILE=1048576
 NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=${INSTALL_ROOT}
+ProtectHome=true
 StandardOutput=journal
 StandardError=journal
 
@@ -1083,6 +1153,24 @@ backup_existing_state() {
     mv -T "$stage" "$final" || return 1
     BACKUP_DIGEST="$digest"
     BACKUP_PATH="$final"
+    prune_backups
+}
+
+prune_backups() {
+    # Retention for state snapshots (F-NO-01-28): every install/upgrade
+    # adds a full snapshot including credentials.env; keep only the
+    # newest BACKUP_KEEP snapshots so token copies and disk usage do
+    # not grow without bound.
+    local entries=() entry count i
+    while IFS= read -r entry; do
+        entries+=("$entry")
+    done < <(find "$BACKUP_DIR" -mindepth 1 -maxdepth 1 -type d -name '????????-??????-*' | sort)
+    count=${#entries[@]}
+    if [ "$count" -gt "$BACKUP_KEEP" ]; then
+        for ((i = 0; i < count - BACKUP_KEEP; i++)); do
+            rm -rf "${entries[i]}"
+        done
+    fi
 }
 
 stop_existing_service() {
@@ -1115,6 +1203,7 @@ install_staged_files() {
     install -m 755 "$TMP_DIR/snode" "$BINARY_PATH"
     install -m 600 "$TMP_DIR/config.yml" "$CONFIG_FILE"
     install -m 600 "$TMP_DIR/credentials.env" "$CREDENTIALS_FILE"
+    chown "$SERVICE_USER" "$CONFIG_FILE" "$CREDENTIALS_FILE"
     install -m 644 "$TMP_DIR/install-meta.json" "$INSTALL_META"
     if [ -f "$0" ] && [ "$(realpath "$0")" != "$(realpath "$INSTALLER_COPY_PATH" 2>/dev/null || echo "$INSTALLER_COPY_PATH")" ]; then
         install -m 755 "$0" "$INSTALLER_COPY_PATH"
@@ -1170,6 +1259,7 @@ start_service() {
 perform_install() {
     validate_install_request
     TMP_DIR=$(mktemp -d)
+    ensure_service_user
     ensure_dirs
     # Backup BEFORE legacy migration (F-NO-01-24): migration deletes
     # the old unit, binaries and config tree, so the state snapshot
@@ -1207,6 +1297,7 @@ perform_upgrade() {
         load_health_port_from_config "$CONFIG_FILE"
     fi
     TMP_DIR=$(mktemp -d)
+    ensure_service_user
     ensure_dirs
     # Backup BEFORE legacy migration (F-NO-01-24), same rule as
     # perform_install: the snapshot must cover the legacy layout
@@ -1216,6 +1307,10 @@ perform_upgrade() {
     stage_binary
     stage_sctl
     render_service
+    backup_existing_state
+    # The unit now runs as the service user; hand existing state files
+    # over so the service can still read them after the switch.
+    chown "$SERVICE_USER" "$CONFIG_FILE" "$CREDENTIALS_FILE" 2>/dev/null || true
     install -m 755 "$TMP_DIR/snode" "$BINARY_PATH"
     install -m 755 "$TMP_DIR/sctl" "$CLI_PATH"
     install_cli_link
@@ -1258,7 +1353,11 @@ perform_uninstall() {
         log_info "Removed ${INSTALL_ROOT}"
     else
         rm -f "$INSTALL_META"
-        log_info "Config preserved under ${INSTALL_ROOT}"
+        # Credentials never survive an uninstall (F-NO-01-31): the panel
+        # token must not linger on a retired node. Config is preserved,
+        # but the token must be supplied again on reinstall.
+        rm -f "$CREDENTIALS_FILE"
+        log_info "Credentials removed; config preserved under ${INSTALL_ROOT}"
     fi
     log_info "Uninstall complete"
 }
@@ -1288,6 +1387,24 @@ perform_status() {
     fi
 }
 
+INSTALL_LOCK_FILE="/var/lock/snode-install.lock"
+
+acquire_install_lock() {
+    # Serialise install/upgrade/uninstall (F-NO-01-33): concurrent runs
+    # share BACKUP_PATH and the same target paths and can interleave
+    # into a mixed-version install or roll back each other's work. The
+    # fd stays open for the lifetime of this process.
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>"$INSTALL_LOCK_FILE"
+        if ! flock -n 9; then
+            log_error "Another snode installer process is running (lock: $INSTALL_LOCK_FILE); refusing to run concurrently"
+            exit 1
+        fi
+    else
+        log_warn "flock not available; running without an install lock"
+    fi
+}
+
 main() {
     parse_args "$@"
     case "$ACTION" in
@@ -1306,17 +1423,25 @@ main() {
     detect_arch
     detect_os
     ensure_systemd
+
+    # Uninstall must not depend on the network or on installing
+    # anything (F-NO-01-32): dispatch it before install_dependencies.
+    if [ "$ACTION" = "uninstall" ]; then
+        acquire_install_lock
+        perform_uninstall
+        exit 0
+    fi
+
     install_dependencies
 
     case "$ACTION" in
         install)
+            acquire_install_lock
             perform_install
             ;;
         upgrade)
+            acquire_install_lock
             perform_upgrade
-            ;;
-        uninstall)
-            perform_uninstall
             ;;
         *)
             log_error "Unknown action: $ACTION"

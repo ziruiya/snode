@@ -4,12 +4,19 @@
 # user, and never commit it, paste it into tickets, or send it around.
 # Node Configuration
 # Top-level settings are inherited by all instances. Instance overrides take precedence.
+#
+# SECURITY: once filled in, this file contains the panel token. Keep the
+# installed copy at mode 0600 and never commit or share it.
 
 # ── Single node (simplest) ──
-# panel:
-#   url: "https://panel.example.com"
-#   token: "your-api-key"
-#   node_id: 1
+# This block is EFFECTIVE configuration, not a comment (F-NO-01-12):
+# installing this file as /etc/snode/config.yml gives the node a real
+# config instead of silently starting with an empty one. Replace the
+# placeholder values below before starting the node.
+panel:
+  url: "https://panel.example.com"
+  token: "your-api-key"
+  node_id: 1
 
 # ── Multiple instances ──
 # kernel:
