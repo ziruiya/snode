@@ -13,18 +13,70 @@ import (
 	"github.com/ziruiya/xboard-node/internal/model"
 )
 
-type stateMachineKernel struct {
-	*fakeKernel
-	reloads int
-	reject  bool
+// reloadReceipt is one recorded Reload invocation: exactly what the kernel
+// was handed, deep-copied so later mutation of the caller's values cannot
+// rewrite the receipt.
+type reloadReceipt struct {
+	candidate *model.NodeSpec
+	users     []model.UserSpec
+	tls       kernel.TLSCert
 }
 
-func (k *stateMachineKernel) Reload(*model.NodeSpec, []model.UserSpec, kernel.TLSCert) error {
+type stateMachineKernel struct {
+	*fakeKernel
+	reloads  int
+	reject   bool
+	receipts []reloadReceipt
+}
+
+func (k *stateMachineKernel) Reload(candidate *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	k.reloads++
+	receipt := reloadReceipt{
+		users: slices.Clone(users),
+		tls: kernel.TLSCert{
+			CertPEM: slices.Clone(tls.CertPEM),
+			KeyPEM:  slices.Clone(tls.KeyPEM),
+		},
+	}
+	if candidate != nil {
+		copied := *candidate
+		receipt.candidate = &copied
+	}
+	k.receipts = append(k.receipts, receipt)
 	if k.reject {
 		return kernel.ErrReloadKeepsRunning
 	}
 	return nil
+}
+
+// lastReloadReceipt returns the most recent Reload receipt, if any.
+func (k *stateMachineKernel) lastReloadReceipt() (reloadReceipt, bool) {
+	if len(k.receipts) == 0 {
+		return reloadReceipt{}, false
+	}
+	return k.receipts[len(k.receipts)-1], true
+}
+
+// requireLastReload asserts the kernel's most recent Reload received exactly
+// the given candidate (by config hash and port), user set and TLS material.
+func requireLastReload(t *testing.T, s *Service, k *stateMachineKernel, wantCandidate *model.NodeSpec, wantUsers []model.UserSpec) {
+	t.Helper()
+	receipt, ok := k.lastReloadReceipt()
+	if !ok {
+		t.Fatal("kernel received no Reload to inspect")
+	}
+	if receipt.candidate == nil || computeConfigHash(receipt.candidate) != computeConfigHash(wantCandidate) ||
+		receipt.candidate.ServerPort != wantCandidate.ServerPort {
+		t.Fatalf("kernel Reload candidate = %+v, want port %d with hash %s", receipt.candidate, wantCandidate.ServerPort, computeConfigHash(wantCandidate))
+	}
+	if !slices.Equal(receipt.users, wantUsers) {
+		t.Fatalf("kernel Reload users = %v, want %v", receipt.users, wantUsers)
+	}
+	wantTLS := s.cert.TLSCert()
+	if !slices.Equal(receipt.tls.CertPEM, wantTLS.CertPEM) || !slices.Equal(receipt.tls.KeyPEM, wantTLS.KeyPEM) {
+		t.Fatalf("kernel Reload TLS = cert %d bytes / key %d bytes, want cert %d bytes / key %d bytes",
+			len(receipt.tls.CertPEM), len(receipt.tls.KeyPEM), len(wantTLS.CertPEM), len(wantTLS.KeyPEM))
+	}
 }
 
 func stateMachineService(t *testing.T, running bool) (*Service, *stateMachineKernel) {
@@ -40,6 +92,7 @@ func stateMachineService(t *testing.T, running bool) (*Service, *stateMachineKer
 		if s.applyConfig(context.Background(), base, computeConfigHash(base), users, nil) != configApplyApplied {
 			t.Fatal("initial apply failed")
 		}
+		requireLastReload(t, s, k, base, users)
 		s.debounceWindow = time.Hour // Tests deliver timer callbacks on demand.
 		s.appliedConfigRevision, s.appliedUserRevision = revision(1), revision(1)
 	}
@@ -126,6 +179,7 @@ func TestConfigStateMachineDebounceCommitsOnlyAfterApply(t *testing.T) {
 		s.polledConfigRevision != 2 || s.polledUserRevision != 3 {
 		t.Fatal("successful delayed apply did not publish exactly the queued identity")
 	}
+	requireLastReload(t, s, k, next.Config, next.Users)
 }
 
 func TestConfigStateMachineDelayedFailureForcesFullPoll(t *testing.T) {
@@ -152,6 +206,7 @@ func TestConfigStateMachineDelayedFailureForcesFullPoll(t *testing.T) {
 	if s.configFullSyncNeeded || v.config != "retry" || *s.appliedConfigRevision != 2 || k.reloads != 3 {
 		t.Fatal("successful full poll did not apply, commit, and clear the requirement")
 	}
+	requireLastReload(t, s, k, next.Config, []model.UserSpec{{ID: 1, UUID: "a"}})
 }
 
 func TestConfigStateMachineContinuousOverwriteCommitsOnlyLatest(t *testing.T) {
@@ -170,6 +225,12 @@ func TestConfigStateMachineContinuousOverwriteCommitsOnlyLatest(t *testing.T) {
 			s.handleDebouncedApply(deliverStateMachineTimer(t, s))
 			if !slices.Equal(v.configCommits, []string{"EB"}) || s.lastConfigHash != computeConfigHash(b.Config) || k.reloads != 2 {
 				t.Fatalf("expected only B to apply and commit, commits=%v reloads=%d", v.configCommits, k.reloads)
+			}
+			requireLastReload(t, s, k, b.Config, []model.UserSpec{{ID: 1, UUID: "a"}})
+			for _, receipt := range k.receipts[1:] {
+				if receipt.candidate != nil && receipt.candidate.ServerPort == a.Config.ServerPort {
+					t.Fatalf("superseded config A reached the kernel: %+v", receipt.candidate)
+				}
 			}
 		})
 	}
@@ -212,6 +273,7 @@ func TestConfigStateMachineFullPollWSInterleave(t *testing.T) {
 				s.lastConfigHash != computeConfigHash(ws.Config) || k.reloads != 2 {
 				t.Fatal("WS did not apply exactly once with zero validator commits")
 			}
+			requireLastReload(t, s, k, ws.Config, []model.UserSpec{{ID: 1, UUID: "a"}})
 
 			// An HTTP copy of the already applied WS config can commit its own
 			// validator without touching the kernel.
@@ -232,6 +294,7 @@ func TestConfigStateMachineFullPollWSInterleave(t *testing.T) {
 		if *s.appliedConfigRevision != 1 || s.wsConfigBaseline != 0 || k.reloads != 1 {
 			t.Fatal("obsolete WS session applied its queued config")
 		}
+		requireLastReload(t, s, k, &model.NodeSpec{Protocol: "vless", ServerPort: 1000}, []model.UserSpec{{ID: 1, UUID: "a"}})
 	})
 }
 
@@ -254,6 +317,7 @@ func TestConfigStateMachinePostSuccess304DoesNotReapply(t *testing.T) {
 		s.hasPendingConfig() || *s.appliedConfigRevision != 2 {
 		t.Fatalf("304 did not retain the applied config, sent validators=%v reloads=%d", sent, k.reloads)
 	}
+	requireLastReload(t, s, k, next.Config, []model.UserSpec{{ID: 1, UUID: "a"}})
 }
 
 func TestConfigStateMachineRestartWhilePendingConverges(t *testing.T) {
@@ -283,7 +347,7 @@ func TestConfigStateMachineRestartWhilePendingConverges(t *testing.T) {
 }
 
 func TestConfigStateMachineQueuedConfigDoesNotDelayIndependentUsers(t *testing.T) {
-	s, _ := stateMachineService(t, true)
+	s, k := stateMachineService(t, true)
 	v := validatorStore{config: "old", users: "old-users"}
 	next := v.snapshot(1001, 2, "new")
 	next.Users = slices.Clone(s.lastUsers)
@@ -303,10 +367,11 @@ func TestConfigStateMachineQueuedConfigDoesNotDelayIndependentUsers(t *testing.T
 	if v.config != "new" || userCommits != 1 {
 		t.Fatal("deferred config committed the independently applied users again")
 	}
+	requireLastReload(t, s, k, next.Config, next.Users)
 }
 
 func TestConfigStateMachineQueuedUsersCannotUndoNewerWSUsers(t *testing.T) {
-	s, _ := stateMachineService(t, true)
+	s, k := stateMachineService(t, true)
 	v := validatorStore{config: "old", users: "old-users"}
 	next := v.snapshot(1001, 2, "new")
 	next.Users = []model.UserSpec{{ID: 1, UUID: "a"}, {ID: 2, UUID: "b"}}
@@ -323,6 +388,7 @@ func TestConfigStateMachineQueuedUsersCannotUndoNewerWSUsers(t *testing.T) {
 	if v.config != "new" || v.users != "old-users" || *s.appliedUserRevision != 3 || s.lastUserHash != computeUserHash(users) {
 		t.Fatal("deferred config restored or committed obsolete users")
 	}
+	requireLastReload(t, s, k, next.Config, users)
 }
 
 func TestConfigStateMachineSkippedUsersForceAuthoritativeResync(t *testing.T) {
@@ -363,6 +429,7 @@ func TestConfigStateMachineSkippedUsersForceAuthoritativeResync(t *testing.T) {
 	if s.lastUserHash != computeUserHash(latestUsers) || k.updateCalls != 1 {
 		t.Fatal("the skipped stale users were applied over the newer local snapshot")
 	}
+	requireLastReload(t, s, k, next.Config, latestUsers)
 
 	var fullPoll bool
 	authoritative := controlplane.Snapshot{
