@@ -79,6 +79,56 @@ func ValidateCustomOutboundsForKernel(outbounds []OutboundConfig, kernelType str
 		}
 	}
 
+	if err := validateProxyTagAcyclic(outbounds); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// validateProxyTagAcyclic rejects cycles in the proxy_tag chain between
+// custom outbounds (F-N-22-13: A->B, B->A passed every per-entry check
+// above and only failed downstream when the kernel built the chain).
+// Edges pointing at built-in tags (direct/block) or additionalTags end
+// the walk: those tags have no outgoing proxy_tag edge in this list.
+func validateProxyTagAcyclic(outbounds []OutboundConfig) error {
+	isCustom := make(map[string]struct{}, len(outbounds))
+	indexByTag := make(map[string]int, len(outbounds))
+	for i, outbound := range outbounds {
+		tag := strings.ToLower(strings.TrimSpace(outbound.Tag))
+		isCustom[tag] = struct{}{}
+		indexByTag[tag] = i
+	}
+	next := make(map[string]string, len(outbounds))
+	for _, outbound := range outbounds {
+		tag := strings.ToLower(strings.TrimSpace(outbound.Tag))
+		proxyTag := strings.ToLower(strings.TrimSpace(outbound.ProxyTag))
+		if proxyTag == "" {
+			continue
+		}
+		if _, ok := isCustom[proxyTag]; ok {
+			next[tag] = proxyTag
+		}
+	}
+	for _, outbound := range outbounds {
+		start := strings.ToLower(strings.TrimSpace(outbound.Tag))
+		path := []string{start}
+		position := map[string]int{start: 0}
+		current := start
+		for {
+			nxt, ok := next[current]
+			if !ok {
+				break
+			}
+			if at, seen := position[nxt]; seen {
+				cycle := append(append([]string{}, path[at:]...), nxt)
+				return fmt.Errorf("custom_outbounds[%d].proxy_tag creates a cycle: %s", indexByTag[nxt], strings.Join(cycle, " -> "))
+			}
+			position[nxt] = len(path)
+			path = append(path, nxt)
+			current = nxt
+		}
+	}
 	return nil
 }
 
