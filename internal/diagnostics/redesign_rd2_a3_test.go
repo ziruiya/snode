@@ -78,17 +78,27 @@ func TestRDRework_BUD_T4_OwnershipBoundRelease(t *testing.T) {
 	if records := l.records[forensicQueueClass]; len(records) != 1 || records[0].id != hR {
 		t.Fatalf("R did not survive A1 and A2 release: %+v", records)
 	}
-	mustPanic := func(name string, settle func()) {
+	// F-N-09-11: settling against the wrong ownership state must NOT
+	// panic (the panic used to crash the whole node process). It must
+	// return an error, leave the ledger untouched, and be recorded.
+	mustFailSettle := func(name string, settle func() error) {
 		t.Helper()
-		defer func() {
-			if recover() == nil {
-				t.Errorf("%s did not panic", name)
-			}
-		}()
-		settle()
+		if err := settle(); err == nil {
+			t.Errorf("%s succeeded, want ownership-state error", name)
+		}
 	}
-	mustPanic("release R while reserved", func() { l.releaseHandle(hR) })
-	mustPanic("abort settled A1", func() { l.abortHandle(hA1) })
+	failuresBefore := l.settleFailureCount()
+	mustFailSettle("release R while reserved", func() error { return l.releaseHandle(hR) })
+	mustFailSettle("abort settled A1", func() error { return l.abortHandle(hA1) })
+	if got := l.settleFailureCount(); got != failuresBefore+2 {
+		t.Fatalf("recorded settle failures=%d, want %d", got, failuresBefore+2)
+	}
+	if reserved, _ := l.reservedSnapshot(); reserved != 200 {
+		t.Fatalf("failed settles mutated the ledger: reserved=%d, want R's 200", reserved)
+	}
+	if records := l.records[forensicQueueClass]; len(records) != 1 || records[0].id != hR {
+		t.Fatalf("failed settles mutated records: %+v", records)
+	}
 	l.abortHandle(hR)
 	hAggregate := rd2A3Reserve(t, &l, forensicQueueClass, 200)
 	if !l.commitHandle(hAggregate) {

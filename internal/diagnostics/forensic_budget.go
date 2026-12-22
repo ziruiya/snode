@@ -31,6 +31,7 @@ forensicBudgetCaps are advisory class partitions and never raise the ceiling.
 */
 
 import (
+	"errors"
 	"sync"
 	"unsafe"
 )
@@ -82,6 +83,12 @@ type forensicBudgetLedger struct {
 	reserved    [forensicBudgetClassCount]int
 	records     [forensicBudgetClassCount][]ledgerRecord
 
+	// settleFailures counts settle attempts rejected for a missing
+	// handle or an ownership-state mismatch (F-N-09-11). A rejected
+	// settle degrades forensic accounting only; it must never crash
+	// the node process the way the former panic did.
+	settleFailures int
+
 	// Optional test hook. Runs with mu held while both backings are owned.
 	recordMigrationHook func(class forensicBudgetClass, replacement []ledgerRecord)
 }
@@ -99,6 +106,7 @@ func (b *forensicBudgetLedger) resetForTest() {
 	b.selfBacking = [forensicBudgetClassCount]int{}
 	b.records = [forensicBudgetClassCount][]ledgerRecord{}
 	b.recordMigrationHook = nil
+	b.settleFailures = 0
 	b.mu.Unlock()
 }
 
@@ -183,20 +191,28 @@ func (b *forensicBudgetLedger) commitHandle(id uint64) bool {
 	return true
 }
 
-func (b *forensicBudgetLedger) abortHandle(id uint64) {
-	b.settleHandle(id, false)
+// errForensicHandleState reports a settle against a handle that is
+// absent or in the wrong ownership state. It replaces the former
+// panic: a bookkeeping mismatch in the forensic budget degrades
+// forensic accounting and is recorded in settleFailures instead of
+// crashing the whole node process (F-N-09-11).
+var errForensicHandleState = errors.New("diagnostics: forensic memory handle absent or in wrong ownership state")
+
+func (b *forensicBudgetLedger) abortHandle(id uint64) error {
+	return b.settleHandle(id, false)
 }
 
-func (b *forensicBudgetLedger) releaseHandle(id uint64) {
-	b.settleHandle(id, true)
+func (b *forensicBudgetLedger) releaseHandle(id uint64) error {
+	return b.settleHandle(id, true)
 }
 
-func (b *forensicBudgetLedger) settleHandle(id uint64, allocated bool) {
+func (b *forensicBudgetLedger) settleHandle(id uint64, allocated bool) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	class, i := b.lookupLocked(id)
 	if i < 0 || b.records[class][i].allocated != allocated {
-		panic("diagnostics: forensic memory handle absent or in wrong ownership state")
+		b.settleFailures++
+		return errForensicHandleState
 	}
 	records := b.records[class]
 	size := records[i].size
@@ -208,6 +224,15 @@ func (b *forensicBudgetLedger) settleHandle(id uint64, allocated bool) {
 	records[i] = records[last]
 	records[last] = ledgerRecord{}
 	b.records[class] = records[:last]
+	return nil
+}
+
+// settleFailureCount returns how many settle attempts have been
+// rejected for a missing handle or ownership-state mismatch.
+func (b *forensicBudgetLedger) settleFailureCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.settleFailures
 }
 
 func (b *forensicBudgetLedger) snapshot() (int, [forensicBudgetClassCount]int) {

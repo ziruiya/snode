@@ -531,7 +531,16 @@ func (c *Collector) ensureForensicUser(id int) (*forensicUserWindow, *forensicCo
 			u = newForensicUserWindow()
 			u.budgetHandle = handle
 			agentForensicBudget.commitHandle(handle)
-			c.forensicUsers.Set(id, u)
+			if !c.forensicUsers.Set(id, u) {
+				// Table full: the sketch is NOT registered. Release its
+				// budget handle and degrade to counts-only, exactly as
+				// addForensicSession does on Set failure; never hand back
+				// an unregistered sketch whose observations would write
+				// into a floating object and whose handle no Range-based
+				// release path could ever settle (F-N-09-02).
+				agentForensicBudget.releaseHandle(handle)
+				return nil, c.ensureCountsOnlyUser(id)
+			}
 			return u, nil
 		}
 	}

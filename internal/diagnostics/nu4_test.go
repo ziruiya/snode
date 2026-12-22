@@ -6,7 +6,6 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -337,11 +336,10 @@ func TestNU4EnqueueForensicRowBound(t *testing.T) {
 }
 
 func TestNU4ForensicLockIsExclusive(t *testing.T) {
-	// M-2474: the OS flock refuses a second holder (in-process
-	// registry alone cannot see another process).
-	if runtime.GOOS == "windows" {
-		t.Skip("flock sibling is a no-op on Windows")
-	}
+	// M-2474: the OS lock refuses a second holder (in-process
+	// registry alone cannot see another process). Windows takes a
+	// real LockFileEx lock since F-N-09-13, so the check runs there
+	// too instead of skipping a no-op.
 	path := filepath.Join(t.TempDir(), "diag-forensic-dropped-1")
 	first, err := lockForensicStateFile(path)
 	if err != nil {
