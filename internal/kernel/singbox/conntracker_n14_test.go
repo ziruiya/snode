@@ -6,6 +6,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -159,50 +160,176 @@ func TestDeviceGateConcurrentOverflowRejected(t *testing.T) {
 	}
 }
 
-// F-N-14-06 (race regression): many connections racing from new IPs
-// against a small limit. Before the fix, check and registration were
-// separate steps, so most racers observed localCount < limit and were
-// admitted (tens of connections against a limit of 2). With atomic
-// admission, admissions stay at the limit plus at most a few
-// lexicographic-priority displacements (a later candidate that sorts
-// ahead of an already-admitted IP); the bound below sits far between
-// the two behaviours.
+// F-N-14-06 (deterministic concurrent admission): many connections race
+// from new IPs against a small limit. The original version of this test
+// asserted an absolute bound (admitted <= 8 of 40 at limit 2); that bound
+// is not provable — under the gate's lexicographic-priority semantics a
+// candidate that sorts ahead of already-admitted IPs is admitted by
+// displacement, so the admitted count depends on arrival order (a
+// strictly decreasing arrival order admits every candidate). The
+// assertions below are instead provable for EVERY serialization order
+// that gateMu's atomic check-and-reserve produces:
+//
+// gateMu serializes admissions, so consider any racer in that order and
+// let S be the set of IPs reserved before it (S only grows during the
+// test; nothing is closed until all racers finish):
+//
+//  1. The two lexicographically smallest candidates are always
+//     admitted. The smallest candidate, at its turn, either sees
+//     |S| < limit, or ranks first in S ∪ {itself}; the second smallest
+//     sees at most one smaller IP, so it either sees |S| < limit, or
+//     ranks within the first `limit` entries of S ∪ {itself}.
+//     checkDeviceGate admits in both cases.
+//  2. Every rejected candidate y has at least `limit` admitted IPs
+//     lexicographically smaller than y in the final reserved set.
+//     Rejection requires |S| >= limit with y outside the first `limit`
+//     entries of sorted(S ∪ {y}), i.e. at least `limit` members of S
+//     are smaller than y; S ⊆ final set, so they are still present.
+//  3. connCount and the reserved-IP set size both equal the number of
+//     admitted connections (one reservation per admission; all
+//     candidate IPs are distinct).
+//
+// Atomicity itself — no second admission may evaluate the gate while a
+// first admission is between gate evaluation and reservation — is
+// pinned deterministically by TestDeviceGateAdmissionAtomicityProbe.
 func TestDeviceGateConcurrentAdmissionStaysBounded(t *testing.T) {
 	tracker := NewConnTracker(0)
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
 	tracker.SetDeviceLimitFunc(func(string) (int, bool) { return 2, true })
 
 	const racers = 40
+	ips := make([]string, racers)
 	results := make([]net.Conn, racers)
+	raws := make([]*testConn, racers)
 	var wg sync.WaitGroup
 	start := make(chan struct{})
 	for i := 0; i < racers; i++ {
+		// Equal-length suffixes 101..140: index order is lexicographic
+		// order for these IPs.
+		ips[i] = fmt.Sprintf("10.0.0.%d", 101+i)
+		raws[i] = &testConn{}
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
 			<-start
-			ip := fmt.Sprintf("10.0.0.%d", 101+i)
-			results[i] = tracker.RoutedConnection(context.Background(), &testConn{}, testInboundContext("uuid-1", ip), nil, nil)
+			results[i] = tracker.RoutedConnection(context.Background(), raws[i], testInboundContext("uuid-1", ips[i]), nil, nil)
 		}(i)
 	}
 	close(start)
 	wg.Wait()
 
-	admitted := 0
-	for _, c := range results {
+	admitted := make(map[string]bool, racers)
+	admittedCount := 0
+	for i, c := range results {
 		if _, ok := c.(*trackedConn); ok {
-			admitted++
+			admitted[ips[i]] = true
+			admittedCount++
 			defer c.Close()
+		} else if !raws[i].closed {
+			t.Errorf("rejected racer %s was not closed", ips[i])
 		}
 	}
-	if admitted < 2 {
-		t.Fatalf("admitted = %d, want at least the limit (2)", admitted)
+	if admittedCount < 2 {
+		t.Fatalf("admitted = %d, want at least the limit (2)", admittedCount)
 	}
-	if admitted > 8 {
-		t.Fatalf("admitted = %d against device limit 2: gate check and registration are not atomic", admitted)
+	// (1) The two smallest candidate IPs are admitted in every
+	// serialization order.
+	for _, ip := range ips[:2] {
+		if !admitted[ip] {
+			t.Errorf("smallest candidate %s was rejected; it must be admitted in every serialization order", ip)
+		}
 	}
-	if _, _, connCount := tracker.GetUserTraffic(); connCount != admitted {
-		t.Fatalf("connCount = %d, want %d (one reservation per admitted conn)", connCount, admitted)
+	// (2) A rejected candidate must have at least `limit` admitted IPs
+	// lexicographically smaller than itself in the final reserved set.
+	for i, ip := range ips {
+		if admitted[ip] {
+			continue
+		}
+		smaller := 0
+		for j := 0; j < i; j++ {
+			if admitted[ips[j]] {
+				smaller++
+			}
+		}
+		if smaller < 2 {
+			t.Errorf("candidate %s rejected with only %d admitted IPs smaller than it, want >= 2 (the limit)", ip, smaller)
+		}
+	}
+	// (3) Accounting: exactly one reservation per admitted connection,
+	// and the reserved-IP set holds exactly the admitted IPs.
+	_, aliveIPs, connCount := tracker.GetUserTraffic()
+	if connCount != admittedCount {
+		t.Fatalf("connCount = %d, want %d (one reservation per admitted conn)", connCount, admittedCount)
+	}
+	if len(aliveIPs[1]) != admittedCount {
+		t.Fatalf("reserved IP set size = %d, want %d (all candidate IPs are distinct)", len(aliveIPs[1]), admittedCount)
+	}
+}
+
+// F-N-14-06 (deterministic atomicity probe): the device-limit callback
+// runs inside admitConnection's gateMu critical section, between the
+// authorization lookup and the IP reservation (us.addConn). Blocking
+// the first admission inside that callback therefore freezes it
+// mid-admission: a second admission must not be able to enter gate
+// evaluation until the first one completes. If gate check and
+// reservation are not atomic (gateMu removed, or the critical section
+// split), the second admission enters the callback while the first is
+// still blocked there and this test fails — deterministically, not by
+// scheduling luck: under atomic admission the second callback
+// invocation is impossible before the release, and under non-atomic
+// admission it happens immediately.
+func TestDeviceGateAdmissionAtomicityProbe(t *testing.T) {
+	tracker := NewConnTracker(0)
+	tracker.SetUserMap(map[string]int{"uuid-1": 1})
+
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var calls atomic.Int32
+	tracker.SetDeviceLimitFunc(func(string) (int, bool) {
+		n := calls.Add(1)
+		entered <- struct{}{}
+		if n == 1 {
+			<-release // freeze the first admission inside the gate
+		}
+		return 1, true
+	})
+
+	ctx := context.Background()
+	aDone := make(chan net.Conn, 1)
+	go func() {
+		aDone <- tracker.RoutedConnection(ctx, &testConn{}, testInboundContext("uuid-1", "10.1.0.2"), nil, nil)
+	}()
+	<-entered // first admission is now blocked inside gate evaluation
+
+	bRaw := &testConn{}
+	bDone := make(chan net.Conn, 1)
+	go func() {
+		bDone <- tracker.RoutedConnection(ctx, bRaw, testInboundContext("uuid-1", "10.1.0.3"), nil, nil)
+	}()
+	select {
+	case <-entered:
+		t.Fatal("second admission entered device-gate evaluation while the first admission was still inside it: gate check and IP reservation are not atomic")
+	case <-time.After(500 * time.Millisecond):
+	}
+	close(release)
+
+	aConn := <-aDone
+	tracked, ok := aConn.(*trackedConn)
+	if !ok {
+		t.Fatalf("first admission = %T, want *trackedConn (empty tracker, limit 1)", aConn)
+	}
+	defer tracked.Close()
+
+	<-entered // the second admission may only evaluate the gate now
+	bConn := <-bDone
+	if _, ok := bConn.(*trackedConn); ok {
+		t.Fatal("second admission was admitted beyond device limit 1 after the first admission completed")
+	}
+	if !bRaw.closed {
+		t.Fatal("rejected second admission was not closed")
+	}
+	if _, _, connCount := tracker.GetUserTraffic(); connCount != 1 {
+		t.Fatalf("connCount = %d, want 1 (only the first admission reserved an IP)", connCount)
 	}
 }
 
