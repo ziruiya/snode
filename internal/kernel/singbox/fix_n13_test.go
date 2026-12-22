@@ -219,3 +219,87 @@ func TestApplyProxyProtocol(t *testing.T) {
 		t.Fatalf("proxy_protocol enabled without request: %v", base2)
 	}
 }
+
+// F-N-13-25 (rework): structural / routing / identity keys beyond
+// type/tag must also be refused — the finding names detour and
+// domain_resolver explicitly, and the reserved set covers every
+// DialerOptions field plus group and override fields from the
+// vendored sing-box fork's option package.
+func TestOutboundSettingsReservedStructuralKeysBlocked(t *testing.T) {
+	reserved := []string{
+		"type", "tag",
+		"detour", "bind_interface", "inet4_bind_address", "inet6_bind_address",
+		"bind_address_no_port", "protect_path", "routing_mark", "reuse_addr",
+		"netns", "connect_timeout", "tcp_fast_open", "tcp_multi_path",
+		"disable_tcp_keep_alive", "tcp_keep_alive", "tcp_keep_alive_interval",
+		"udp_fragment", "domain_resolver", "domain_strategy",
+		"network_strategy", "network_type", "fallback_network_type",
+		"fallback_delay",
+		"outbounds", "default", "interrupt_exist_connections",
+		"override_address", "override_port",
+		"proxy_tag", "proxyTag",
+		// Differently-cased spellings must not slip past the check.
+		"Detour", "Domain_Resolver", "TYPE",
+	}
+	for _, key := range reserved {
+		oc := model.OutboundConfig{
+			Tag:      "panel-tag",
+			Protocol: "trojan",
+			Settings: map[string]any{
+				key:        "injected",
+				"password": "secret",
+			},
+		}
+		m := outboundConfigToSingbox(oc)
+		// "type"/"tag" legitimately exist from the structured fields;
+		// for them the value check below is the assertion. Every other
+		// reserved key must be absent from the output entirely.
+		if key != "type" && key != "tag" {
+			if _, ok := m[key]; ok {
+				t.Fatalf("reserved key %q was copied into outbound: %v", key, m)
+			}
+		}
+		if m["type"] != "trojan" || m["tag"] != "panel-tag" {
+			t.Fatalf("identity rewritten via key %q: %v", key, m)
+		}
+		if m["password"] != "secret" {
+			t.Fatalf("legitimate setting lost while blocking %q: %v", key, m)
+		}
+	}
+	// The structured ProxyTag field remains the only chain-proxy
+	// source: a Settings "proxy_tag" is dropped, the structured field
+	// is still applied.
+	oc := model.OutboundConfig{
+		Tag: "panel-tag", Protocol: "socks", ProxyTag: "chain-next",
+		Settings: map[string]any{
+			"server": "5.6.7.8", "server_port": 1080, "proxy_tag": "injected",
+		},
+	}
+	m := outboundConfigToSingbox(oc)
+	if m["proxy_tag"] != "chain-next" {
+		t.Fatalf("structured proxy_tag not applied / settings injection won: %v", m)
+	}
+}
+
+// F-N-13-25 (rework): legitimate panel settings — protocol endpoint
+// fields and forward-compatible unknown keys, as used by the in-repo
+// fixtures (custom_outbound_translate_test.go) — must not be
+// false-positived by the expanded reserved set.
+func TestOutboundSettingsLegitimateKeysPassThrough(t *testing.T) {
+	settings := map[string]any{
+		"server": "5.6.7.8", "server_port": 1080,
+		"username": "u", "password": "p",
+		"version": 5, "extra": true,
+	}
+	got := outboundConfigToSingbox(model.OutboundConfig{
+		Tag: "proxy", Protocol: "socks", Settings: settings,
+	})
+	for k, want := range settings {
+		if got[k] != want {
+			t.Fatalf("legitimate setting %q = %v, want %v (full map %v)", k, got[k], want, got)
+		}
+	}
+	if got["type"] != "socks" || got["tag"] != "proxy" {
+		t.Fatalf("identity lost: %v", got)
+	}
+}

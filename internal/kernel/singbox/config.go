@@ -116,13 +116,61 @@ func prependLog3RouteActions(cfg M) {
 	}
 }
 
+// reservedOutboundSettingKeys lists the sing-box outbound keys that a
+// panel-supplied Settings entry must never set. F-N-13-25 (rework):
+// the original fix reserved only "type"/"tag", but the finding covers
+// arbitrary structural injection (e.g. "detour", "domain_resolver"),
+// so the reserved set now covers every structural / routing /
+// identity field of a sing-box outbound, as enumerated from the
+// vendored sing-box fork's option package:
+//
+//   - identity: "type", "tag" (option.Outbound)
+//   - dialer/routing: every field of option.DialerOptions, including
+//     the deprecated "domain_strategy" alias — these decide where and
+//     how the outbound dials (chain detour, DNS resolution, bind
+//     interface/address, routing mark, network namespace, network
+//     strategy/fallback), i.e. the node's egress structure
+//   - group membership: "outbounds", "default",
+//     "interrupt_exist_connections" (option.Selector/URLTest) — these
+//     would let one outbound redefine group routing
+//   - destination override: "override_address", "override_port"
+//     (option.DirectOutboundOptions)
+//   - chain-proxy aliases: "proxy_tag"/"proxytag" — chaining is owned
+//     by the structured OutboundConfig.ProxyTag field, which is
+//     applied after this copy loop; model.ValidateCustomOutbounds
+//     already reserves the same keys at panel validation time
+//
+// Protocol endpoint fields (server, server_port, uuid, password,
+// method, version, tls, transport, multiplex, ...) are deliberately
+// NOT reserved: they are the legitimate content of a panel outbound
+// definition, and the in-repo fixtures rely on them (plus unknown
+// forward-compatible keys such as "extra") passing through. Matching
+// is case-insensitive so a differently-cased spelling cannot slip a
+// structural key past the check.
+var reservedOutboundSettingKeys = map[string]struct{}{
+	"type": {}, "tag": {},
+	"detour": {}, "bind_interface": {},
+	"inet4_bind_address": {}, "inet6_bind_address": {},
+	"bind_address_no_port": {}, "protect_path": {},
+	"routing_mark": {}, "reuse_addr": {}, "netns": {},
+	"connect_timeout": {}, "tcp_fast_open": {}, "tcp_multi_path": {},
+	"disable_tcp_keep_alive": {}, "tcp_keep_alive": {},
+	"tcp_keep_alive_interval": {}, "udp_fragment": {},
+	"domain_resolver": {}, "domain_strategy": {},
+	"network_strategy": {}, "network_type": {},
+	"fallback_network_type": {}, "fallback_delay": {},
+	"outbounds": {}, "default": {}, "interrupt_exist_connections": {},
+	"override_address": {}, "override_port": {},
+	"proxy_tag": {}, "proxytag": {},
+}
+
 // setOutboundSetting copies one panel-supplied Settings entry into a
-// sing-box outbound map. F-N-13-25: "type" and "tag" are reserved —
-// they are set from the structured OutboundConfig fields, and a
-// Settings entry must never overwrite them (or thereby rewrite the
-// outbound's protocol/identity).
+// sing-box outbound map, refusing any reserved structural key (see
+// reservedOutboundSettingKeys). Reserved keys are set only from the
+// structured OutboundConfig fields / node-owned logic, never from
+// panel Settings.
 func setOutboundSetting(m M, key string, v any) {
-	if key == "type" || key == "tag" {
+	if _, reserved := reservedOutboundSettingKeys[strings.ToLower(key)]; reserved {
 		nlog.Core().Warn("sing-box outbound settings key is reserved, ignoring", "key", key)
 		return
 	}
