@@ -27,7 +27,9 @@ type SpeedTracker struct {
 	// immediately without any map lookup.
 	hasLimits atomic.Bool
 
-	// Optional callback for logging
+	// Optional callback for logging. Guarded by logMu: SetLogCallback
+	// writes it while UpdateBuckets reads it (F-N-18-18).
+	logMu   sync.RWMutex
 	logFunc SpeedTrackerLogCallback
 }
 
@@ -44,6 +46,8 @@ func NewSpeedTracker(l *Limiter) *SpeedTracker {
 
 // SetLogCallback sets the logging callback.
 func (t *SpeedTracker) SetLogCallback(f SpeedTrackerLogCallback) {
+	t.logMu.Lock()
+	defer t.logMu.Unlock()
 	t.logFunc = f
 }
 
@@ -116,8 +120,15 @@ func (t *SpeedTracker) UpdateBuckets() {
 		t.hasLimits.Store(len(t.buckets) > 0)
 	}()
 
-	if t.logFunc != nil {
-		t.logFunc("buckets updated")
+	// Read the callback under its lock, invoke it after release:
+	// callbacks may call back into the tracker (e.g.
+	// LimitedUserCount) and must never observe a torn value
+	// (F-N-18-18).
+	t.logMu.RLock()
+	logFunc := t.logFunc
+	t.logMu.RUnlock()
+	if logFunc != nil {
+		logFunc("buckets updated")
 	}
 }
 

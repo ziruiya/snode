@@ -131,7 +131,9 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	x.lifecycleMu.Lock()
 	defer x.lifecycleMu.Unlock()
 	// ── Phase 1: Build config (no shared state) ─────────────────────────
-	x.ensureGeoData(nodeConfig)
+	if err := x.ensureGeoData(nodeConfig); err != nil {
+		return err
+	}
 
 	data, err := marshalConfig(x.cfg, nodeConfig, users, tls)
 	if err != nil {
@@ -151,10 +153,19 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	if err != nil {
 		return fmt.Errorf("create xray: %w", err)
 	}
+	// F-N-18-01: without the LimitDispatcher, device limits and
+	// connection state would silently never be enforced for this
+	// instance's whole lifetime. Fail the start instead of serving
+	// ungoverned.
+	if err := checkLimitDispatcher(ld); err != nil {
+		inst.Close()
+		return err
+	}
 
 	// ── Phase 3: Start new (no lock, potentially slow) ──────────────────
+	// startWithTimeout owns inst.Close() on every failure path
+	// (F-N-18-04); the caller must not close again.
 	if err := startWithTimeout(inst, startTimeout); err != nil {
-		inst.Close()
 		return err
 	}
 
@@ -184,7 +195,7 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	x.mu.Unlock()
 
 	x.updateDispatcherLimits(users)
-	x.updateBandwidthLimits(users)
+	x.updateBandwidthLimitsLocked(users)
 
 	nlog.Core().Info("xray started",
 		"users", len(users),
@@ -198,9 +209,13 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 // instance restart for most transport/TLS settings, it triggers a full restart
 // if any kernel-affecting fields (hash mismatch) have changed.
 func (x *Xray) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
-	x.updateDispatcherLimits(users)
-	x.updateBandwidthLimits(users)
-
+	// F-N-18-02: decide FIRST whether a restart is needed, and only
+	// advance dispatcher/bandwidth governance after that decision is
+	// known to succeed. The previous order pushed the new user set
+	// into the limiters before the hash check and before Start, so a
+	// failed restart left the old kernel serving old credentials
+	// while limits and device mappings already described the new
+	// set — a removed user could escape governance entirely.
 	newHash := kernel.ComputeHash(nodeConfig, users)
 
 	x.mu.Lock()
@@ -208,12 +223,18 @@ func (x *Xray) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ke
 	if same {
 		x.users = users
 		x.mu.Unlock()
+		// Configuration unchanged: applying the (possibly updated)
+		// limits to the still-running kernel is the whole update.
+		x.updateDispatcherLimits(users)
+		x.updateBandwidthLimits(users)
 		nlog.Core().Debug("xray: limits updated, kernel configuration unchanged")
 		return nil
 	}
 	x.mu.Unlock()
 
 	nlog.Core().Info("xray: configuration changed, performing full restart")
+	// Start swaps instance, snapshot and limits atomically on
+	// success; on failure nothing has been advanced.
 	return x.Start(nodeConfig, users, tls)
 }
 
@@ -227,6 +248,10 @@ func (x *Xray) Stop() {
 	inst, ld, users := x.instance, x.limitDispatcher, x.users
 	x.instance = nil
 	x.limitDispatcher = nil
+	// F-N-18-03: forget the kernel hash so a later Reload with the
+	// same configuration performs a full restart instead of taking
+	// the "unchanged" fast path against a stopped kernel.
+	x.lastKernelHash = ""
 	if x.stopRetiring != nil {
 		close(x.stopRetiring)
 		x.stopRetiring = nil
@@ -671,7 +696,10 @@ func toMemoryUser(proto string, nc *model.NodeSpec, u model.UserSpec) (*protocol
 			mu.Account = &ss2022.MemoryAccount{Key: u.UUID}
 		} else {
 			// Traditional SS — build via getCipher path
-			ct := parseCipherType(nc.Cipher)
+			ct, err := parseCipherType(nc.Cipher)
+			if err != nil {
+				return nil, err
+			}
 			cipherObj, err := (&shadowsocks.Account{CipherType: ct, Password: u.UUID}).AsAccount()
 			if err != nil {
 				return nil, fmt.Errorf("build ss account: %w", err)
@@ -687,20 +715,26 @@ func toMemoryUser(proto string, nc *model.NodeSpec, u model.UserSpec) (*protocol
 }
 
 // parseCipherType maps a cipher name string to the xray CipherType enum.
-func parseCipherType(cipher string) shadowsocks.CipherType {
+//
+// F-N-18-08: "none"/"plain" are refused — they would create a
+// shadowsocks account with no encryption at all (CipherType_NONE).
+// Unknown names keep the historical AES_256_GCM fallback; that
+// silent fallback is tracked separately as F-N-18-09 and is out of
+// this batch's scope.
+func parseCipherType(cipher string) (shadowsocks.CipherType, error) {
 	switch cipher {
 	case "aes-128-gcm":
-		return shadowsocks.CipherType_AES_128_GCM
+		return shadowsocks.CipherType_AES_128_GCM, nil
 	case "aes-256-gcm":
-		return shadowsocks.CipherType_AES_256_GCM
+		return shadowsocks.CipherType_AES_256_GCM, nil
 	case "chacha20-ietf-poly1305", "chacha20-poly1305":
-		return shadowsocks.CipherType_CHACHA20_POLY1305
+		return shadowsocks.CipherType_CHACHA20_POLY1305, nil
 	case "xchacha20-ietf-poly1305", "xchacha20-poly1305":
-		return shadowsocks.CipherType_XCHACHA20_POLY1305
+		return shadowsocks.CipherType_XCHACHA20_POLY1305, nil
 	case "none", "plain":
-		return shadowsocks.CipherType_NONE
+		return shadowsocks.CipherType_NONE, fmt.Errorf("shadowsocks cipher %q refused: no encryption", cipher)
 	default:
-		return shadowsocks.CipherType_AES_256_GCM
+		return shadowsocks.CipherType_AES_256_GCM, nil
 	}
 }
 
@@ -723,17 +757,45 @@ func hexEncode(dst, src []byte) {
 	}
 }
 
+// geoEnvMu serialises geodata preparation across Xray instances in
+// this process: XRAY_LOCATION_ASSET is process-global state, so one
+// instance's Ensure + Setenv pair must not interleave with another
+// instance's pair pointing at a different asset directory
+// (F-N-18-05).
+var geoEnvMu sync.Mutex
+
 // ensureGeoData downloads geo databases when routes reference geoip/geosite.
-func (x *Xray) ensureGeoData(nc *model.NodeSpec) {
+//
+// F-N-18-05: a preparation failure is returned, not warned away —
+// Start must fail rather than serve with geo rules silently
+// unresolvable. The Setenv error is likewise propagated instead of
+// ignored.
+func (x *Xray) ensureGeoData(nc *model.NodeSpec) error {
 	needIP, needSite := kernel.NeedsGeoIP(nc.Routes), kernel.NeedsGeoSite(nc.Routes)
 	if !needIP && !needSite {
-		return
+		return nil
 	}
+	geoEnvMu.Lock()
+	defer geoEnvMu.Unlock()
 	dir := x.cfg.GeoDataDir
 	if err := geodata.Ensure(dir, needIP, needSite, "xray"); err != nil {
-		nlog.Core().Warn("geo database unavailable", "error", err)
+		return fmt.Errorf("xray: geo database unavailable: %w", err)
 	}
-	os.Setenv("XRAY_LOCATION_ASSET", dir)
+	if err := os.Setenv("XRAY_LOCATION_ASSET", dir); err != nil {
+		return fmt.Errorf("xray: set XRAY_LOCATION_ASSET: %w", err)
+	}
+	return nil
+}
+
+// checkLimitDispatcher fails when the dispatcher factory did not
+// install a LimitDispatcher for a freshly created instance
+// (F-N-18-01): with a nil dispatcher, device limits and connection
+// state would silently never be enforced.
+func checkLimitDispatcher(ld *LimitDispatcher) error {
+	if ld == nil {
+		return fmt.Errorf("xray: limit dispatcher unavailable: device limits and connection state would not be enforced")
+	}
+	return nil
 }
 
 // marshalConfig builds the xray JSON config and returns the raw bytes.
@@ -747,7 +809,17 @@ func marshalConfig(cfg config.KernelConfig, nc *model.NodeSpec, users []model.Us
 	return data, nil
 }
 
-// startWithTimeout runs instance.Start() with a bounded deadline.
+// startWithTimeout runs instance.Start() with a bounded deadline and
+// owns the instance's Close on every failure path (F-N-18-04):
+//
+//   - Start error: the Start goroutine has finished, so the Close
+//     here cannot race it.
+//   - Timeout: the Start goroutine may still be running. Close is
+//     deferred to a cleanup goroutine that waits for Start to return
+//     first — Close never runs concurrently with Start, no goroutine
+//     is left unaccounted for, and the instance is closed exactly
+//     once. Callers must NOT Close again when startWithTimeout
+//     returns an error.
 func startWithTimeout(inst *xrayCore.Instance, timeout time.Duration) error {
 	done := make(chan error, 1)
 	go func() { done <- inst.Start() }()
@@ -755,11 +827,15 @@ func startWithTimeout(inst *xrayCore.Instance, timeout time.Duration) error {
 	select {
 	case err := <-done:
 		if err != nil {
+			inst.Close()
 			return fmt.Errorf("start xray: %w", err)
 		}
 		return nil
 	case <-time.After(timeout):
-		go inst.Close()
+		go func() {
+			<-done
+			inst.Close()
+		}()
 		return fmt.Errorf("start xray: timeout after %v", timeout)
 	}
 }
@@ -824,7 +900,25 @@ func (x *Xray) collectStats(mgr stats.Manager, users []model.UserSpec) {
 
 // updateBandwidthLimits configures the patched xray-core bandwidth feature
 // with per-user speed limits in bytes per second.
+//
+// F-N-18-10: the update is serialised against Start/Stop via
+// lifecycleMu, so it can never run against an instance that Stop is
+// concurrently retiring, and entries are updated in place — the
+// previous implementation called bm.Reset() first, which cleared
+// every user's limiter and left an all-unlimited window until the
+// per-user loop finished re-adding them. Within one instance's
+// lifetime the governed user set only grows or keeps its members
+// (a removal changes the kernel hash and forces a fresh instance),
+// so in-place updates converge the manager to the same state.
 func (x *Xray) updateBandwidthLimits(users []model.UserSpec) {
+	x.lifecycleMu.Lock()
+	defer x.lifecycleMu.Unlock()
+	x.updateBandwidthLimitsLocked(users)
+}
+
+// updateBandwidthLimitsLocked is updateBandwidthLimits for callers
+// that already hold lifecycleMu (Start).
+func (x *Xray) updateBandwidthLimitsLocked(users []model.UserSpec) {
 	x.mu.Lock()
 	inst := x.instance
 	fn := x.speedLimitFunc
@@ -842,26 +936,35 @@ func (x *Xray) updateBandwidthLimits(users []model.UserSpec) {
 	if !ok {
 		return
 	}
-	bm.Reset()
 	if users == nil {
 		users = currentUsers
 	}
 	for _, u := range users {
 		email := userEmail(u.ID)
 		if stableFn != nil {
-			// Stable handles are never nil for known users and
-			// never deleted by the manager (rate.Inf while
-			// unlimited), so a writer wrapped at dispatch time
-			// keeps following governance transitions.
-			bm.SetUserLimiter(email, stableFn(u.UUID))
-			continue
+			// Stable handles are never deleted by the manager
+			// (rate.Inf while unlimited), so a writer wrapped at
+			// dispatch time keeps following governance
+			// transitions.
+			if h := stableFn(u.UUID); h != nil {
+				bm.SetUserLimiter(email, h)
+				continue
+			}
+			// F-N-18-11: a nil handle means "no limit" — express
+			// it via the bps rule below instead of handing a nil
+			// limiter to the bandwidth manager.
+		} else if fn != nil {
+			if lim := fn(u.UUID); lim != nil {
+				bm.SetUserLimiter(email, lim)
+				continue
+			}
+			// F-N-18-11: the callback returned nil (SpeedTracker
+			// .GetLimiter returns nil when no limit applies).
+			// Fall through to the bps rule, which removes the
+			// entry for unlimited users, instead of storing a
+			// nil limiter the manager might dereference.
 		}
-		if fn != nil {
-			bm.SetUserLimiter(email, fn(u.UUID))
-			continue
-		}
-		bps := u.EffectiveSpeedBps()
-		bm.SetUserLimit(email, bps)
+		bm.SetUserLimit(email, u.EffectiveSpeedBps())
 	}
 }
 
