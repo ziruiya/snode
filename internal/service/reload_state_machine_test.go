@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"testing"
 	"time"
@@ -29,6 +30,118 @@ type stateMachineKernel struct {
 	receipts []reloadReceipt
 }
 
+// deepCopyNodeSpecForReceipt returns a true deep copy of candidate: every
+// nested reference field of model.NodeSpec is cloned so the copy shares no
+// mutable state with the caller's object. Field inventory (model.NodeSpec):
+// NetworkSettings and TLSSettings (map[string]any, values cloned
+// recursively), Routes ([]RouteRule, each Match slice), CustomOutbounds
+// ([]OutboundConfig, each Settings map cloned recursively), CustomRoutes
+// ([]map[string]any, cloned recursively), CustomRouteRules
+// ([]CustomRouteRule, every RouteMatch slice), CertConfig (*config.CertConfig,
+// DNSEnv map) and Multiplex (*MultiplexConfig, nested *BrutalConfig).
+// users need no deeper copy (model.UserSpec is all scalars, so slices.Clone
+// in Reload already detaches them) and kernel.TLSCert is two []byte fields,
+// already cloned byte-wise in Reload; neither has the shared-nested-state
+// defect candidate had.
+func deepCopyNodeSpecForReceipt(src *model.NodeSpec) *model.NodeSpec {
+	if src == nil {
+		return nil
+	}
+	copied := *src
+	copied.NetworkSettings = cloneReceiptAnyMap(src.NetworkSettings)
+	copied.TLSSettings = cloneReceiptAnyMap(src.TLSSettings)
+	if src.Routes != nil {
+		routes := make([]model.RouteRule, len(src.Routes))
+		for i, route := range src.Routes {
+			route.Match = slices.Clone(route.Match)
+			routes[i] = route
+		}
+		copied.Routes = routes
+	}
+	if src.CustomOutbounds != nil {
+		outbounds := make([]model.OutboundConfig, len(src.CustomOutbounds))
+		for i, outbound := range src.CustomOutbounds {
+			outbound.Settings = cloneReceiptAnyMap(outbound.Settings)
+			outbounds[i] = outbound
+		}
+		copied.CustomOutbounds = outbounds
+	}
+	if src.CustomRoutes != nil {
+		routes := make([]map[string]any, len(src.CustomRoutes))
+		for i, route := range src.CustomRoutes {
+			routes[i] = cloneReceiptAnyMap(route)
+		}
+		copied.CustomRoutes = routes
+	}
+	if src.CustomRouteRules != nil {
+		rules := make([]model.CustomRouteRule, len(src.CustomRouteRules))
+		for i, rule := range src.CustomRouteRules {
+			rule.Match.Domains = slices.Clone(rule.Match.Domains)
+			rule.Match.DomainSuffixes = slices.Clone(rule.Match.DomainSuffixes)
+			rule.Match.IPCIDRs = slices.Clone(rule.Match.IPCIDRs)
+			rule.Match.Ports = slices.Clone(rule.Match.Ports)
+			rule.Match.Networks = slices.Clone(rule.Match.Networks)
+			rule.Match.SourceCIDRs = slices.Clone(rule.Match.SourceCIDRs)
+			rule.Match.SourcePorts = slices.Clone(rule.Match.SourcePorts)
+			rules[i] = rule
+		}
+		copied.CustomRouteRules = rules
+	}
+	if src.CertConfig != nil {
+		cert := *src.CertConfig
+		cert.DNSEnv = maps.Clone(src.CertConfig.DNSEnv)
+		copied.CertConfig = &cert
+	}
+	if src.Multiplex != nil {
+		mux := *src.Multiplex
+		if src.Multiplex.Brutal != nil {
+			brutal := *src.Multiplex.Brutal
+			mux.Brutal = &brutal
+		}
+		copied.Multiplex = &mux
+	}
+	return &copied
+}
+
+// cloneReceiptAnyMap deep-clones a map[string]any value: nested maps and
+// slices stored in any values are cloned recursively so no mutable state is
+// shared with the source. Scalar values are copied as-is.
+func cloneReceiptAnyMap(src map[string]any) map[string]any {
+	if src == nil {
+		return nil
+	}
+	out := make(map[string]any, len(src))
+	for key, value := range src {
+		out[key] = cloneReceiptAnyValue(value)
+	}
+	return out
+}
+
+func cloneReceiptAnyValue(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		return cloneReceiptAnyMap(v)
+	case map[string]string:
+		return maps.Clone(v)
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = cloneReceiptAnyValue(item)
+		}
+		return out
+	case []string:
+		return slices.Clone(v)
+	case []map[string]any:
+		out := make([]map[string]any, len(v))
+		for i, item := range v {
+			out[i] = cloneReceiptAnyMap(item)
+		}
+		return out
+	default:
+		return value
+	}
+}
+
 func (k *stateMachineKernel) Reload(candidate *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	k.reloads++
 	receipt := reloadReceipt{
@@ -39,8 +152,7 @@ func (k *stateMachineKernel) Reload(candidate *model.NodeSpec, users []model.Use
 		},
 	}
 	if candidate != nil {
-		copied := *candidate
-		receipt.candidate = &copied
+		receipt.candidate = deepCopyNodeSpecForReceipt(candidate)
 	}
 	k.receipts = append(k.receipts, receipt)
 	if k.reject {
@@ -449,5 +561,100 @@ func TestConfigStateMachineSkippedUsersForceAuthoritativeResync(t *testing.T) {
 		s.lastUserHash != computeUserHash(latestUsers) || k.updateCalls != 1 {
 		t.Fatalf("authoritative user resync failed: full=%v pending=%v committed=%v etag=%q users=%v updates=%d",
 			fullPoll, s.userFullSyncNeeded, userCommitted, v.users, s.lastUsers, k.updateCalls)
+	}
+}
+
+// TestStateMachineKernelReloadReceiptDeepCopyIsolation is the regression
+// test for the R2-P2-036 rework: the recorded receipt must be fully detached
+// from the caller's candidate (and users/TLS), so mutating every nested
+// reference field of the original after Reload cannot rewrite the receipt
+// or its config hash. On the previous struct-value-copy implementation the
+// nested mutations below penetrate the receipt and this test fails.
+func TestStateMachineKernelReloadReceiptDeepCopyIsolation(t *testing.T) {
+	k := &stateMachineKernel{fakeKernel: &fakeKernel{running: true}}
+	candidate := &model.NodeSpec{
+		Protocol:        "vless",
+		ServerPort:      1000,
+		NetworkSettings: map[string]any{"transport": "ws", "nested": map[string]any{"levels": []any{"a", "b"}}, "ports": []any{1, 2}},
+		TLSSettings:     map[string]any{"server_name": "orig.example", "alpn": []any{"h2"}},
+		Routes:          []model.RouteRule{{ID: 1, Match: []string{"a.example"}, Action: "direct"}},
+		CustomOutbounds: []model.OutboundConfig{{Tag: "out", Protocol: "freedom", Settings: map[string]any{"level": "1", "nested": map[string]any{"x": "y"}}}},
+		CustomRoutes:    []map[string]any{{"type": "field", "outbound": "direct", "domain": []any{"a.example"}}},
+		CustomRouteRules: []model.CustomRouteRule{{Name: "r1", Match: model.RouteMatch{
+			Domains: []string{"a.example"}, DomainSuffixes: []string{".a.example"}, IPCIDRs: []string{"10.0.0.0/8"},
+			Ports: []string{"443"}, Networks: []string{"tcp"}, SourceCIDRs: []string{"192.168.0.0/16"}, SourcePorts: []string{"10000"},
+		}, Action: model.RouteAction{Type: "route", Target: "out"}}},
+		CertConfig: &config.CertConfig{Domain: "orig.example", DNSEnv: map[string]string{"CF_API_TOKEN": "orig-token"}},
+		Multiplex:  &model.MultiplexConfig{Enabled: true, Protocol: "smux", MaxConnections: 4, Brutal: &model.BrutalConfig{Enabled: true, UpMbps: 10, DownMbps: 20}},
+	}
+	users := []model.UserSpec{{ID: 1, UUID: "a"}}
+	tlsCert := kernel.TLSCert{CertPEM: []byte("cert-pem"), KeyPEM: []byte("key-pem")}
+	wantHash := computeConfigHash(candidate)
+	if err := k.Reload(candidate, users, tlsCert); err != nil {
+		t.Fatalf("Reload returned error: %v", err)
+	}
+
+	// Mutate the caller's objects in every nested reference field.
+	candidate.ServerPort = 9999
+	candidate.NetworkSettings["transport"] = "mutated"
+	candidate.NetworkSettings["nested"].(map[string]any)["levels"].([]any)[0] = "mutated"
+	candidate.NetworkSettings["ports"].([]any)[0] = 99
+	candidate.TLSSettings["server_name"] = "mutated.example"
+	candidate.TLSSettings["alpn"].([]any)[0] = "mutated"
+	candidate.Routes[0].Match[0] = "mutated.example"
+	candidate.CustomOutbounds[0].Settings["level"] = "mutated"
+	candidate.CustomOutbounds[0].Settings["nested"].(map[string]any)["x"] = "mutated"
+	candidate.CustomRoutes[0]["outbound"] = "mutated"
+	candidate.CustomRoutes[0]["domain"].([]any)[0] = "mutated.example"
+	candidate.CustomRouteRules[0].Match.Domains[0] = "mutated.example"
+	candidate.CustomRouteRules[0].Match.DomainSuffixes[0] = ".mutated.example"
+	candidate.CustomRouteRules[0].Match.IPCIDRs[0] = "203.0.113.0/24"
+	candidate.CustomRouteRules[0].Match.Ports[0] = "8443"
+	candidate.CustomRouteRules[0].Match.Networks[0] = "udp"
+	candidate.CustomRouteRules[0].Match.SourceCIDRs[0] = "198.51.100.0/24"
+	candidate.CustomRouteRules[0].Match.SourcePorts[0] = "20000"
+	candidate.CertConfig.Domain = "mutated.example"
+	candidate.CertConfig.DNSEnv["CF_API_TOKEN"] = "mutated-token"
+	candidate.Multiplex.Protocol = "mutated"
+	candidate.Multiplex.Brutal.UpMbps = 999
+	users[0].UUID = "mutated"
+	tlsCert.CertPEM[0] = 'X'
+	tlsCert.KeyPEM[0] = 'X'
+
+	receipt, ok := k.lastReloadReceipt()
+	if !ok {
+		t.Fatal("kernel received no Reload to inspect")
+	}
+	got := receipt.candidate
+	if got == nil {
+		t.Fatal("receipt candidate is nil")
+	}
+	if hash := computeConfigHash(got); hash != wantHash {
+		t.Fatalf("receipt candidate hash = %s, want %s (receipt was rewritten by caller mutation)", hash, wantHash)
+	}
+	if got.ServerPort != 1000 || got.NetworkSettings["transport"] != "ws" ||
+		got.NetworkSettings["nested"].(map[string]any)["levels"].([]any)[0] != "a" ||
+		got.NetworkSettings["ports"].([]any)[0] != 1 ||
+		got.TLSSettings["server_name"] != "orig.example" || got.TLSSettings["alpn"].([]any)[0] != "h2" ||
+		got.Routes[0].Match[0] != "a.example" ||
+		got.CustomOutbounds[0].Settings["level"] != "1" ||
+		got.CustomOutbounds[0].Settings["nested"].(map[string]any)["x"] != "y" ||
+		got.CustomRoutes[0]["outbound"] != "direct" || got.CustomRoutes[0]["domain"].([]any)[0] != "a.example" ||
+		got.CustomRouteRules[0].Match.Domains[0] != "a.example" ||
+		got.CustomRouteRules[0].Match.DomainSuffixes[0] != ".a.example" ||
+		got.CustomRouteRules[0].Match.IPCIDRs[0] != "10.0.0.0/8" ||
+		got.CustomRouteRules[0].Match.Ports[0] != "443" ||
+		got.CustomRouteRules[0].Match.Networks[0] != "tcp" ||
+		got.CustomRouteRules[0].Match.SourceCIDRs[0] != "192.168.0.0/16" ||
+		got.CustomRouteRules[0].Match.SourcePorts[0] != "10000" ||
+		got.CertConfig.Domain != "orig.example" || got.CertConfig.DNSEnv["CF_API_TOKEN"] != "orig-token" ||
+		got.Multiplex.Protocol != "smux" || got.Multiplex.Brutal.UpMbps != 10 {
+		t.Fatalf("receipt candidate was rewritten by caller mutation: %+v", got)
+	}
+	if !slices.Equal(receipt.users, []model.UserSpec{{ID: 1, UUID: "a"}}) {
+		t.Fatalf("receipt users = %v, want [{1 a}] (receipt was rewritten by caller mutation)", receipt.users)
+	}
+	if string(receipt.tls.CertPEM) != "cert-pem" || string(receipt.tls.KeyPEM) != "key-pem" {
+		t.Fatalf("receipt TLS = %q / %q, want cert-pem / key-pem", receipt.tls.CertPEM, receipt.tls.KeyPEM)
 	}
 }
