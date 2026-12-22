@@ -144,7 +144,7 @@ type KernelConfig struct {
 	// CustomConfig is the path to a kernel-native config file (JSON or YAML)
 	// that is deep-merged into the auto-generated config. This enables full
 	// customization of dns, outbounds, endpoints, route, experimental, etc.
-	// Compatible with V2bX OriginalPath format.
+	// Compatible with the legacy OriginalPath format.
 	CustomConfig string `yaml:"custom_config"`
 }
 
