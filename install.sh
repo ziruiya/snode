@@ -60,7 +60,7 @@ effective_download_base() {
 # base and prepares DOWNLOAD_CURL_ARGS (curl https-only protocol and
 # redirect pinning). Exits 1 on a rejected base.
 validate_download_base() {
-    local base host
+    local base authority
     base=$(effective_download_base)
     DOWNLOAD_CURL_ARGS=()
     if [[ "$base" =~ [[:space:]] ]]; then
@@ -68,13 +68,32 @@ validate_download_base() {
         exit 1
     fi
     case "$base" in
+        https://*|http://*)
+            ;;
+        *)
+            log_error "SNODE_DOWNLOAD_BASE must be an https:// URL (got '${base}'); http:// requires SNODE_ALLOW_INSECURE_DOWNLOAD=1 / --allow-insecure-download"
+            exit 1
+            ;;
+    esac
+    # Authority = the segment between "://" and the first '/', '?' or
+    # '#'. Embedded credentials (userinfo, "user[:pass]@host") are
+    # rejected outright -- same rule as xbctl validateDownloadBase
+    # (F-NO-01-16 / DB-03 rework): credentials in the base would be
+    # printed in logs and handed to curl as part of the URL.
+    authority="${base#*://}"
+    authority="${authority%%/*}"
+    authority="${authority%%\?*}"
+    authority="${authority%%\#*}"
+    if [[ "$authority" == *"@"* ]]; then
+        log_error "SNODE_DOWNLOAD_BASE must not contain userinfo (embedded credentials): '${base}'"
+        exit 1
+    fi
+    if [ -z "$authority" ] || [[ "$authority" == :* ]]; then
+        log_error "SNODE_DOWNLOAD_BASE has no host: '${base}'"
+        exit 1
+    fi
+    case "$base" in
         https://*)
-            host="${base#https://}"
-            host="${host%%/*}"
-            if [ -z "$host" ]; then
-                log_error "SNODE_DOWNLOAD_BASE has no host: '${base}'"
-                exit 1
-            fi
             DOWNLOAD_CURL_ARGS=(--proto '=https' --proto-redir '=https')
             ;;
         http://*)
@@ -83,10 +102,6 @@ validate_download_base() {
                 exit 1
             fi
             log_warn "INSECURE download base '${base}' accepted via explicit opt-in: artifacts and checksums travel over unauthenticated plaintext HTTP"
-            ;;
-        *)
-            log_error "SNODE_DOWNLOAD_BASE must be an https:// URL (got '${base}'); http:// requires SNODE_ALLOW_INSECURE_DOWNLOAD=1 / --allow-insecure-download"
-            exit 1
             ;;
     esac
 }
@@ -120,6 +135,8 @@ BACKUP_PATH=""
 BACKUP_DIGEST=""
 BACKUP_STOPPED=0
 SERVICE_EXISTED=0
+LEGACY_SERVICE_EXISTED=0
+LEGACY_SERVICE_ACTIVE=0
 CLEANUP_DONE=0
 
 log_info()  { echo -e "${GREEN}[INFO]${NC} $1"; }
@@ -158,6 +175,78 @@ load_health_port_from_config() {
     fi
 }
 
+# manifest_has <path-relative-to-/>: succeeds when the exact path is
+# listed in the backup manifest (NUL-delimited). Used by rollback to
+# prove a live file did NOT exist before this install attempt.
+manifest_has() {
+    local want="$1" entry
+    while IFS= read -r -d '' entry; do
+        if [ "$entry" = "$want" ]; then
+            return 0
+        fi
+    done < "$BACKUP_PATH/manifest"
+    return 1
+}
+
+# load_snapshot_meta reads the snapshot-meta file written by
+# backup_existing_state (covered by the snapshot digest) and restores
+# the recorded pre-install layout state. Snapshots taken before this
+# metadata existed simply leave the legacy flags at 0.
+load_snapshot_meta() {
+    local meta="$BACKUP_PATH/snapshot-meta" key value
+    LEGACY_SERVICE_EXISTED=0
+    LEGACY_SERVICE_ACTIVE=0
+    if [ ! -f "$meta" ]; then
+        return 0
+    fi
+    while IFS='=' read -r key value; do
+        case "$key" in
+            LEGACY_SERVICE_EXISTED) if [ "$value" = "1" ]; then LEGACY_SERVICE_EXISTED=1; fi ;;
+            LEGACY_SERVICE_ACTIVE)  if [ "$value" = "1" ]; then LEGACY_SERVICE_ACTIVE=1; fi ;;
+            SERVICE_EXISTED)        if [ "$value" = "1" ]; then SERVICE_EXISTED=1; fi ;;
+        esac
+    done < "$meta"
+}
+
+# cleanup_install_residue deletes files this install attempt created
+# in the NEW layout that did not exist when the snapshot was taken
+# (tar restore only overwrites manifest entries; it never deletes).
+# The deletion set is closed and provable: the known single-file
+# install outputs plus everything under INSTALL_ROOT -- each entry is
+# removed only when it is absent from the snapshot manifest. The
+# backup directory itself (which holds the snapshot being restored
+# from) is never touched, and neither is anything outside the listed
+# paths, so post-snapshot user data elsewhere cannot be harmed.
+cleanup_install_residue() {
+    local p entry rel
+    for p in "$BINARY_PATH" "$CLI_PATH" "$SERVICE_PATH" "/usr/bin/sctl"; do
+        if [ -e "$p" ] || [ -L "$p" ]; then
+            rel="${p#/}"
+            if ! manifest_has "$rel"; then
+                rm -f "$p" || return 1
+            fi
+        fi
+    done
+    if [ -d "$INSTALL_ROOT" ]; then
+        while IFS= read -r -d '' entry; do
+            case "$entry" in
+                "$BACKUP_DIR"|"$BACKUP_DIR"/*) continue ;;
+            esac
+            rel="${entry#/}"
+            if manifest_has "$rel"; then
+                continue
+            fi
+            if [ -d "$entry" ] && [ ! -L "$entry" ]; then
+                # Deepest-first order: only drop directories that the
+                # cleanup (or the install) left empty.
+                rmdir "$entry" 2>/dev/null || true
+            else
+                rm -f "$entry" || return 1
+            fi
+        done < <(find "$INSTALL_ROOT" -mindepth 1 -depth -print0)
+    fi
+}
+
 rollback_install() {
     log_warn "Rolling back installation"
     # Validate the entire snapshot before touching any live file.
@@ -166,8 +255,19 @@ rollback_install() {
         log_error "Missing or incomplete backup, refusing rollback"
         return 1
     fi
+    load_snapshot_meta
     if systemctl is-active --quiet "$SERVICE_NAME"; then
         systemctl stop "$SERVICE_NAME" || { log_error "Cannot stop service for rollback"; return 1; }
+    fi
+    if systemctl is-active --quiet "$LEGACY_SERVICE_NAME"; then
+        systemctl stop "$LEGACY_SERVICE_NAME" >/dev/null 2>&1 || true
+    fi
+    # Remove new-layout files this install created (absent from the
+    # snapshot manifest) BEFORE restoring, so a failed install cannot
+    # leave a mixed old/new layout behind (F-NO-01-24 rework).
+    if ! cleanup_install_residue; then
+        log_error "Rollback residue cleanup failed"
+        return 1
     fi
     if ! tar -C / --extract --preserve-permissions --no-recursion --file="$BACKUP_PATH/state.tar" \
         --null --files-from="$BACKUP_PATH/manifest"; then
@@ -186,6 +286,27 @@ rollback_install() {
         fi
     else
         systemctl disable "$SERVICE_NAME" >/dev/null 2>&1 || true
+    fi
+    # Restore the legacy layout's runtime state (F-NO-01-24 rework):
+    # if the old unit existed before migration and was active, bring
+    # it back up and verify; if it was not running, leave it stopped.
+    if [ "$LEGACY_SERVICE_EXISTED" -eq 1 ]; then
+        if [ ! -f "$LEGACY_SERVICE_PATH" ]; then
+            log_error "Rollback restored files but legacy unit ${LEGACY_SERVICE_PATH} is missing"
+            return 1
+        fi
+        if [ "$LEGACY_SERVICE_ACTIVE" -eq 1 ]; then
+            systemctl reset-failed "$LEGACY_SERVICE_NAME" >/dev/null 2>&1 || true
+            if ! systemctl start "$LEGACY_SERVICE_NAME"; then
+                log_error "Rollback restored legacy files but could not start ${LEGACY_SERVICE_NAME}"
+                return 1
+            fi
+            if ! systemctl is-active --quiet "$LEGACY_SERVICE_NAME"; then
+                log_error "Rollback restored legacy files but ${LEGACY_SERVICE_NAME} is not active"
+                return 1
+            fi
+            log_info "Legacy service ${LEGACY_SERVICE_NAME} restored and active"
+        fi
     fi
     log_warn "Rollback complete"
 }
@@ -869,6 +990,19 @@ backup_existing_state() {
     if [ -f "$SERVICE_PATH" ]; then
         SERVICE_EXISTED=1
     fi
+    # Record the legacy layout's pre-migration runtime state
+    # (F-NO-01-24 rework): whether the old unit exists and whether it
+    # is active. rollback_install uses this (persisted in the
+    # snapshot's snapshot-meta, below) to restart xboard-node.service
+    # after a failed install only if it was running before.
+    LEGACY_SERVICE_EXISTED=0
+    LEGACY_SERVICE_ACTIVE=0
+    if [ -f "$LEGACY_SERVICE_PATH" ]; then
+        LEGACY_SERVICE_EXISTED=1
+    fi
+    if systemctl is-active --quiet "$LEGACY_SERVICE_NAME"; then
+        LEGACY_SERVICE_ACTIVE=1
+    fi
     mkdir -p "$BACKUP_DIR" || return 1
     stage=$(mktemp -d "$BACKUP_DIR/.pending.XXXXXXXX") || return 1
     final="$BACKUP_DIR/$(date +%Y%m%d-%H%M%S)-${stage##*.}"
@@ -883,7 +1017,10 @@ backup_existing_state() {
     tar -C / --compare --no-recursion --file="$stage/state.tar" \
         --null --files-from="$stage/manifest" || return 1
     (cd / && snapshot_files) | cmp -s - "$stage/manifest" || return 1
-    digest=$(cd "$stage" && sha256sum manifest state.tar) || return 1
+    printf 'SERVICE_EXISTED=%s\nLEGACY_SERVICE_EXISTED=%s\nLEGACY_SERVICE_ACTIVE=%s\n' \
+        "$SERVICE_EXISTED" "$LEGACY_SERVICE_EXISTED" "$LEGACY_SERVICE_ACTIVE" \
+        > "$stage/snapshot-meta" || return 1
+    digest=$(cd "$stage" && sha256sum manifest state.tar snapshot-meta) || return 1
     printf '%s\n' "$digest" > "$stage/SHA256SUMS" || return 1
     (cd "$stage" && sha256sum -c SHA256SUMS >/dev/null) || return 1
     mv -T "$stage" "$final" || return 1
