@@ -684,26 +684,46 @@ func (s *SingBox) AddUsers(users []model.UserSpec) (int, error) {
 		return 0, fmt.Errorf("not running")
 	}
 
-	existing := make(map[int]struct{}, len(s.users))
+	// F-N-16-02: dedup must key on the credential, not only the ID.
+	// A user reappearing with the same ID but a different UUID is a
+	// credential rotation: the old UUID must be replaced in the
+	// running inbounds, not silently skipped as a duplicate (which
+	// left the revoked UUID authorised with no log).
+	existing := make(map[int]model.UserSpec, len(s.users))
 	for _, u := range s.users {
-		existing[u.ID] = struct{}{}
+		existing[u.ID] = u
 	}
 	var toAdd []model.UserSpec
+	rotated := make(map[int]model.UserSpec)
 	for _, u := range users {
-		if _, dup := existing[u.ID]; !dup {
+		old, dup := existing[u.ID]
+		switch {
+		case !dup:
 			toAdd = append(toAdd, u)
+			existing[u.ID] = u
+		case old.UUID != u.UUID:
+			rotated[u.ID] = u
+			existing[u.ID] = u
 		}
 	}
-	if len(toAdd) == 0 {
+	if len(toAdd) == 0 && len(rotated) == 0 {
 		return 0, nil
 	}
 
-	merged := append(append([]model.UserSpec{}, s.users...), toAdd...)
+	merged := make([]model.UserSpec, 0, len(s.users)+len(toAdd))
+	for _, u := range s.users {
+		if r, ok := rotated[u.ID]; ok {
+			merged = append(merged, r)
+		} else {
+			merged = append(merged, u)
+		}
+	}
+	merged = append(merged, toAdd...)
 	if err := s.reloadInboundsLocked(merged); err != nil {
 		return 0, err
 	}
 	s.users = merged
-	return len(toAdd), nil
+	return len(toAdd) + len(rotated), nil
 }
 
 // RemoveUsers hot-swaps users out of running inbounds. Zero connection disruption

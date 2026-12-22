@@ -306,12 +306,15 @@ func TestBuildRouting_WithRules(t *testing.T) {
 	routing := buildRouting(testRouteRules(rules), nil, nil, nil)
 	xrayRules := routing["rules"].([]M)
 
-	// 1 default + 2 domain rules + 1 IP rule = 4
-	if len(xrayRules) != 4 {
-		t.Fatalf("expected 4 rules, got %d", len(xrayRules))
+	// R2-P2-025 (F-N-16-26): the first panel rule carries both domain
+	// and IP dimensions, which now compile to ONE combined field rule
+	// (AND), not two independent rules (OR).
+	// 1 default + 1 combined rule + 1 direct rule = 3
+	if len(xrayRules) != 3 {
+		t.Fatalf("expected 3 rules, got %d", len(xrayRules))
 	}
 
-	// Rule 1: domains block
+	// Rule 1: domains AND ip block, in a single field rule
 	r1 := xrayRules[1]
 	domains := r1["domain"].([]string)
 	if len(domains) != 2 {
@@ -323,18 +326,15 @@ func TestBuildRouting_WithRules(t *testing.T) {
 	if r1["outboundTag"] != "block" {
 		t.Errorf("expected block, got %v", r1["outboundTag"])
 	}
-
-	// Rule 2: IP block
-	r2 := xrayRules[2]
-	ips := r2["ip"].([]string)
+	ips := r1["ip"].([]string)
 	if len(ips) != 1 || ips[0] != "10.0.0.0/8" {
 		t.Errorf("unexpected IPs: %v", ips)
 	}
 
-	// Rule 3: direct
-	r3 := xrayRules[3]
-	if r3["outboundTag"] != "direct" {
-		t.Errorf("expected direct, got %v", r3["outboundTag"])
+	// Rule 2: direct
+	r2 := xrayRules[2]
+	if r2["outboundTag"] != "direct" {
+		t.Errorf("expected direct, got %v", r2["outboundTag"])
 	}
 }
 
@@ -356,30 +356,34 @@ func TestBuildRouting_WithCustomRouteRules(t *testing.T) {
 
 	routing := buildRouting(nil, customRules, nil, nil)
 	xrayRules := routing["rules"].([]M)
-	if len(xrayRules) != 6 {
-		t.Fatalf("expected 6 rules, got %d", len(xrayRules))
+	// R2-P2-025 (F-N-16-26): one custom rule compiles to ONE combined
+	// field rule carrying every dimension (AND), so the routing holds
+	// the private block plus that single rule.
+	if len(xrayRules) != 2 {
+		t.Fatalf("expected 2 rules, got %d", len(xrayRules))
 	}
 	// FIX2-N1: the private-range block rule now comes first; the
 	// structured panel rules follow it in their compiled order.
 	if xrayRules[0]["outboundTag"] != "block" {
 		t.Fatalf("expected private block rule first, got %v", xrayRules[0]["outboundTag"])
 	}
-	if xrayRules[1]["outboundTag"] != "warp-jp" {
-		t.Fatalf("expected first custom outbound warp-jp, got %v", xrayRules[1]["outboundTag"])
+	combined := xrayRules[1]
+	if combined["outboundTag"] != "warp-jp" {
+		t.Fatalf("expected custom outbound warp-jp, got %v", combined["outboundTag"])
 	}
-	if got := xrayRules[1]["domain"].([]string); len(got) != 2 || got[0] != "full.example.com" || got[1] != "domain:example.org" {
+	if got := combined["domain"].([]string); len(got) != 2 || got[0] != "full.example.com" || got[1] != "domain:example.org" {
 		t.Fatalf("unexpected custom domains: %v", got)
 	}
-	if got := xrayRules[2]["port"]; got != "80,443-445" {
+	if got := combined["port"]; got != "80,443-445" {
 		t.Fatalf("unexpected port matcher: %v", got)
 	}
-	if got := xrayRules[3]["network"]; got != "tcp,udp" {
+	if got := combined["network"]; got != "tcp,udp" {
 		t.Fatalf("unexpected network matcher: %v", got)
 	}
-	if got := xrayRules[4]["source"].([]string); len(got) != 1 || got[0] != "192.168.1.0/24" {
+	if got := combined["source"].([]string); len(got) != 1 || got[0] != "192.168.1.0/24" {
 		t.Fatalf("unexpected source cidr matcher: %v", got)
 	}
-	if got := xrayRules[5]["sourcePort"]; got != "1000-1002" {
+	if got := combined["sourcePort"]; got != "1000-1002" {
 		t.Fatalf("unexpected source port matcher: %v", got)
 	}
 }

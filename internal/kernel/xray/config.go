@@ -4,7 +4,6 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"fmt"
-	"os"
 	"strings"
 
 	"github.com/ziruiya/xboard-node/internal/config"
@@ -311,8 +310,12 @@ func buildTrojan(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.T
 	// we should enable a default TLS config to ensure the inbound can start.
 	ss, _ := base["streamSettings"].(M)
 	if security, ok := ss["security"].(string); !ok || (security != "tls" && security != "reality") {
-		nc.TLS = 1 // Force internal state to trigger TLS build in applyStreamSettings
-		applyStreamSettings(base, nc, tc)
+		// F-N-16-24: force TLS on a copy - writing nc.TLS=1 into the
+		// caller's shared NodeSpec polluted later builds/reloads and
+		// raced concurrent builders using the same spec.
+		forced := *nc
+		forced.TLS = 1
+		applyStreamSettings(base, &forced, tc)
 	}
 
 	return base
@@ -710,9 +713,19 @@ func buildRoutingWithBlockTag(rules []model.RouteRule, customRouteRules []model.
 			"192.0.0.0/24",
 			"192.168.0.0/16",
 			"198.18.0.0/15",
+			// F-N-16-23: ranges the hand-enumerated list missed -
+			// 0.0.0.0/8 reaches local services on Linux, 240/4 is
+			// reserved, the /24s are documentation ranges, ::/128 is
+			// the IPv6 unspecified address.
+			"0.0.0.0/8",
+			"240.0.0.0/4",
+			"192.0.2.0/24",
+			"198.51.100.0/24",
+			"203.0.113.0/24",
 			"fc00::/7",
 			"fe80::/10",
 			"::1/128",
+			"::/128",
 		},
 		"outboundTag": blockTag,
 	})
@@ -791,7 +804,16 @@ func compilePanelRouteRule(rule model.RouteRule) []M {
 
 func compileCustomRouteRule(rule model.CustomRouteRule) []M {
 	outbound := xrayOutboundForAction(rule.Action)
-	var compiled []M
+
+	// F-N-16-26: every dimension of one rule is a conjunct (AND) -
+	// a field rule matches only when all of its present conditions
+	// match. The previous implementation emitted one field rule per
+	// dimension, silently turning the conjunction into a union (OR):
+	// e.g. a domain+port rule routed ALL traffic on that port.
+	combined := M{
+		"type":        "field",
+		"outboundTag": outbound,
+	}
 
 	if len(rule.Match.Domains) > 0 || len(rule.Match.DomainSuffixes) > 0 {
 		domains := make([]string, 0, len(rule.Match.Domains)+len(rule.Match.DomainSuffixes))
@@ -810,49 +832,28 @@ func compileCustomRouteRule(rule model.CustomRouteRule) []M {
 			domains = append(domains, "domain:"+value)
 		}
 		if len(domains) > 0 {
-			compiled = append(compiled, M{
-				"type":        "field",
-				"domain":      domains,
-				"outboundTag": outbound,
-			})
+			combined["domain"] = domains
 		}
 	}
 	if len(rule.Match.IPCIDRs) > 0 {
-		compiled = append(compiled, M{
-			"type":        "field",
-			"ip":          copyStrings(rule.Match.IPCIDRs),
-			"outboundTag": outbound,
-		})
+		combined["ip"] = copyStrings(rule.Match.IPCIDRs)
 	}
 	if len(rule.Match.Ports) > 0 {
-		compiled = append(compiled, M{
-			"type":        "field",
-			"port":        strings.Join(rule.Match.Ports, ","),
-			"outboundTag": outbound,
-		})
+		combined["port"] = strings.Join(rule.Match.Ports, ",")
 	}
 	if len(rule.Match.Networks) > 0 {
-		compiled = append(compiled, M{
-			"type":        "field",
-			"network":     strings.Join(rule.Match.Networks, ","),
-			"outboundTag": outbound,
-		})
+		combined["network"] = strings.Join(rule.Match.Networks, ",")
 	}
 	if len(rule.Match.SourceCIDRs) > 0 {
-		compiled = append(compiled, M{
-			"type":        "field",
-			"source":      copyStrings(rule.Match.SourceCIDRs),
-			"outboundTag": outbound,
-		})
+		combined["source"] = copyStrings(rule.Match.SourceCIDRs)
 	}
 	if len(rule.Match.SourcePorts) > 0 {
-		compiled = append(compiled, M{
-			"type":        "field",
-			"sourcePort":  strings.Join(rule.Match.SourcePorts, ","),
-			"outboundTag": outbound,
-		})
+		combined["sourcePort"] = strings.Join(rule.Match.SourcePorts, ",")
 	}
-	return compiled
+	if len(combined) <= 2 {
+		return nil
+	}
+	return []M{combined}
 }
 
 func xrayOutboundForAction(action model.RouteAction) string {
@@ -910,23 +911,19 @@ func extractECHServerKeys(tlsSettings map[string]interface{}) string {
 		return ""
 	}
 
-	// Try inline key first, then key_path
-	var pemData []byte
+	// F-N-16-27: only the inline key is honoured. key_path comes from
+	// panel-supplied tls_settings; reading it turned the panel into
+	// an arbitrary local-file read whose contents were copied into
+	// the generated config. Refuse it fail-closed instead.
 	if key, _ := echMap["key"].(string); key != "" {
-		pemData = []byte(key)
-	} else if keyPath, _ := echMap["key_path"].(string); keyPath != "" {
-		data, err := os.ReadFile(keyPath)
-		if err != nil {
-			nlog.Core().Warn("ECH enabled but key_path read failed", "error", err)
-			return ""
-		}
-		pemData = data
-	} else {
-		nlog.Core().Warn("ECH enabled but no key or key_path provided")
+		return echPEMToBase64([]byte(key))
+	}
+	if keyPath, _ := echMap["key_path"].(string); keyPath != "" {
+		nlog.Core().Warn("ECH key_path is not honoured by the xray kernel; provide the key inline")
 		return ""
 	}
-
-	return echPEMToBase64(pemData)
+	nlog.Core().Warn("ECH enabled but no key provided")
+	return ""
 }
 
 // echPEMToBase64 parses an "ECH KEYS" PEM block and returns base64 of the raw bytes.
@@ -934,7 +931,15 @@ func extractECHServerKeys(tlsSettings map[string]interface{}) string {
 func echPEMToBase64(data []byte) string {
 	trimmed := strings.TrimSpace(string(data))
 	if !strings.Contains(trimmed, "-----") {
-		// Assume already raw base64
+		// F-N-16-27: non-PEM input used to be copied verbatim into
+		// echServerKeys. Accept it only when it is canonical base64
+		// (decodes and re-encodes to itself); anything else is
+		// rejected rather than injected into the config.
+		decoded, err := base64.StdEncoding.DecodeString(trimmed)
+		if err != nil || len(decoded) == 0 || base64.StdEncoding.EncodeToString(decoded) != trimmed {
+			nlog.Core().Warn("ECH key: non-PEM input is not canonical base64")
+			return ""
+		}
 		return trimmed
 	}
 	block, _ := pem.Decode(data)
