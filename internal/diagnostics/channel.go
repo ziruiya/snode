@@ -46,8 +46,8 @@ const (
 	// maxBody, and a larger candidate is a producer bug, not a fleet
 	// size this channel serves (F-N-05-23).
 	maxReportUsers = 5000
-	nodeHeadroom    = 4
-	nodeMargin      = 32
+	nodeHeadroom   = 4
+	nodeMargin     = 32
 	// maxTrackedNodes hard-bounds the node-statistics map: entries are
 	// pruned after nodeStaleIn, and if a burst of distinct node IDs
 	// still exceeds this cap the least recently seen are dropped.
@@ -1050,8 +1050,8 @@ type Channel struct {
 	forensicOwnerKey string
 	// forensicLockFile holds the cross-process flock on the forensic
 	// state file's lock sibling while this channel owns the lineage.
-	forensicLockFile *os.File
-	runActive        atomic.Bool
+	forensicLockFile     *os.File
+	runActive            atomic.Bool
 	subsystemState       SubsystemState
 	subsystemStateMu     sync.Mutex
 	ownerMu              sync.Mutex
@@ -1298,7 +1298,7 @@ func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) 
 		// A live marker with an occupied consumption target cannot
 		// complete startup. Preserve the owner lifecycle of failed
 		// consumption without granting authorization.
-		if c.forensicPersistSignal != nil {
+		if c.forensicSignalChannel() != nil {
 			c.startForensicOwner()
 		}
 		c.disableForensicStartup()
@@ -1306,7 +1306,7 @@ func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) 
 	}
 	switch {
 	case c.forensicLineageValid || c.firstLineageAuth:
-		c.completeStartupDirtyMark(c.forensicPersistSignal != nil && c.startForensicOwner())
+		c.completeStartupDirtyMark(c.forensicSignalChannel() != nil && c.startForensicOwner())
 	case c.lineageStatePresent:
 		// Corrupt or unreadable lineage: LOG-2 disabled from
 		// construction, never zeroed, never re-initialized.
@@ -1517,6 +1517,24 @@ func (c *Channel) completeStartupDirtyMark(ownerStarted bool) {
 	c.logSubsystemState()
 }
 
+// forensicSignalChannel returns the persistence signal channel under
+// persistenceMu (F-N-07-11): the field is written by
+// releaseForensicControlCharge and by Run's lazy construction, so every
+// unsynchronized read was a Go data race.
+func (c *Channel) forensicSignalChannel() chan forensicPersistRequest {
+	c.persistenceMu.Lock()
+	defer c.persistenceMu.Unlock()
+	return c.forensicPersistSignal
+}
+
+// forensicWakeChannel returns the wake channel under persistenceMu
+// (F-N-07-11).
+func (c *Channel) forensicWakeChannel() chan struct{} {
+	c.persistenceMu.Lock()
+	defer c.persistenceMu.Unlock()
+	return c.forensicWake
+}
+
 // releaseForensicControlCharge settles the B09/B11 construction charge.
 // Callers must guarantee the charged channels are no longer reachable
 // (construction failure, or the persistence owner has exited).
@@ -1533,8 +1551,10 @@ func (c *Channel) releaseForensicControlCharge() {
 	// budget was already returned. stateLog is deliberately kept:
 	// lifecycle logging after release is part of the shutdown
 	// protocol and the sink is drained independently.
+	c.persistenceMu.Lock()
 	c.forensicPersistSignal = nil
 	c.forensicWake = nil
+	c.persistenceMu.Unlock()
 }
 
 func (c *Channel) commitForensicControl(handle uint64, charge int) {
@@ -1635,7 +1655,7 @@ func (c *Channel) AuthorizeFirstInitialization(markerPath ...string) {
 	}
 	c.firstInitMarkerPath = live
 	c.firstLineageAuth = true
-	if c.forensicPersistSignal != nil {
+	if c.forensicSignalChannel() != nil {
 		c.completeStartupDirtyMark(c.startForensicOwner())
 	}
 }
@@ -1869,8 +1889,8 @@ func (c *Channel) startForensicOwner() bool {
 	// Snapshot the persistence channels: releaseForensicControlCharge
 	// nils the fields once the owner has exited (F-N-05-40), and the
 	// owner must never race that write by re-reading the fields.
-	signal := c.forensicPersistSignal
-	wake := c.forensicWake
+	signal := c.forensicSignalChannel()
+	wake := c.forensicWakeChannel()
 	go func() {
 		defer close(c.ownerExited)
 		defer releaseForensicOwner(c)
@@ -2011,6 +2031,10 @@ func (c *Channel) dirtyMarkForensic() error {
 		c.forensicPersistenceDegraded.Store(false)
 	}
 	request := forensicPersistRequest{seq: seq, value: value, clean: false}
+	signal := c.forensicSignalChannel()
+	if signal == nil {
+		return errors.New("forensic persistence channel unavailable")
+	}
 	// B09: the ACK channel is RESERVEd before it is made and RELEASEd
 	// by the owner after send; a failed RESERVE fails the mark.
 	ackHandle, ok := agentForensicBudget.reserveHandle(forensicBufferClass, forensicAckChannelCharge)
@@ -2026,7 +2050,7 @@ func (c *Channel) dirtyMarkForensic() error {
 	deadline := time.NewTimer(c.exitBudget())
 	defer deadline.Stop()
 	select {
-	case c.forensicPersistSignal <- request:
+	case signal <- request:
 	case <-deadline.C:
 		agentForensicBudget.releaseHandle(ackHandle)
 		return errors.New("startup persistence timeout")
@@ -2202,7 +2226,7 @@ func (c *Channel) Run(ctx context.Context) {
 	// RESERVEd before they are made, exactly like the NewChannel
 	// construction point; a failed RESERVE leaves them nil and the
 	// startup dirty mark below fails into DEGRADED_DISABLED.
-	if c.forensicPersistSignal == nil {
+	if c.forensicSignalChannel() == nil {
 		charge := 16*int(unsafe.Sizeof(forensicPersistRequest{})) + forensicChanOverhead
 		if handle, ok := agentForensicBudget.reserveHandle(forensicBufferClass, charge); ok {
 			c.persistenceMu.Lock()
@@ -2211,7 +2235,7 @@ func (c *Channel) Run(ctx context.Context) {
 			c.commitForensicControl(handle, charge)
 		}
 	}
-	if c.forensicWake == nil {
+	if c.forensicWakeChannel() == nil {
 		charge := forensicChanOverhead
 		if handle, ok := agentForensicBudget.reserveHandle(forensicBufferClass, charge); ok {
 			c.persistenceMu.Lock()
@@ -2226,7 +2250,7 @@ func (c *Channel) Run(ctx context.Context) {
 	} else if c.forensicPersistenceDegraded.Load() && !c.firstLineageAuth {
 		c.disableForensicStartup()
 	} else {
-		ownerStarted := c.forensicPersistSignal != nil && c.startForensicOwner()
+		ownerStarted := c.forensicSignalChannel() != nil && c.startForensicOwner()
 		startupDone = make(chan struct{})
 		go func() {
 			defer close(startupDone)
@@ -2333,16 +2357,17 @@ func (c *Channel) shutdown(pending *Report, pendingForensic *ForensicReport, pen
 	defer deadline.Stop()
 	ownerStopping := false
 	stopOwner := func() {
-		if ownerStopping || !c.ownerRunning() || c.forensicPersistSignal == nil {
+		signal := c.forensicSignalChannel()
+		if ownerStopping || !c.ownerRunning() || signal == nil {
 			return
 		}
 		ownerStopping = true
 		if startupDone == nil {
-			close(c.forensicPersistSignal)
+			close(signal)
 		} else {
 			go func() {
 				<-startupDone
-				close(c.forensicPersistSignal)
+				close(signal)
 			}()
 		}
 	}
@@ -2468,8 +2493,14 @@ func (c *Channel) shutdown(pending *Report, pendingForensic *ForensicReport, pen
 		request.ackHandle = handle
 		agentForensicBudget.commitHandle(handle)
 	}
+	signal := c.forensicSignalChannel()
+	if signal == nil {
+		unsentAckHandle = request.ackHandle
+		c.finalizeExitResult(ExitOwnerUnjoined)
+		return
+	}
 	select {
-	case c.forensicPersistSignal <- request:
+	case signal <- request:
 		ownerStopping = true
 	case <-deadline.C:
 		unsentAckHandle = request.ackHandle
@@ -2535,6 +2566,20 @@ func decodeIngestAck(body io.Reader) (ingestAck, bool) {
 	return ack, true
 }
 
+// isTransientIngestStatus reports whether an ingest HTTP status is a
+// transient panel failure (rate limiting or a temporary 5xx) whose
+// report must be retried with backoff instead of being counted as
+// dropped (F-N-07-20/F-N-07-21).
+func isTransientIngestStatus(status int) bool {
+	switch status {
+	case http.StatusRequestTimeout, http.StatusTooManyRequests,
+		http.StatusInternalServerError, http.StatusBadGateway,
+		http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	}
+	return false
+}
+
 func (c *Channel) send(ctx context.Context, r Report) (retry, accepted bool) {
 	r.MachineID, r.Token, r.Dropped = c.machine, c.token, c.persisted
 	body, err := json.Marshal(r)
@@ -2553,7 +2598,7 @@ func (c *Channel) send(ctx context.Context, r Report) (retry, accepted bool) {
 		return true, false
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusServiceUnavailable {
+	if isTransientIngestStatus(resp.StatusCode) {
 		return true, false
 	}
 	ack, ok := decodeIngestAck(resp.Body)
@@ -2605,7 +2650,7 @@ func (c *Channel) sendForensic(ctx context.Context, r ForensicReport) (retry, ac
 		return true, false
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusServiceUnavailable {
+	if isTransientIngestStatus(resp.StatusCode) {
 		return true, false
 	}
 	ack, ok := decodeIngestAck(resp.Body)
