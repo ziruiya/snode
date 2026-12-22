@@ -80,6 +80,13 @@ type Service struct {
 	pullBackoff      apiBackoff // backoff for panel pull failures
 	pushBackoff      apiBackoff // backoff for panel push failures
 
+	// F-N-28-06: certificate-renewal restart backoff. Without it a
+	// pending renewal whose material cannot be confirmed restarted
+	// the kernel on every 1s renewal tick, forever.
+	renewalPending  uint64
+	renewalAttempts int
+	renewalNextTry  time.Time
+
 	// N1-12 UDP-1 (E): config-apply debounce state (see reload_sched.go).
 	// debounceWindow is zero in tests (applies are immediate) and set to
 	// reloadDebounceWindow by newService in production.
@@ -162,6 +169,12 @@ type pullResult struct {
 type apiBackoff struct {
 	mu            sync.Mutex
 	skipRemaining int
+	// nominal is the current nominal cap (F-N-28-01). It must live
+	// apart from skipRemaining: shouldSkip drains skipRemaining to 0
+	// before the next real attempt is allowed through, so deriving
+	// the next cap from skipRemaining at failure time always read 0
+	// and the cap never escalated past 1.
+	nominal int
 }
 
 func (b *apiBackoff) shouldSkip() bool {
@@ -177,19 +190,23 @@ func (b *apiBackoff) shouldSkip() bool {
 func (b *apiBackoff) onSuccess() {
 	b.mu.Lock()
 	b.skipRemaining = 0
+	b.nominal = 0
 	b.mu.Unlock()
 }
 
 func (b *apiBackoff) onFailure() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	// FP-N-18: nominal count doubles 1,2,4,8 (shared jitter helper);
-	// the actual skip is full-jittered uniform in [1, nominal].
-	nominal := 1
-	if b.skipRemaining > 0 {
-		nominal = min(b.skipRemaining*2, 8)
+	// FP-N-18 / F-N-28-01: the nominal count doubles 1,2,4,8 across
+	// CONSECUTIVE failures, tracked in b.nominal (never in the drained
+	// skipRemaining); the actual skip is full-jittered uniform in
+	// [1, nominal].
+	if b.nominal <= 0 {
+		b.nominal = 1
+	} else {
+		b.nominal = min(b.nominal*2, 8)
 	}
-	b.skipRemaining = jitter.FullCount(nominal)
+	b.skipRemaining = jitter.FullCount(b.nominal)
 }
 
 func New(cfg *config.Config) *Service {
@@ -347,6 +364,18 @@ func (s *Service) HealthInfo() (health.InstanceInfo, bool) {
 	}, true
 }
 
+// normalizeIntervalSeconds returns def for a non-positive interval
+// (F-N-28-03). Every ticker interval in this file must pass through a
+// floor like this before use: a negative value fed to time.NewTicker
+// panics, and a non-positive value returned unchanged by
+// jitter.Periodic makes a jitter ticker spin at full speed.
+func normalizeIntervalSeconds(v, def int) int {
+	if v <= 0 {
+		return def
+	}
+	return v
+}
+
 func (s *Service) Run(ctx context.Context) error {
 	return s.RunWithReady(ctx, nil)
 }
@@ -399,18 +428,20 @@ func (s *Service) RunWithReady(ctx context.Context, ready func()) error {
 		ready()
 	}
 
-	// Set up tickers
-	trackTicker := jitter.NewTicker(time.Duration(s.cfg.Node.TrackInterval) * time.Second)
+	// Set up tickers (F-N-28-03: every interval floored to its default
+	// when non-positive — config-file values are validated at load,
+	// but panel-supplied and programmatic values reach here unchecked).
+	trackTicker := jitter.NewTicker(time.Duration(normalizeIntervalSeconds(s.cfg.Node.TrackInterval, 10)) * time.Second)
 	pushInterval := time.Duration(math.Max(float64(s.pushInterval), 5)) * time.Second
-	pullInterval := time.Duration(s.pullInterval) * time.Second
+	pullInterval := time.Duration(normalizeIntervalSeconds(s.pullInterval, 60)) * time.Second
 	reportTicker := time.NewTicker(pushInterval)
 	pullTicker := time.NewTicker(pullInterval)
-	deviceReportTicker := jitter.NewTicker(time.Duration(s.cfg.Node.DeviceReportInterval) * time.Second)
+	deviceReportTicker := jitter.NewTicker(time.Duration(normalizeIntervalSeconds(s.cfg.Node.DeviceReportInterval, 30)) * time.Second)
 
 	// WS discovery: when in REST-only mode, periodically re-handshake to check
 	// if WS has been enabled. When WS is disconnected for too long, re-check
 	// if it's still available.
-	wsDiscoveryTicker := jitter.NewTicker(time.Duration(s.cfg.WS.DiscoveryInterval) * time.Second)
+	wsDiscoveryTicker := jitter.NewTicker(time.Duration(normalizeIntervalSeconds(s.cfg.WS.DiscoveryInterval, 300)) * time.Second)
 
 	defer trackTicker.Stop()
 	defer reportTicker.Stop()
@@ -511,21 +542,21 @@ func (s *Service) initialSetup(ctx context.Context) error {
 		return err
 	}
 
-	if s.cfg.Node.PushInterval == 0 && bootstrap.PushInterval > 0 {
+	if s.cfg.Node.PushInterval <= 0 && bootstrap.PushInterval > 0 {
 		s.pushInterval = bootstrap.PushInterval
 	} else {
 		s.pushInterval = s.cfg.Node.PushInterval
 	}
-	if s.pushInterval == 0 {
+	if s.pushInterval <= 0 {
 		s.pushInterval = 60
 	}
 
-	if s.cfg.Node.PullInterval == 0 && bootstrap.PullInterval > 0 {
+	if s.cfg.Node.PullInterval <= 0 && bootstrap.PullInterval > 0 {
 		s.pullInterval = bootstrap.PullInterval
 	} else {
 		s.pullInterval = s.cfg.Node.PullInterval
 	}
-	if s.pullInterval == 0 {
+	if s.pullInterval <= 0 {
 		s.pullInterval = 60
 	}
 
@@ -1125,9 +1156,39 @@ func (s *Service) restoreUserState(users []model.UserSpec, hash string) {
 }
 
 func (s *Service) applyCertificateRenewal() {
-	if s.cert.PendingRenewal() != 0 && s.lastConfig != nil && len(s.lastUsers) != 0 {
-		s.startKernel(s.lastConfig, s.lastUsers)
+	pending := s.cert.PendingRenewal()
+	if pending == 0 {
+		s.renewalPending, s.renewalAttempts, s.renewalNextTry = 0, 0, time.Time{}
+		return
 	}
+	if s.lastConfig == nil || len(s.lastUsers) == 0 {
+		return
+	}
+	if pending != s.renewalPending {
+		s.renewalPending = pending
+		s.renewalAttempts = 0
+		s.renewalNextTry = time.Time{}
+	}
+	now := time.Now()
+	if now.Before(s.renewalNextTry) {
+		return
+	}
+	// F-N-28-06: only restart the kernel when there is usable material
+	// to apply — startKernel confirms the renewal only when
+	// TLSCert().HasCert(), so restarting without a cert can never
+	// confirm it and only churns every live connection. A failed or
+	// unconfirmable attempt backs off exponentially (1s, 2s, 4s, …
+	// capped at 60s) instead of retrying on every 1s tick.
+	if s.cert.TLSCert().HasCert() && s.startKernel(s.lastConfig, s.lastUsers) && s.cert.PendingRenewal() == 0 {
+		s.renewalPending, s.renewalAttempts, s.renewalNextTry = 0, 0, time.Time{}
+		return
+	}
+	s.renewalAttempts++
+	delay := time.Second
+	if s.renewalAttempts > 1 {
+		delay = min(time.Second<<min(s.renewalAttempts-1, 6), 60*time.Second)
+	}
+	s.renewalNextTry = now.Add(delay)
 }
 
 // startKernel starts (or restarts) the kernel with the given config/users and
