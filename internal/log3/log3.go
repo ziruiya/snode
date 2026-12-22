@@ -1431,7 +1431,7 @@ const maxPinPayloadSize = Capacity
 
 func (r *Ring) StorePinPayload(commandID string, start, end time.Time, payload []byte) ([]byte, error) {
 	if r.disabled {
-		return nil, nil
+		return append([]byte(nil), payload...), nil
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
