@@ -52,6 +52,37 @@ func sessionOpenTableCost[V any](capacity int) int {
 	return saturatingCost(capacity, perSlot)
 }
 
+// maxIntOpenTableCapacity is the largest intOpenTable capacity whose
+// Cost fits inside the global forensic memory budget. Repack validates
+// a caller-supplied target against this ceiling BEFORE allocating
+// (F-N-06-01): previously Repack only clamped the target from below and
+// handed an arbitrary nextCapacity straight to make, so an anomalous
+// capacity could panic makeslice or OOM the process, bypassing the
+// reserve-before-allocate discipline the Cost helpers exist for.
+func maxIntOpenTableCapacity[V any]() int {
+	perSlot := int(unsafe.Sizeof(int(0))) + int(unsafe.Sizeof(*new(V))) + 2
+	if perSlot <= 0 {
+		return 1
+	}
+	if maxCap := ForensicMemoryBudget / perSlot; maxCap >= 1 {
+		return maxCap
+	}
+	return 1
+}
+
+// maxSessionOpenTableCapacity is the sessionOpenTable counterpart
+// (F-N-06-02).
+func maxSessionOpenTableCapacity[V any]() int {
+	perSlot := int(unsafe.Sizeof((*Session)(nil))) + int(unsafe.Sizeof(*new(V))) + 2
+	if perSlot <= 0 {
+		return 1
+	}
+	if maxCap := ForensicMemoryBudget / perSlot; maxCap >= 1 {
+		return maxCap
+	}
+	return 1
+}
+
 func (t *intOpenTable[V]) Len() int {
 	if t == nil {
 		return 0
@@ -168,8 +199,19 @@ func (t *intOpenTable[V]) Range(fn func(int, V) bool) {
 }
 
 func (t *intOpenTable[V]) Repack(nextCapacity int) *intOpenTable[V] {
+	// F-N-06-01: validate the target against the budget ceiling before
+	// allocating. Growth beyond the largest capacity whose Cost fits
+	// the global forensic budget is clamped to that ceiling; callers
+	// that need a bigger table must fail at their own reserve step
+	// (as compactForensicSessions does) instead of allocating here.
+	if maxCap := maxIntOpenTableCapacity[V](); nextCapacity > maxCap {
+		nextCapacity = maxCap
+	}
 	// Repack must never lose entries: a target capacity below the live
-	// length would make Set fail silently for the overflow.
+	// length would make Set fail silently for the overflow. The live
+	// length wins over the ceiling: entries already held were charged
+	// when their table was installed, and dropping them is worse than
+	// re-allocating exactly their number.
 	if t != nil && nextCapacity < t.length {
 		nextCapacity = t.length
 	}
@@ -305,6 +347,11 @@ func (t *sessionOpenTable[V]) Range(fn func(*Session, V) bool) {
 	}
 }
 func (t *sessionOpenTable[V]) Repack(next int) *sessionOpenTable[V] {
+	// F-N-06-02: same pre-allocation budget-ceiling validation as
+	// intOpenTable.Repack, via the session table cost basis.
+	if maxCap := maxSessionOpenTableCapacity[V](); next > maxCap {
+		next = maxCap
+	}
 	// Same no-loss guarantee as intOpenTable.Repack.
 	if t != nil && next < t.length {
 		next = t.length
