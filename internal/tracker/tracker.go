@@ -43,8 +43,8 @@ type snapshot struct {
 	aliveIPs  map[int]map[string]bool // userID → set of source IPs
 	online    map[int]int             // userID → distinct IP count
 	connCount int
-	inSpeed   int64
-	outSpeed  int64
+	inSpeed   int64 // bytes/second, computed by Process over the actual elapsed interval
+	outSpeed  int64 // bytes/second, computed by Process over the actual elapsed interval
 }
 
 // Tracker computes per-user traffic deltas from cumulative counters
@@ -88,6 +88,17 @@ type Tracker struct {
 	live atomic.Pointer[snapshot]
 
 	lastAliveIPsHash string
+
+	// lastProcessAt is the wall-clock time of the previous Process call.
+	// Process converts per-cycle byte deltas into bytes/second using the
+	// actually elapsed interval, because the call interval is configurable
+	// (TrackInterval) and jittered. Zero until the first Process call.
+	// Protected by mu.
+	lastProcessAt time.Time
+
+	// now is the clock read by Process; a field so tests can substitute
+	// a deterministic clock.
+	now func() time.Time
 }
 
 func New() *Tracker {
@@ -100,6 +111,7 @@ func New() *Tracker {
 		lastSeen:       make(map[int][2]int64),
 		pendingTraffic: make(map[int][2]int64),
 		idPrefix:       idPrefix,
+		now:            time.Now,
 	}
 	// Publish initial empty snapshot.
 	t.live.Store(&snapshot{
@@ -123,6 +135,16 @@ func (t *Tracker) Process(
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	// Measure the actual interval since the previous Process call; the
+	// caller drives Process on a configurable, jittered ticker, so the
+	// interval is whatever elapsed — never an assumed constant.
+	now := t.now()
+	var interval time.Duration
+	if !t.lastProcessAt.IsZero() {
+		interval = now.Sub(t.lastProcessAt)
+	}
+	t.lastProcessAt = now
+
 	var cycleIn, cycleOut int64
 
 	for uid, cum := range cumTraffic {
@@ -142,7 +164,7 @@ func (t *Tracker) Process(
 
 		if deltaUp > 0 || deltaDown > 0 {
 			if len(t.pendingTraffic) == 0 && t.pendingFrom == 0 {
-				t.pendingFrom = time.Now().Unix()
+				t.pendingFrom = now.Unix()
 			}
 			cur := t.pendingTraffic[uid]
 			cur[0] += deltaUp
@@ -154,20 +176,38 @@ func (t *Tracker) Process(
 		}
 	}
 
+	// Defensively deep-copy the kernel's alive-IP map before publishing:
+	// snapshot readers (AliveSnapshot, CurrentOnline) iterate it without
+	// holding mu, so the snapshot must never alias a map the kernel could
+	// reuse or mutate after Process returns — that would race with (and
+	// can panic) the lock-free readers.
+	aliveCopy := copyAliveIPs(kernelAliveIPs)
+
 	// Compute online from alive IPs.
-	online := make(map[int]int, len(kernelAliveIPs))
-	for uid, ips := range kernelAliveIPs {
+	online := make(map[int]int, len(aliveCopy))
+	for uid, ips := range aliveCopy {
 		online[uid] = len(ips)
+	}
+
+	// Convert this cycle's byte deltas to bytes/second over the actual
+	// elapsed interval. The first sample has no predecessor interval —
+	// and its deltas span everything since the counters started — so it
+	// reports 0 rather than a fabricated rate.
+	var inRate, outRate int64
+	if interval > 0 {
+		secs := interval.Seconds()
+		inRate = int64(float64(cycleIn) / secs)
+		outRate = int64(float64(cycleOut) / secs)
 	}
 
 	// Publish new snapshot (readers will see this atomically).
 	t.live.Store(&snapshot{
 		traffic:   copyTrafficMap(t.pendingTraffic),
-		aliveIPs:  kernelAliveIPs, // kernel provides fresh copy each tick
+		aliveIPs:  aliveCopy,
 		online:    online,
 		connCount: connCount,
-		inSpeed:   cycleIn,
-		outSpeed:  cycleOut,
+		inSpeed:   inRate,
+		outSpeed:  outRate,
 	})
 }
 
@@ -448,16 +488,32 @@ func (t *Tracker) TotalConnections() int64 {
 	return 0
 }
 
-// InboundSpeed returns the last observed inbound (download) speed in bytes/second.
+// InboundSpeed returns the last observed inbound (download) speed in bytes/second,
+// computed by Process over the actual interval between Process calls.
 // Lock-free: reads from live snapshot.
 func (t *Tracker) InboundSpeed() int64 {
-	return t.live.Load().inSpeed / 10
+	return t.live.Load().inSpeed
 }
 
-// OutboundSpeed returns the last observed outbound (upload) speed in bytes/second.
+// OutboundSpeed returns the last observed outbound (upload) speed in bytes/second,
+// computed by Process over the actual interval between Process calls.
 // Lock-free: reads from live snapshot.
 func (t *Tracker) OutboundSpeed() int64 {
-	return t.live.Load().outSpeed / 10
+	return t.live.Load().outSpeed
+}
+
+// copyAliveIPs deep-copies the kernel's userID → source-IP set map,
+// including every inner set, so the tracker owns the result outright.
+func copyAliveIPs(src map[int]map[string]bool) map[int]map[string]bool {
+	dst := make(map[int]map[string]bool, len(src))
+	for uid, ips := range src {
+		set := make(map[string]bool, len(ips))
+		for ip, alive := range ips {
+			set[ip] = alive
+		}
+		dst[uid] = set
+	}
+	return dst
 }
 
 // copyTrafficMap creates a shallow copy of the traffic map.
