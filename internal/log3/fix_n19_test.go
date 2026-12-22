@@ -53,18 +53,19 @@ func TestGroupBrowseRowsByHourLogsUnparseableWindowRow(t *testing.T) {
 }
 
 // F-N-19-10: the machine token must not appear in any FreezeClient
-// request URL; it travels in the Authorization header instead. The
+// request URL; it travels in the X-Machine-Token header instead. The
 // non-secret routing identifiers stay in the query.
 func TestFreezeClientTokenNotInURLSentAsHeader(t *testing.T) {
 	const secret = "machine-secret-token-r2p2028"
 	type seen struct {
-		url   string
-		query string
-		auth  string
+		url      string
+		query    string
+		tokenHdr string
+		auth     string
 	}
 	var requests []seen
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
-		requests = append(requests, seen{url: rq.URL.String(), query: rq.URL.RawQuery, auth: rq.Header.Get("Authorization")})
+		requests = append(requests, seen{url: rq.URL.String(), query: rq.URL.RawQuery, tokenHdr: rq.Header.Get("X-Machine-Token"), auth: rq.Header.Get("Authorization")})
 		_ = json.NewEncoder(w).Encode(FreezePoll{})
 	}))
 	defer server.Close()
@@ -85,8 +86,11 @@ func TestFreezeClientTokenNotInURLSentAsHeader(t *testing.T) {
 	if strings.Contains(got.url, secret) {
 		t.Fatalf("token leaked into request URL: %s", got.url)
 	}
-	if got.auth != "Bearer "+secret {
-		t.Fatalf("Authorization header = %q, want the machine token as Bearer", got.auth)
+	if got.tokenHdr != secret {
+		t.Fatalf("X-Machine-Token header = %q, want the machine token", got.tokenHdr)
+	}
+	if got.auth != "" {
+		t.Fatalf("Authorization header = %q, want empty (panel only accepts X-Machine-Token)", got.auth)
 	}
 	if !strings.Contains(got.query, "machine_id=7") || !strings.Contains(got.query, "node_id=3") {
 		t.Fatalf("routing identifiers missing from query: %q", got.query)
