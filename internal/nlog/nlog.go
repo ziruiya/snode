@@ -35,10 +35,15 @@ var (
 	defaultNode string
 	nodeLoggers = make(map[string]*NodeLog)
 
-	logMu      sync.RWMutex
-	logWriter  io.Writer = os.Stdout
-	logMin     = slog.LevelInfo
-	logColor   = true
+	logMu     sync.RWMutex
+	logWriter io.Writer = os.Stdout
+	logMin              = slog.LevelInfo
+	logColor            = true
+
+	// logWriteMu serializes whole-line writes (F-N-23-23): the config
+	// read lock does not cover the Fprintf, so concurrent loggers
+	// could interleave lines or race on non-thread-safe writers.
+	logWriteMu sync.Mutex
 )
 
 // Init configures process-wide log output (called from config.InitLogger).
@@ -55,10 +60,36 @@ func Init(w io.Writer, minLevel slog.Level, color bool) {
 	logColor = color
 }
 
+// sanitizeLogText neutralizes log-injection carriers (F-N-23-22):
+// newlines, carriage returns and ANSI escape / control sequences in
+// message or argument text are escaped so user- or panel-controlled
+// content cannot forge log lines or terminal escape sequences.
+func sanitizeLogText(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == '\n':
+			b.WriteString(`\n`)
+		case r == '\r':
+			b.WriteString(`\r`)
+		case r == '\t':
+			b.WriteString(`\t`)
+		case r == 0x1b:
+			b.WriteString(`\x1b`)
+		case r < 0x20 || r == 0x7f:
+			fmt.Fprintf(&b, `\x%02x`, r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
 // formatMsg appends alternating key-value pairs like slog: ("k", v, "k2", v2).
 func formatMsg(msg string, args []any) string {
 	if len(args) == 0 {
-		return msg
+		return sanitizeLogText(msg)
 	}
 	var b strings.Builder
 	b.WriteString(msg)
@@ -69,7 +100,7 @@ func formatMsg(msg string, args []any) string {
 			fmt.Fprintf(&b, " %v", args[i])
 		}
 	}
-	return b.String()
+	return sanitizeLogText(b.String())
 }
 
 // SetDefault sets the default node prefix for core-level logs.
@@ -196,7 +227,9 @@ func logWithColor(level slog.Level, prefix, msg string, args ...any) {
 	}
 
 	if !color {
+		logWriteMu.Lock()
 		fmt.Fprintf(out, "%s %s [%s] %s\n", now, strings.TrimSpace(levelStr), prefix, fullMsg)
+		logWriteMu.Unlock()
 		return
 	}
 
@@ -219,12 +252,14 @@ func logWithColor(level slog.Level, prefix, msg string, args ...any) {
 		prefixColor = ColorBlue
 	}
 
+	logWriteMu.Lock()
 	fmt.Fprintf(out, "%s%s%s %s%s%s %s[%s]%s %s\n",
 		ColorGray, now, ColorReset,
 		levelColor, levelStr, ColorReset,
 		prefixColor, prefix, ColorReset,
 		fullMsg,
 	)
+	logWriteMu.Unlock()
 }
 
 // ─── Startup Summary ────────────────────────────────────────────────────────

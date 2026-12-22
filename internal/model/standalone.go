@@ -1,8 +1,15 @@
 package model
 
-import "github.com/ziruiya/xboard-node/internal/config"
+import (
+	"fmt"
+
+	"github.com/ziruiya/xboard-node/internal/config"
+)
 
 func NodeSpecFromStandalone(cfg *config.Config) *NodeSpec {
+	if cfg == nil {
+		return nil
+	}
 	sc := cfg.Standalone
 	if sc == nil {
 		return nil
@@ -91,6 +98,11 @@ func NodeSpecFromStandalone(cfg *config.Config) *NodeSpec {
 
 func NodeSpecFromStandaloneValidated(cfg *config.Config) (*NodeSpec, error) {
 	spec := NodeSpecFromStandalone(cfg)
+	// F-N-23-10: never report success with a nil spec (nil cfg or
+	// nil Standalone section).
+	if spec == nil {
+		return nil, fmt.Errorf("node spec is nil")
+	}
 	if err := ValidateNodeSpec(spec, cfg.Kernel); err != nil {
 		return nil, err
 	}

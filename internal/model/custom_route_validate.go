@@ -2,6 +2,7 @@ package model
 
 import (
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 )
@@ -44,6 +45,18 @@ func ValidateCustomRouteRules(rules []CustomRouteRule, kernelType string, availa
 			return err
 		}
 		if err := validateNetworks(rule.Match.Networks, fmt.Sprintf("custom_route_rules[%d].match.networks", i)); err != nil {
+			return err
+		}
+		if err := validateDomains(rule.Match.Domains, fmt.Sprintf("custom_route_rules[%d].match.domains", i)); err != nil {
+			return err
+		}
+		if err := validateDomains(rule.Match.DomainSuffixes, fmt.Sprintf("custom_route_rules[%d].match.domain_suffixes", i)); err != nil {
+			return err
+		}
+		if err := validateCIDRs(rule.Match.IPCIDRs, fmt.Sprintf("custom_route_rules[%d].match.ip_cidrs", i)); err != nil {
+			return err
+		}
+		if err := validateCIDRs(rule.Match.SourceCIDRs, fmt.Sprintf("custom_route_rules[%d].match.source_cidrs", i)); err != nil {
 			return err
 		}
 
@@ -129,6 +142,66 @@ func hasAnyNonBlank(values []string) bool {
 		}
 	}
 	return false
+}
+
+// validateCIDRs rejects entries that are neither a CIDR prefix nor a
+// plain IP address (F-N-23-01: these fields previously passed through
+// unvalidated into generated kernel config).
+func validateCIDRs(values []string, field string) error {
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			continue
+		}
+		if _, _, err := net.ParseCIDR(value); err == nil {
+			continue
+		}
+		if net.ParseIP(value) != nil {
+			continue
+		}
+		return fmt.Errorf("%s contains invalid CIDR %q", field, value)
+	}
+	return nil
+}
+
+// validateDomains rejects entries that are not syntactically valid
+// domain names (F-N-23-01). A leading "*." wildcard or "." suffix
+// marker is stripped before the label checks.
+func validateDomains(values []string, field string) error {
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			continue
+		}
+		if !isValidDomainName(value) {
+			return fmt.Errorf("%s contains invalid domain %q", field, value)
+		}
+	}
+	return nil
+}
+
+func isValidDomainName(value string) bool {
+	name := strings.TrimPrefix(value, "*.")
+	name = strings.TrimPrefix(name, ".")
+	name = strings.TrimSuffix(name, ".")
+	if name == "" || len(name) > 253 || strings.ContainsAny(name, " \t\r\n/\\") {
+		return false
+	}
+	for _, label := range strings.Split(name, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+				continue
+			}
+			return false
+		}
+	}
+	return true
 }
 
 func validateNetworks(values []string, field string) error {

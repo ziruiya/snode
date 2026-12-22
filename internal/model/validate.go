@@ -2,14 +2,36 @@ package model
 
 import (
 	"fmt"
+	"net"
 	"strings"
 
 	"github.com/ziruiya/xboard-node/internal/config"
 )
 
 func ValidateNodeSpec(n *NodeSpec, kcfg config.KernelConfig) error {
+	// F-N-23-15: a nil spec is a missing configuration, not a valid
+	// one. Returning nil here made the *Validated constructors report
+	// success with a nil spec (F-N-23-06 / F-N-23-10).
 	if n == nil {
-		return nil
+		return fmt.Errorf("node spec is nil")
+	}
+	// F-N-23-16: basic field sanity, so a spec with no protocol, an
+	// out-of-range port, a malformed listen IP or negative bandwidth
+	// cannot pass validation into the kernel startup path.
+	if strings.TrimSpace(n.Protocol) == "" {
+		return fmt.Errorf("protocol is required")
+	}
+	if n.ServerPort < 1 || n.ServerPort > 65535 {
+		return fmt.Errorf("server_port %d is out of range (1-65535)", n.ServerPort)
+	}
+	if ip := strings.TrimSpace(n.ListenIP); ip != "" && net.ParseIP(ip) == nil {
+		return fmt.Errorf("listen_ip %q is not a valid IP address", n.ListenIP)
+	}
+	if n.UpMbps < 0 {
+		return fmt.Errorf("up_mbps must not be negative (got %d)", n.UpMbps)
+	}
+	if n.DownMbps < 0 {
+		return fmt.Errorf("down_mbps must not be negative (got %d)", n.DownMbps)
 	}
 
 	effectiveKernelType := strings.TrimSpace(kcfg.Type)

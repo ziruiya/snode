@@ -98,6 +98,16 @@ func (u UserSpec) EffectiveSpeedBps() int64 {
 	if u.SpeedLimit > 0 {
 		return int64(u.SpeedLimit) * 1_000_000 / 8
 	}
+	// F-N-23-12 (fail-closed): a negative value in either field is a
+	// malformed limit sent by the panel, not "no limit". Previously it
+	// silently degraded to 0 == unlimited, bypassing the speed limit.
+	// When no positive limit survives, clamp to the minimum positive
+	// rate (1 byte/sec) instead of unlimited. A positive field still
+	// wins above, so a negative governance field cannot widen a valid
+	// legacy limit either.
+	if u.SpeedLimitBps < 0 || u.SpeedLimit < 0 {
+		return 1
+	}
 	return 0
 }
 
@@ -124,9 +134,42 @@ func cloneAnyMap(src map[string]any) map[string]any {
 	}
 	out := make(map[string]any, len(src))
 	for k, v := range src {
-		out[k] = v
+		out[k] = deepCloneAnyValue(v)
 	}
 	return out
+}
+
+// deepCloneAnyValue copies nested containers so the clone shares no
+// mutable storage with the source (F-N-23-13: cloneAnyMap was a shallow
+// copy, so nested maps/slices in NetworkSettings, TLSSettings and
+// outbound Settings aliased the panel-side originals).
+func deepCloneAnyValue(v any) any {
+	switch value := v.(type) {
+	case map[string]any:
+		if value == nil {
+			return nil
+		}
+		out := make(map[string]any, len(value))
+		for k, item := range value {
+			out[k] = deepCloneAnyValue(item)
+		}
+		return out
+	case []any:
+		if value == nil {
+			return nil
+		}
+		out := make([]any, len(value))
+		for i, item := range value {
+			out[i] = deepCloneAnyValue(item)
+		}
+		return out
+	case []map[string]any:
+		return cloneMapSlice(value)
+	case []string:
+		return cloneStringSlice(value)
+	default:
+		return v
+	}
 }
 
 func cloneMapSlice(src []map[string]any) []map[string]any {

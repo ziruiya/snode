@@ -6,12 +6,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ziruiya/xboard-node/internal/nlog"
 	"github.com/shirou/gopsutil/v4/cpu"
 	"github.com/shirou/gopsutil/v4/disk"
 	"github.com/shirou/gopsutil/v4/load"
 	"github.com/shirou/gopsutil/v4/mem"
 	"github.com/shirou/gopsutil/v4/net"
+	"github.com/ziruiya/xboard-node/internal/nlog"
 )
 
 var startTime = time.Now()
@@ -123,15 +123,21 @@ func Collect() Status {
 
 	s.Uptime = uint64(time.Since(startTime).Seconds())
 
-	if cpuPercent, err := cpu.Percent(0, false); err == nil && len(cpuPercent) > 0 {
-		s.CPU = cpuPercent[0]
-	} else if err != nil {
-		nlog.Core().Debug("failed to get CPU usage", "error", err)
-	}
-
-	// Per-core CPU usage (best-effort; safe if it fails).
+	// F-N-23-18: sample per-core usage with ONE cpu.Percent call and
+	// derive the total as its mean. The previous code called
+	// cpu.Percent(0, false) and then cpu.Percent(0, true) back to
+	// back; gopsutil computes "since the last call", so the second
+	// call measured a near-zero interval and CPUPerCore was a
+	// distorted 0/100 value.
 	if perCore, err := cpu.Percent(0, true); err == nil && len(perCore) > 0 {
 		s.CPUPerCore = perCore
+		var total float64
+		for _, v := range perCore {
+			total += v
+		}
+		s.CPU = total / float64(len(perCore))
+	} else if err != nil {
+		nlog.Core().Debug("failed to get CPU usage", "error", err)
 	}
 
 	if loadAvg, err := load.Avg(); err == nil {

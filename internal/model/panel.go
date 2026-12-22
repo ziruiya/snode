@@ -1,6 +1,8 @@
 package model
 
 import (
+	"fmt"
+
 	"github.com/ziruiya/xboard-node/internal/config"
 	"github.com/ziruiya/xboard-node/internal/panel"
 )
@@ -127,6 +129,10 @@ func NodeSpecFromPanel(nc *panel.NodeConfig) *NodeSpec {
 
 func NodeSpecFromPanelValidated(nc *panel.NodeConfig, kcfg config.KernelConfig) (*NodeSpec, error) {
 	spec := NodeSpecFromPanel(nc)
+	// F-N-23-06: never report success with a nil spec (nil nc).
+	if spec == nil {
+		return nil, fmt.Errorf("node spec is nil")
+	}
 	if err := ValidateNodeSpec(spec, kcfg); err != nil {
 		return nil, err
 	}
