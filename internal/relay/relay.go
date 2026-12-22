@@ -28,7 +28,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -37,6 +36,7 @@ import (
 	"syscall"
 	"time"
 
+	connlimiter "github.com/go-gost/core/limiter/conn"
 	corestats "github.com/go-gost/core/observer/stats"
 	coreservice "github.com/go-gost/core/service"
 	xconfig "github.com/go-gost/x/config"
@@ -59,8 +59,15 @@ import (
 const (
 	pollInterval    = 20 * time.Second
 	trafficInterval = 30 * time.Second
-	stateFileName   = "state.json"
-	legacyStateFile = "relay-state.json"
+	// ackTimeout bounds one relay ack POST (F-N-25-14): the ack used to
+	// inherit the bare run context, so a hung panel could hold it for
+	// the HTTP client's full timeout.
+	ackTimeout = 10 * time.Second
+	// serveProbeWindow is how long serveRuntimeLocked watches a freshly
+	// started runtime for an immediate serve failure (F-N-25-15).
+	serveProbeWindow = 250 * time.Millisecond
+	stateFileName    = "state.json"
+	legacyStateFile  = "relay-state.json"
 
 	fdWarnRatio = 0.70
 	fdStopRatio = 0.85
@@ -207,6 +214,7 @@ type Manager struct {
 	interfaceAddrs func() ([]net.Addr, error)
 
 	mu             sync.Mutex
+	ackMu          sync.Mutex      // serializes ack POSTs while m.mu is released (F-N-25-14)
 	flushMu        sync.Mutex      // NODE-003: serializes flushTraffic end to end
 	stateReleased  bool            // guarded by mu; a retired manager can never write again
 	runCtx         context.Context // guarded by mu
@@ -376,17 +384,33 @@ func (m *Manager) syncOnce(ctx context.Context) {
 	}
 }
 
-// ackLocked sends an ack. Caller holds m.mu.
+// ackLocked sends an ack. Caller holds m.mu, and m.mu is held again on
+// return — but the network POST itself must NOT run under m.mu
+// (F-N-25-14): a slow or hung panel would otherwise freeze every relay
+// operation (traffic folding, health snapshots, close/drain,
+// noteSuspect) for the whole request. The POST therefore runs with
+// m.mu released and with its own timeout instead of the bare run
+// context; ackMu serializes concurrent ack attempts so acks cannot
+// overtake each other while m.mu is dropped, and the acked bookkeeping
+// is updated only after m.mu is re-acquired, guarded so a late ack
+// cannot regress a newer acked version recorded in the meantime.
 func (m *Manager) ackLocked(version int, hash string, applied bool, errText string) bool {
 	ctx := m.runCtx
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := m.client.PostRelayAckContext(ctx, version, hash, applied, errText); err != nil {
+	m.mu.Unlock()
+	m.ackMu.Lock()
+	ackCtx, cancel := context.WithTimeout(ctx, ackTimeout)
+	err := m.client.PostRelayAckContext(ackCtx, version, hash, applied, errText)
+	cancel()
+	m.ackMu.Unlock()
+	m.mu.Lock()
+	if err != nil {
 		nlog.Core().Warn("relay ack failed", "version", version, "applied", applied, "error", err)
 		return false
 	}
-	if applied {
+	if applied && version >= m.ackedVersion {
 		m.ackedVersion = version
 		m.ackedHash = hash
 	}
@@ -871,7 +895,19 @@ func (m *Manager) serveRuntimeLocked(rt *ruleRuntime) error {
 		}()
 	}
 	// Surface immediate serve failures (bind races etc.) to the ack.
-	time.Sleep(250 * time.Millisecond)
+	// F-N-25-15: the probe window must not be slept through under
+	// m.mu — that serialized a 250ms lock hold onto every served
+	// service and froze all other relay operations behind it. Drop
+	// m.mu for the window and poll serveError so a failure that does
+	// surface is reported at once instead of only at the end of a
+	// fixed sleep; the runtime is not registered in m.running yet at
+	// any call site, so no locked state is observed mid-probe.
+	m.mu.Unlock()
+	deadline := time.Now().Add(serveProbeWindow)
+	for rt.serveError() == nil && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	m.mu.Lock()
 	if err := rt.serveError(); err != nil {
 		m.closeRuntimeLocked(rt)
 		return err
@@ -927,6 +963,25 @@ func (m *Manager) restoreLocked(old *ruleRuntime) error {
 	rt.version = old.version
 	m.running[old.spec.RuleCode] = rt
 	return nil
+}
+
+// waitConnLimiterLocked waits until a freshly parsed conn limiter can
+// serve probeKey or the timeout elapses. Caller holds m.mu, and m.mu is
+// held again on return. F-N-25-16: this wait used to busy-spin on
+// runtime.Gosched under m.mu for up to 10s, blocking traffic reporting,
+// health snapshots and sync for the whole spin. It now drops m.mu and
+// sleep-polls instead; the runtime under construction is not registered
+// anywhere yet, so nothing locked is observable while the lock is
+// released.
+func (m *Manager) waitConnLimiterLocked(lim connlimiter.ConnLimiter, probeKey string, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	m.mu.Unlock()
+	for lim.Limiter(probeKey) == nil && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	ready := lim.Limiter(probeKey) != nil
+	m.mu.Lock()
+	return ready
 }
 
 // buildRule parses one rule's gost services and registers its named
@@ -1005,12 +1060,8 @@ func (m *Manager) buildRule(spec panel.RelayRule, gen int64, targetIP string) (r
 			// gost initializes conn limiter generators asynchronously; do not
 			// return a runtime until its limiter can serve a key.
 			const probeKey = "203.0.113.7"
-			deadline := time.Now().Add(10 * time.Second)
-			for lim.Limiter(probeKey) == nil {
-				if !time.Now().Before(deadline) {
-					return nil, fmt.Errorf("conn limiter %s readiness timed out after 10s", climName)
-				}
-				runtime.Gosched()
+			if !m.waitConnLimiterLocked(lim, probeKey, 10*time.Second) {
+				return nil, fmt.Errorf("conn limiter %s readiness timed out after 10s", climName)
 			}
 			svcCfg.CLimiter = climName
 		}
