@@ -10,8 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/ziruiya/xboard-node/internal/nlog"
 )
 
 // InstanceState is the per-inbound liveness segment. Alive is a MEASURED
@@ -109,10 +112,19 @@ func (r *Registry) Unregister(nodeID int) {
 }
 
 func (r *Registry) Instances() []InstanceInfo {
+	// Snapshot the provider set under the read lock, then invoke the
+	// callbacks WITHOUT holding it (F-N-12-09): a provider may call
+	// Register/Unregister (which needs the write lock) or block, and
+	// either while holding RLock self-deadlocks or stalls every
+	// registry update behind a slow provider.
 	r.mu.RLock()
-	defer r.mu.RUnlock()
-	out := make([]InstanceInfo, 0, len(r.providers))
+	fns := make([]func() (InstanceInfo, bool), 0, len(r.providers))
 	for _, fn := range r.providers {
+		fns = append(fns, fn)
+	}
+	r.mu.RUnlock()
+	out := make([]InstanceInfo, 0, len(fns))
+	for _, fn := range fns {
 		if info, ok := fn(); ok {
 			out = append(out, info)
 		}
@@ -205,11 +217,7 @@ func (c *Collector) Collect() []NodeReport {
 			f := false
 			alive = &f
 		} else if listen != nil {
-			if listen.TCPOk != nil {
-				alive = listen.TCPOk
-			} else if listen.UDPOk != nil {
-				alive = listen.UDPOk
-			}
+			alive = deriveAlive(listen)
 		}
 		rep := NodeReport{
 			NodeID: inst.NodeID, ObservedAt: now,
@@ -228,12 +236,15 @@ func (c *Collector) Collect() []NodeReport {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, leg := range c.src.LegTargets() {
+	legs := c.src.LegTargets()
+	seen := make(map[string]struct{}, len(legs))
+	for _, leg := range legs {
 		lc := probeLeg(leg)
 		// Failure identity (M-13-R1): rule AND its current target. When
 		// the target changes, the counter starts a new identity instead
 		// of accumulating against a different endpoint.
 		legKey := leg.RuleCode + "|" + leg.TargetHost + ":" + intStr(leg.TargetPort)
+		seen[legKey] = struct{}{}
 		if lc.OK {
 			c.legFails[legKey] = 0
 		} else {
@@ -245,6 +256,15 @@ func (c *Collector) Collect() []NodeReport {
 			Resource: res, ClockOffsetMs: clock,
 		})
 	}
+	// F-N-12-12: drop counters for legs that are gone from the current
+	// target set. Without this the map grows without bound as targets
+	// churn and stale counts linger for identities that no longer
+	// exist.
+	for key := range c.legFails {
+		if _, ok := seen[key]; !ok {
+			delete(c.legFails, key)
+		}
+	}
 	if len(reports) == 0 {
 		// Machine-level row so panel seen-age/resource still flow.
 		reports = append(reports, NodeReport{
@@ -255,19 +275,82 @@ func (c *Collector) Collect() []NodeReport {
 	return reports
 }
 
+// deriveAlive folds the per-dimension loopback results into the
+// tri-state Alive value (F-N-12-11). A determinate failure in ANY
+// measured dimension means not alive: TCP success never implies UDP
+// health (see ListenCheck). The instance is alive only when every
+// measured dimension succeeded; with no determinate dimension the
+// value stays nil (UNKNOWN).
+func deriveAlive(lc *ListenCheck) *bool {
+	seen := false
+	for _, dim := range []*bool{lc.TCPOk, lc.UDPOk} {
+		if dim == nil {
+			continue
+		}
+		seen = true
+		if !*dim {
+			f := false
+			return &f
+		}
+	}
+	if !seen {
+		return nil
+	}
+	t := true
+	return &t
+}
+
+// generationMu serializes NextGeneration within this process: the
+// read-modify-write of the counter file must not interleave between
+// concurrent callers, or two of them could mint the same generation.
+var generationMu sync.Mutex
+
 // NextGeneration reads, increments and persists the process generation
 // counter (design 1.2: process start generation, reported with instance
-// state). A corrupt/missing file starts at 1.
+// state). A corrupt/missing file starts at 1. The persist is atomic
+// (temp file + rename, F-N-12-13): a crash mid-write can no longer
+// leave a truncated counter behind that silently resets the sequence
+// and reuses a generation, and a failed write is logged instead of
+// swallowed.
 func NextGeneration(stateDir string) uint64 {
+	generationMu.Lock()
+	defer generationMu.Unlock()
 	path := filepath.Join(stateDir, "autoheal-generation")
 	var cur uint64
 	if raw, err := os.ReadFile(path); err == nil {
-		if v, err := strconv.ParseUint(string(raw), 10, 64); err == nil {
+		if v, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64); err == nil {
 			cur = v
 		}
 	}
 	next := cur + 1
-	_ = os.WriteFile(path, []byte(strconv.FormatUint(next, 10)), 0o600)
+	tmp, err := os.CreateTemp(stateDir, ".autoheal-generation-*")
+	if err != nil {
+		nlog.Core().Warn("health: generation counter persist failed", "path", path, "error", err.Error())
+		return next
+	}
+	tmpName := tmp.Name()
+	fail := func(err error) uint64 {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		nlog.Core().Warn("health: generation counter persist failed", "path", path, "error", err.Error())
+		return next
+	}
+	if _, err := tmp.WriteString(strconv.FormatUint(next, 10)); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		nlog.Core().Warn("health: generation counter persist failed", "path", path, "error", err.Error())
+		return next
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		nlog.Core().Warn("health: generation counter persist failed", "path", path, "error", err.Error())
+		return next
+	}
 	return next
 }
 

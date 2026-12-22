@@ -55,7 +55,14 @@ func readResource() *Resource {
 		}
 	}
 	if raw, err := os.ReadFile("/proc/net/snmp"); err == nil {
-		r.TCPRetransSegs, r.TCPListenDrop, r.UDPInErrors = parseSNMP(string(raw))
+		content := string(raw)
+		// ListenDrops lives in the TcpExt section of
+		// /proc/net/netstat, not in /proc/net/snmp (F-N-12-19); feed
+		// both files to the parser so the counter is actually read.
+		if extra, err := os.ReadFile("/proc/net/netstat"); err == nil {
+			content += string(extra)
+		}
+		r.TCPRetransSegs, r.TCPListenDrop, r.UDPInErrors = parseSNMP(content)
 	}
 	var fs syscall.Statfs_t
 	if err := syscall.Statfs("/", &fs); err == nil && fs.Blocks > 0 {
@@ -69,10 +76,13 @@ func readResource() *Resource {
 	return r
 }
 
-// parseSNMP extracts Tcp RetransSegs / ListenDrops(=ListenOverflows is not
-// exported in /proc/net/snmp on all kernels; ListenDrops appears in
-// /proc/net/netstat TcpExt) - this helper handles the /proc/net/snmp Tcp
-// and Udp rows; missing counters stay nil.
+// parseSNMP extracts Tcp RetransSegs and Udp InErrors from the
+// /proc/net/snmp rows, plus TcpExt ListenDrops from /proc/net/netstat
+// (F-N-12-19: the counter does not exist in the snmp file at all, so
+// reading only that file left TCPListenDrop permanently nil). The
+// caller passes both files' contents concatenated. ListenOverflows
+// is the fallback when a kernel exports it without ListenDrops.
+// Missing counters stay nil.
 func parseSNMP(content string) (retrans, listenDrops, udpErr *uint64) {
 	lines := strings.Split(content, "\n")
 	for i := 0; i+1 < len(lines); i++ {
@@ -103,6 +113,12 @@ func parseSNMP(content string) (retrans, listenDrops, udpErr *uint64) {
 			retrans = get("RetransSegs")
 		case "Udp:":
 			udpErr = get("InErrors")
+		case "TcpExt:":
+			if v := get("ListenDrops"); v != nil {
+				listenDrops = v
+			} else {
+				listenDrops = get("ListenOverflows")
+			}
 		}
 	}
 	return retrans, listenDrops, udpErr
