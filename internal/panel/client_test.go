@@ -24,8 +24,11 @@ func TestGetConfig_Success(t *testing.T) {
 		if r.URL.Path != "/api/v1/server/UniProxy/config" {
 			t.Errorf("unexpected path: %s", r.URL.Path)
 		}
-		if r.URL.Query().Get("token") != "test-token" {
-			t.Errorf("missing token in query")
+		if r.Header.Get("X-Machine-Token") != "test-token" {
+			t.Errorf("missing token in X-Machine-Token header")
+		}
+		if r.URL.Query().Get("token") != "" {
+			t.Errorf("token must not travel in the URL query")
 		}
 		if r.URL.Query().Get("node_id") != "1" {
 			t.Errorf("missing node_id in query")
@@ -344,7 +347,7 @@ func TestStringOrArrayDecodeHook_String(t *testing.T) {
 
 func TestConfigValidatorAfterCommitAndFullPoll(t *testing.T) {
 	const oldTag, newTag = `"old"`, `"new"`
-	client := NewClient(config.PanelConfig{URL: "http://panel.test", NodeID: 1})
+	client := NewClient(config.PanelConfig{URL: "https://panel.test", NodeID: 1})
 	client.CommitETags(new(oldTag), nil)
 	expectedHeader := ""
 	client.httpClient.Transport = batch1aRoundTrip(func(r *http.Request) (*http.Response, error) {

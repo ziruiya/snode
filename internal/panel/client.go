@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -15,10 +16,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/go-viper/mapstructure/v2"
 	"github.com/ziruiya/xboard-node/internal/config"
 	"github.com/ziruiya/xboard-node/internal/httpua"
 	"github.com/ziruiya/xboard-node/internal/nlog"
-	"github.com/go-viper/mapstructure/v2"
 )
 
 var (
@@ -26,6 +27,60 @@ var (
 	aliveMapPool   = sync.Pool{New: func() interface{} { return make(map[string][]string) }}
 	onlineMapPool  = sync.Pool{New: func() interface{} { return make(map[string]int) }}
 )
+
+// maxPanelResponseBytes caps every panel HTTP response body decoded by
+// this client (F-N-24-03). The WS side already caps messages at 10MB and
+// the relay traffic receipt at 1MB; the plain HTTP surface was unbounded,
+// so a compromised panel or a MITM could exhaust node memory with one
+// oversized response.
+const maxPanelResponseBytes = 10 << 20
+
+// isLoopbackHost reports whether host is localhost or a loopback IP.
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// validatePanelBaseURL enforces TLS for the panel base URL (F-N-24-02).
+// Plain http is tolerated only for loopback targets (local tests /
+// same-host panels); a remote http panel would send the machine token
+// and all user/traffic data in cleartext.
+func validatePanelBaseURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid panel url: %w", err)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("invalid panel url: missing host")
+	}
+	switch u.Scheme {
+	case "https":
+		return nil
+	case "http":
+		if isLoopbackHost(u.Hostname()) {
+			return nil
+		}
+		return fmt.Errorf("panel url must use https: plain http would expose the token and panel data in cleartext")
+	default:
+		return fmt.Errorf("panel url must use https")
+	}
+}
+
+// decodeLimitedBody reads at most maxPanelResponseBytes from body and
+// unmarshals the result into out (F-N-24-03).
+func decodeLimitedBody(body io.Reader, out interface{}) error {
+	raw, err := io.ReadAll(io.LimitReader(body, maxPanelResponseBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(raw) > maxPanelResponseBytes {
+		return fmt.Errorf("panel response exceeds %d bytes", maxPanelResponseBytes)
+	}
+	return json.Unmarshal(raw, out)
+}
 
 // Client communicates with the panel API.
 // When machineID > 0 the client uses machine-level authentication
@@ -104,7 +159,7 @@ func (c *Client) HandshakeContext(ctx context.Context) (*HandshakeResponse, erro
 	}
 
 	var hs HandshakeResponse
-	if err := json.NewDecoder(resp.Body).Decode(&hs); err != nil {
+	if err := decodeLimitedBody(resp.Body, &hs); err != nil {
 		return nil, fmt.Errorf("decode handshake: %w", err)
 	}
 	return &hs, nil
@@ -233,7 +288,15 @@ func decodeWeakRaw(input map[string]interface{}, output interface{}) error {
 			mapstructure.StringToSliceHookFunc(","),
 		),
 	}
-	decoder, _ := mapstructure.NewDecoder(config)
+	decoder, err := mapstructure.NewDecoder(config)
+	if err != nil {
+		// F-N-24-05: discarding this error left decoder nil and turned a
+		// malformed panel config into a nil-pointer panic in Decode.
+		return fmt.Errorf("mapstructure decoder: %w", err)
+	}
+	if decoder == nil {
+		return fmt.Errorf("mapstructure decoder: nil decoder")
+	}
 	return decoder.Decode(input)
 }
 
@@ -294,7 +357,7 @@ func (c *Client) fetchConfig(ctx context.Context, full bool, stage ...*string) (
 	}
 
 	var body json.RawMessage
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+	if err := decodeLimitedBody(resp.Body, &body); err != nil {
 		return nil, fmt.Errorf("decode raw config: %w", err)
 	}
 
@@ -371,7 +434,7 @@ func (c *Client) fetchUsers(ctx context.Context, full bool, revision **uint64, s
 	}
 
 	var usersResp UsersResponse
-	if err := json.NewDecoder(resp.Body).Decode(&usersResp); err != nil {
+	if err := decodeLimitedBody(resp.Body, &usersResp); err != nil {
 		return nil, fmt.Errorf("decode: %w", err)
 	}
 
@@ -453,7 +516,7 @@ func (c *Client) GetMachineNodes() (*MachineNodesResponse, error) {
 	}
 
 	var out MachineNodesResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := decodeLimitedBody(resp.Body, &out); err != nil {
 		return nil, fmt.Errorf("decode machine nodes: %w", err)
 	}
 	return &out, nil
@@ -491,9 +554,13 @@ func (c *Client) injectAuth(m map[string]interface{}) {
 }
 
 // authQuery builds URL query parameters for GET requests.
+// F-N-24-01: the token is NOT part of the query any more — URLs land in
+// panel/proxy/link logs and error contexts. The token travels in the
+// X-Machine-Token header instead (see doRequestContext); only the
+// non-secret identifiers (machine_id / node_id / node_type) stay in the
+// query, matching the panel's AuthTransport header mapping.
 func (c *Client) authQuery() url.Values {
 	q := url.Values{}
-	q.Set("token", c.token)
 	if c.machineID > 0 {
 		q.Set("machine_id", strconv.Itoa(c.machineID))
 		if c.nodeID > 0 {
@@ -542,6 +609,10 @@ func (c *Client) doRequestContext(ctx context.Context, method, path string, body
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := validatePanelBaseURL(c.baseURL); err != nil {
+		c.apiFailure.Add(1)
+		return nil, err
+	}
 	fullURL := c.baseURL + path
 
 	var bodyReader io.Reader
@@ -562,6 +633,9 @@ func (c *Client) doRequestContext(ctx context.Context, method, path string, body
 	}
 
 	httpua.Apply(req)
+	if c.token != "" {
+		req.Header.Set("X-Machine-Token", c.token)
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	if ifNoneMatch != "" {

@@ -11,10 +11,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/ziruiya/xboard-node/internal/httpua"
 	"github.com/ziruiya/xboard-node/internal/jitter"
 	"github.com/ziruiya/xboard-node/internal/nlog"
-	"github.com/gorilla/websocket"
 )
 
 // WSEvent types
@@ -115,10 +115,107 @@ type WSClient struct {
 
 	cfg WSClientConfig
 
+	dispatcherMu sync.Mutex
+	dispatcher   *wsEventDispatcher // non-nil only while serveConnection runs
+
 	sessionMu       sync.Mutex
 	session         chan wsMessage // non-nil only for a live session
 	deviceSnapshots map[int]json.RawMessage
 	deviceWake      chan struct{}
+}
+
+// validateWSURL enforces TLS for the panel WebSocket URL (F-N-24-33).
+// Plain ws is tolerated only for loopback targets; a remote ws:// panel
+// would send the machine token and all user sync data (UUIDs, device
+// IPs) in cleartext.
+func validateWSURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("parse ws url: %w", withoutRequestURL(err))
+	}
+	if u.Host == "" {
+		return fmt.Errorf("parse ws url: missing host")
+	}
+	switch u.Scheme {
+	case "wss":
+		return nil
+	case "ws":
+		if isLoopbackHost(u.Hostname()) {
+			return nil
+		}
+		return fmt.Errorf("ws url must use wss: plain ws would expose the token and sync data in cleartext")
+	default:
+		return fmt.Errorf("ws url must use wss")
+	}
+}
+
+// wsEventDispatcher delivers data events to onEvent from its own
+// goroutine (F-N-24-40). The read goroutine only enqueues into an
+// unbounded queue, so a blocked upper-layer callback can no longer stall
+// the reader and deadlock connection teardown (serveConnection waits for
+// the reader, and ctx cancellation closes the conn — neither could free
+// a reader stuck inside onEvent). Event order is preserved. A callback
+// that blocks forever still blocks delivery of later events, but the
+// connection lifecycle (read, ping, write, close, reconnect) proceeds.
+type wsEventDispatcher struct {
+	onEvent func(WSEvent)
+	mu      sync.Mutex
+	queue   []WSEvent
+	wake    chan struct{}
+	closed  bool
+}
+
+func newWSEventDispatcher(onEvent func(WSEvent)) *wsEventDispatcher {
+	return &wsEventDispatcher{onEvent: onEvent, wake: make(chan struct{}, 1)}
+}
+
+func (d *wsEventDispatcher) start() { go d.loop() }
+
+func (d *wsEventDispatcher) signal() {
+	select {
+	case d.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (d *wsEventDispatcher) push(event WSEvent) {
+	if d.onEvent == nil {
+		return
+	}
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return
+	}
+	d.queue = append(d.queue, event)
+	d.mu.Unlock()
+	d.signal()
+}
+
+func (d *wsEventDispatcher) close() {
+	d.mu.Lock()
+	d.closed = true
+	d.mu.Unlock()
+	d.signal()
+}
+
+func (d *wsEventDispatcher) loop() {
+	for {
+		d.mu.Lock()
+		if len(d.queue) == 0 {
+			closed := d.closed
+			d.mu.Unlock()
+			if closed {
+				return
+			}
+			<-d.wake
+			continue
+		}
+		event := d.queue[0]
+		d.queue = d.queue[1:]
+		d.mu.Unlock()
+		d.onEvent(event)
+	}
 }
 
 // NewWSClient creates a new WebSocket client.
@@ -222,13 +319,21 @@ func (w *WSClient) Run(ctx context.Context) {
 }
 
 func (w *WSClient) connect(ctx context.Context) error {
+	if err := validateWSURL(w.wsURL); err != nil {
+		w.notifyStatus(false)
+		return err
+	}
 	u, err := url.Parse(w.wsURL)
 	if err != nil {
 		w.notifyStatus(false)
 		return fmt.Errorf("parse ws url: %w", withoutRequestURL(err))
 	}
 	q := u.Query()
-	q.Set("token", w.token)
+	// F-N-24-32: the token is NOT put in the dial URL any more — URLs
+	// land in panel/proxy access logs and dial error contexts, and the
+	// token stays valid long-term. It travels in the X-Machine-Token
+	// header instead (panel AuthTransport header mapping); only the
+	// non-secret machine_id / node_id stay in the query.
 	if w.cfg.MachineID > 0 {
 		q.Set("machine_id", strconv.Itoa(w.cfg.MachineID))
 	} else {
@@ -241,7 +346,11 @@ func (w *WSClient) connect(ctx context.Context) error {
 	dialer := websocket.Dialer{
 		HandshakeTimeout: w.cfg.HandshakeTimeout,
 	}
-	conn, resp, err := dialer.DialContext(ctx, u.String(), httpua.Header())
+	dialHeader := httpua.Header()
+	if w.token != "" {
+		dialHeader.Set("X-Machine-Token", w.token)
+	}
+	conn, resp, err := dialer.DialContext(ctx, u.String(), dialHeader)
 	if err != nil {
 		w.notifyStatus(false)
 		if resp != nil {
@@ -280,6 +389,20 @@ func (w *WSClient) serveConnection(ctx context.Context, conn *websocket.Conn, re
 		return err
 	}
 	conn.SetPongHandler(func(string) error { return refreshRead() })
+
+	// F-N-24-40: data events are delivered via a dispatcher goroutine,
+	// never synchronously from the read goroutine.
+	dispatcher := newWSEventDispatcher(w.onEvent)
+	dispatcher.start()
+	w.dispatcherMu.Lock()
+	w.dispatcher = dispatcher
+	w.dispatcherMu.Unlock()
+	defer func() {
+		w.dispatcherMu.Lock()
+		w.dispatcher = nil
+		w.dispatcherMu.Unlock()
+		dispatcher.close()
+	}()
 
 	reportTicker := jitter.NewTicker(w.cfg.StatusInterval)
 	defer reportTicker.Stop()
@@ -564,6 +687,15 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 			nlog.Core().Warn("ws: user delta payload missing action")
 			return
 		}
+		// F-N-24-35: the protocol defines exactly two delta actions.
+		// Anything else (typos, future panel actions this build does
+		// not understand) must be refused locally instead of being
+		// handed upstairs, where an unknown action could be applied
+		// as an add or a remove by mistake.
+		if p.Action != "add" && p.Action != "remove" {
+			nlog.Core().Warn("ws: user delta payload has unknown action", "action", p.Action)
+			return
+		}
 		if len(p.Users) == 0 {
 			nlog.Core().Warn("ws: user delta payload has no users")
 			return
@@ -574,10 +706,28 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 
 	case WSEventSyncDevices:
 		nlog.Core().Debug("ws sync devices event received")
+		// F-N-24-36: mirror the sync.users presence rule (NODE-010). An
+		// explicit "users": {} is a valid full snapshot (nobody has
+		// devices); a MISSING or null users field is a malformed
+		// payload and must not be delivered as DeviceUsers=nil, which
+		// upstairs is indistinguishable from "clear all device state".
+		var probe map[string]json.RawMessage
+		if err := json.Unmarshal(msg.Data, &probe); err != nil {
+			nlog.Core().Warn("ws: cannot decode devices payload", "error", err)
+			return
+		}
+		rawUsers, present := probe["users"]
+		if !present || string(rawUsers) == "null" {
+			nlog.Core().Warn("ws: devices payload missing users field")
+			return
+		}
 		var p syncDevicesPayload
 		if err := decodeData(msg.Data, &p); err != nil {
 			nlog.Core().Warn("ws: cannot decode devices payload", "error", err)
 			return
+		}
+		if p.Users == nil {
+			p.Users = map[int][]string{}
 		}
 		event.DeviceUsers = p.Users
 		event.NodeID = p.NodeID
@@ -592,6 +742,20 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 		event.Nodes = p.Nodes
 	}
 
+	// F-N-24-34: onEvent may be nil (unlike onStatus/onPing it had no
+	// guard); the first data event then panicked the connection
+	// goroutine. Drop the event with a warning instead.
+	if w.onEvent == nil {
+		nlog.Core().Warn("ws: data event dropped, no onEvent handler registered", "event", msg.Event)
+		return
+	}
+	w.dispatcherMu.Lock()
+	dispatcher := w.dispatcher
+	w.dispatcherMu.Unlock()
+	if dispatcher != nil {
+		dispatcher.push(event)
+		return
+	}
 	w.onEvent(event)
 }
 

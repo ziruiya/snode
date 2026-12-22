@@ -14,16 +14,17 @@ import (
 )
 
 // fakeWSServer simulates a minimal Workerman-style WS server for testing.
-// It authenticates via token/node_id query params, sends auth.success, then
+// It authenticates via the X-Machine-Token header + node_id query param, sends auth.success, then
 // delivers the provided events and handles pongs until the client disconnects.
 func fakeWSServer(t *testing.T, events []wsMessage) *httptest.Server {
 	t.Helper()
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
 
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Validate query params
+		// Validate auth: token in the X-Machine-Token header (never in
+		// the URL query), node_id in the query.
 		q := r.URL.Query()
-		if q.Get("token") == "" || q.Get("node_id") == "" {
+		if r.Header.Get("X-Machine-Token") == "" || q.Get("node_id") == "" || q.Get("token") != "" {
 			http.Error(w, "missing auth params", http.StatusUnauthorized)
 			return
 		}

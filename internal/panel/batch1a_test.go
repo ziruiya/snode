@@ -27,7 +27,7 @@ type batch1aRoundTrip func(*http.Request) (*http.Response, error)
 func (f batch1aRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestBatch1AETagsWaitForSnapshotCommit(t *testing.T) {
-	client := NewClient(config.PanelConfig{URL: "http://panel.invalid"})
+	client := NewClient(config.PanelConfig{URL: "https://panel.invalid"})
 	var wantConfig, wantUsers string
 	failUsers := true
 	client.httpClient.Transport = batch1aRoundTrip(func(r *http.Request) (*http.Response, error) {
