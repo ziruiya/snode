@@ -1,6 +1,7 @@
 package singbox
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
 	"net"
@@ -8,11 +9,11 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/go-viper/mapstructure/v2"
 	"github.com/ziruiya/xboard-node/internal/config"
 	"github.com/ziruiya/xboard-node/internal/kernel"
 	"github.com/ziruiya/xboard-node/internal/model"
 	"github.com/ziruiya/xboard-node/internal/nlog"
-	"github.com/go-viper/mapstructure/v2"
 )
 
 // M is a shorthand for building JSON-like maps
@@ -43,6 +44,13 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 	}
 	if !tags["block"] {
 		outbounds = append(outbounds, M{"type": "block", "tag": "block"})
+	}
+
+	// F-N-13-20: a panel route with Action="dns" and no ActionValue
+	// compiles to outbound "dns-out"; define that outbound so the
+	// generated config does not reference a nonexistent outbound.
+	if !tags["dns-out"] && panelRoutesNeedDNSOutbound(nc.Routes) {
+		outbounds = append(outbounds, M{"type": "dns", "tag": "dns-out"})
 	}
 
 	cfg := M{
@@ -83,6 +91,15 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 	return cfg
 }
 
+func panelRoutesNeedDNSOutbound(routes []model.RouteRule) bool {
+	for _, r := range routes {
+		if r.Action == "dns" && r.ActionValue == "" {
+			return true
+		}
+	}
+	return false
+}
+
 func prependLog3RouteActions(cfg M) {
 	route, ok := cfg["route"].(M)
 	if !ok {
@@ -97,6 +114,19 @@ func prependLog3RouteActions(cfg M) {
 		prepended = append(prepended, rules...)
 		route["rules"] = prepended
 	}
+}
+
+// setOutboundSetting copies one panel-supplied Settings entry into a
+// sing-box outbound map. F-N-13-25: "type" and "tag" are reserved —
+// they are set from the structured OutboundConfig fields, and a
+// Settings entry must never overwrite them (or thereby rewrite the
+// outbound's protocol/identity).
+func setOutboundSetting(m M, key string, v any) {
+	if key == "type" || key == "tag" {
+		nlog.Core().Warn("sing-box outbound settings key is reserved, ignoring", "key", key)
+		return
+	}
+	m[key] = v
 }
 
 // outboundConfigToSingbox converts a structured OutboundConfig (from the panel)
@@ -144,25 +174,25 @@ func outboundConfigToSingbox(oc model.OutboundConfig) M {
 		// Copy any other top-level settings not handled above
 		for k, v := range oc.Settings {
 			if k != "secret_key" && k != "peers" {
-				m[k] = v
+				setOutboundSetting(m, k, v)
 			}
 		}
 	} else {
 		arrayKey := xrayOutboundArrayKey(oc.Protocol)
 		if arrayKey == "" {
 			for k, v := range oc.Settings {
-				m[k] = v
+				setOutboundSetting(m, k, v)
 			}
 		} else if first, ok := firstOutboundObject(oc.Settings[arrayKey]); ok {
 			for k, v := range oc.Settings {
 				if k != arrayKey {
-					m[k] = v
+					setOutboundSetting(m, k, v)
 				}
 			}
 			translateXrayOutboundSettings(m, oc.Protocol, first)
 		} else {
 			for k, v := range oc.Settings {
-				m[k] = v
+				setOutboundSetting(m, k, v)
 			}
 		}
 	}
@@ -333,14 +363,39 @@ func compilePanelRouteRule(pr model.RouteRule) []M {
 		return nil
 	}
 
-	var domains, cidrs []string
+	var domains, cidrs, geoips, geosites []string
 	for _, item := range pr.Match {
 		item = strings.TrimSpace(item)
 		if item == "" {
 			continue
 		}
+		// F-N-13-18: geoip:/geosite: entries are geo database
+		// lookups, not domains. Compile them into sing-box's native
+		// geoip/geosite rule fields (prefix match is
+		// case-insensitive, codes are normalised to lower case);
+		// previously they fell into domain_suffix and could never
+		// match.
+		if code, ok := splitGeoPrefix(item, "geoip:"); ok {
+			if code != "" {
+				geoips = append(geoips, code)
+			}
+			continue
+		}
+		if code, ok := splitGeoPrefix(item, "geosite:"); ok {
+			if code != "" {
+				geosites = append(geosites, code)
+			}
+			continue
+		}
 		item = strings.TrimPrefix(item, "*.")
 		if strings.Contains(item, "/") {
+			// F-N-13-19: anything carrying "/" is meant as a CIDR;
+			// validate it so one malformed panel entry cannot make
+			// sing-box reject the entire generated config.
+			if _, _, err := net.ParseCIDR(item); err != nil {
+				nlog.Core().Warn("sing-box panel route: invalid CIDR entry skipped", "entry", item)
+				continue
+			}
 			cidrs = append(cidrs, item)
 			continue
 		}
@@ -376,7 +431,26 @@ func compilePanelRouteRule(pr model.RouteRule) []M {
 			"outbound": outbound,
 		})
 	}
+	if len(geoips) > 0 || len(geosites) > 0 {
+		geoRule := M{"outbound": outbound}
+		if len(geoips) > 0 {
+			geoRule["geoip"] = copyStrings(geoips)
+		}
+		if len(geosites) > 0 {
+			geoRule["geosite"] = copyStrings(geosites)
+		}
+		compiled = append(compiled, geoRule)
+	}
 	return compiled
+}
+
+// splitGeoPrefix reports whether item carries the given geo prefix
+// (case-insensitive) and returns the normalised (lower-cased) code.
+func splitGeoPrefix(item, prefix string) (string, bool) {
+	if len(item) >= len(prefix) && strings.EqualFold(item[:len(prefix)], prefix) {
+		return strings.ToLower(strings.TrimSpace(item[len(prefix):])), true
+	}
+	return "", false
 }
 
 // compileCustomRouteRule compiles ONE structured custom rule into ONE
@@ -394,14 +468,30 @@ func compileCustomRouteRule(rule model.CustomRouteRule) []M {
 	outbound := singboxOutboundForAction(rule.Action)
 	entry := M{"outbound": outbound}
 
-	if len(rule.Match.Domains) > 0 {
-		entry["domain"] = copyStrings(rule.Match.Domains)
+	// F-N-13-22: structured match fields carry geoip:/geosite:
+	// entries (see custom_route_compile.go). Compile them into
+	// sing-box's native geo fields instead of emitting the raw
+	// prefixed strings as domain/ip_cidr values, where they could
+	// never match (domain) or were outright invalid (ip_cidr).
+	// Remaining CIDRs are validated (F-N-13-19 applies here too).
+	var geoips, geosites, sourceGeoIPs []string
+	domains := partitionGeoEntries(rule.Match.Domains, &geosites)
+	if len(domains) > 0 {
+		entry["domain"] = domains
 	}
-	if len(rule.Match.DomainSuffixes) > 0 {
-		entry["domain_suffix"] = copyStrings(rule.Match.DomainSuffixes)
+	suffixes := partitionGeoEntries(rule.Match.DomainSuffixes, &geosites)
+	if len(suffixes) > 0 {
+		entry["domain_suffix"] = suffixes
 	}
-	if len(rule.Match.IPCIDRs) > 0 {
-		entry["ip_cidr"] = copyStrings(rule.Match.IPCIDRs)
+	cidrs := partitionGeoCIDRs(rule.Match.IPCIDRs, &geoips)
+	if len(cidrs) > 0 {
+		entry["ip_cidr"] = cidrs
+	}
+	if len(geoips) > 0 {
+		entry["geoip"] = geoips
+	}
+	if len(geosites) > 0 {
+		entry["geosite"] = geosites
 	}
 	if len(rule.Match.Ports) > 0 {
 		ports, portRanges := splitPorts(rule.Match.Ports)
@@ -416,7 +506,13 @@ func compileCustomRouteRule(rule model.CustomRouteRule) []M {
 		entry["network"] = copyStrings(rule.Match.Networks)
 	}
 	if len(rule.Match.SourceCIDRs) > 0 {
-		entry["source_ip_cidr"] = copyStrings(rule.Match.SourceCIDRs)
+		sourceCIDRs := partitionGeoCIDRs(rule.Match.SourceCIDRs, &sourceGeoIPs)
+		if len(sourceCIDRs) > 0 {
+			entry["source_ip_cidr"] = sourceCIDRs
+		}
+		if len(sourceGeoIPs) > 0 {
+			entry["source_geoip"] = sourceGeoIPs
+		}
 	}
 	if len(rule.Match.SourcePorts) > 0 {
 		ports, portRanges := splitPorts(rule.Match.SourcePorts)
@@ -449,6 +545,57 @@ func singboxOutboundForAction(action model.RouteAction) string {
 	}
 }
 
+// partitionGeoEntries splits geosite:-prefixed entries out of a
+// domain list, appending their codes to geosites, and returns the
+// remaining plain entries.
+func partitionGeoEntries(values []string, geosites *[]string) []string {
+	var plain []string
+	for _, v := range values {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			continue
+		}
+		if code, ok := splitGeoPrefix(v, "geosite:"); ok {
+			if code != "" {
+				*geosites = append(*geosites, code)
+			}
+			continue
+		}
+		plain = append(plain, v)
+	}
+	return plain
+}
+
+// partitionGeoCIDRs splits geoip:-prefixed entries out of a CIDR
+// list, appending their codes to geoips, validates the remaining
+// entries as CIDRs (invalid ones are logged and dropped), and
+// returns the valid plain CIDRs.
+func partitionGeoCIDRs(values []string, geoips *[]string) []string {
+	var plain []string
+	for _, v := range values {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			continue
+		}
+		if code, ok := splitGeoPrefix(v, "geoip:"); ok {
+			if code != "" {
+				*geoips = append(*geoips, code)
+			}
+			continue
+		}
+		if _, _, err := net.ParseCIDR(v); err != nil {
+			nlog.Core().Warn("sing-box custom route: invalid CIDR entry skipped", "entry", v)
+			continue
+		}
+		plain = append(plain, v)
+	}
+	return plain
+}
+
+// splitPorts parses port and port-range strings. F-N-13-23: entries
+// that fail to parse or fall outside 1-65535 are logged and dropped
+// instead of being silently discarded or passed through to make
+// sing-box reject the whole config.
 func splitPorts(values []string) ([]int, []string) {
 	var ports []int
 	var ranges []string
@@ -458,12 +605,26 @@ func splitPorts(values []string) ([]int, []string) {
 			continue
 		}
 		if strings.ContainsAny(value, ":-") {
-			ranges = append(ranges, strings.ReplaceAll(value, "-", ":"))
+			parts := strings.FieldsFunc(value, func(r rune) bool { return r == ':' || r == '-' })
+			if len(parts) != 2 {
+				nlog.Core().Warn("sing-box route: invalid port range skipped", "entry", value)
+				continue
+			}
+			lo, errLo := strconv.Atoi(parts[0])
+			hi, errHi := strconv.Atoi(parts[1])
+			if errLo != nil || errHi != nil || lo < 1 || hi > 65535 || lo > hi {
+				nlog.Core().Warn("sing-box route: invalid port range skipped", "entry", value)
+				continue
+			}
+			ranges = append(ranges, fmt.Sprintf("%d:%d", lo, hi))
 			continue
 		}
-		if port, err := strconv.Atoi(value); err == nil {
-			ports = append(ports, port)
+		port, err := strconv.Atoi(value)
+		if err != nil || port < 1 || port > 65535 {
+			nlog.Core().Warn("sing-box route: invalid port skipped", "entry", value)
+			continue
 		}
+		ports = append(ports, port)
 	}
 	return ports, ranges
 }
@@ -661,11 +822,21 @@ func buildShadowsocks(base M, nc *model.NodeSpec, users []model.UserSpec) M {
 		}
 
 		if isSS2022 {
-			// Reuse buffer and clear it to maintain SS2022 key integrity
+			// F-N-13-30: the per-user key must not be derivable
+			// from the UUID alone (the UUID doubles as the user
+			// name and as the password of other protocols, and
+			// raw truncation made UUIDs differing only after the
+			// buffer length collide). Derive it as
+			// SHA-256(server_key || ":" || UUID) truncated to the
+			// method key size: the server key is node secret
+			// material the panel also holds, so the panel can
+			// derive the same per-user passwords for client
+			// configs, while a UUID by itself no longer suffices.
 			for j := range rawBuf {
 				rawBuf[j] = 0
 			}
-			copy(rawBuf, u.UUID)
+			sum := sha256.Sum256([]byte(nc.ServerKey + ":" + u.UUID))
+			copy(rawBuf, sum[:])
 			user["password"] = base64.StdEncoding.EncodeToString(rawBuf)
 		}
 		userList[i] = user
@@ -1049,8 +1220,20 @@ func buildRealityConfig(nc *model.NodeSpec) M {
 		Result:           &settings,
 		WeaklyTypedInput: true,
 	}
-	decoder, _ := mapstructure.NewDecoder(decoderConfig)
-	_ = decoder.Decode(nc.TLSSettings)
+	// F-N-13-32: decoder errors must not be swallowed — a malformed
+	// TLSSettings used to yield a silently truncated Reality config.
+	// On error, log it and return the bare TLS object without a
+	// Reality section so the failure is visible instead of surfacing
+	// later as an unexplained sing-box start failure.
+	decoder, err := mapstructure.NewDecoder(decoderConfig)
+	if err != nil {
+		nlog.Core().Error("sing-box reality: failed to create TLS settings decoder", "error", err)
+		return tls
+	}
+	if err := decoder.Decode(nc.TLSSettings); err != nil {
+		nlog.Core().Error("sing-box reality: failed to decode TLS settings", "error", err)
+		return tls
+	}
 
 	if settings.PrivateKey != "" {
 		reality["private_key"] = settings.PrivateKey
@@ -1123,11 +1306,15 @@ func applyMultiplex(base M, nc *model.NodeSpec) {
 	base["multiplex"] = mux
 }
 
+// applyProxyProtocol enables PROXY protocol acceptance on the
+// inbound when the panel/node config asks for it (F-N-13-34: this
+// used to be a commented-out no-op, so the panel setting was
+// silently ignored and deployments behind a PROXY-protocol front
+// saw the front's address instead of the real client address).
 func applyProxyProtocol(base M, nc *model.NodeSpec) {
-	// if !nc.GetProxyProtocol() {
-	// 	return
-	// }
-	// base["proxy_protocol"] = true
+	if nc.GetProxyProtocol() {
+		base["proxy_protocol"] = true
+	}
 }
 
 // extractECHInbound extracts ECH config for sing-box server (inbound).

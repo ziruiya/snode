@@ -10,6 +10,7 @@ package jitter
 
 import (
 	"math/rand"
+	"sync"
 	"time"
 )
 
@@ -95,7 +96,7 @@ type Ticker struct {
 	ch      chan time.Time
 	stop    chan struct{}
 	stopped chan struct{}
-	once    bool
+	once    sync.Once
 }
 
 func NewTicker(d time.Duration) *Ticker {
@@ -122,11 +123,10 @@ func (t *Ticker) run(d time.Duration) {
 	}
 }
 
+// Stop is safe to call concurrently and repeatedly (F-N-13-01):
+// sync.Once guarantees stop is closed exactly once; every caller
+// then waits for the run goroutine to exit.
 func (t *Ticker) Stop() {
-	if t.once {
-		return
-	}
-	t.once = true
-	close(t.stop)
+	t.once.Do(func() { close(t.stop) })
 	<-t.stopped
 }

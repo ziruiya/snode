@@ -112,7 +112,15 @@ type Kernel interface {
 // require a kernel restart/reconstruction if changed.
 func ComputeHash(nc *model.NodeSpec, users []model.UserSpec) string {
 	h := sha256.New()
-	configData, _ := json.Marshal(nc)
+	configData, err := json.Marshal(nc)
+	if err != nil {
+		// F-N-13-13: a marshal failure must not collapse every
+		// unserialisable config onto the same (user-only) hash —
+		// callers would skip a required kernel rebuild. Fold the
+		// error into the hash so distinct failures stay distinct
+		// from every successfully marshalled config.
+		configData = []byte("marshal-error:" + err.Error())
+	}
 	h.Write(configData)
 	sorted := make([]model.UserSpec, len(users))
 	copy(sorted, users)
