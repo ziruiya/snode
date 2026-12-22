@@ -1182,7 +1182,11 @@ func TestPinStateReplacementAdmissionCountsOldAndTemporaryFiles(t *testing.T) {
 func TestReadFoldedHashesCountsLargeLogWithBoundedRuns(t *testing.T) {
 	dir := t.TempDir()
 	g := groupKey{Node: 1, User: 2, Hour: HourStart(time.Now()).Format(time.RFC3339)}
-	logPath := filepath.Join(dir, foldedLogName(g))
+	nameRing, err := NewRing(t.TempDir(), 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(dir, nameRing.foldedLogName(g))
 	f, err := os.Create(logPath)
 	if err != nil {
 		t.Fatal(err)
@@ -1555,7 +1559,7 @@ func TestAggregatorChargeCapSpillsLogAndTruncationMarker(t *testing.T) {
 	if len(stats.TruncatedGroups) != 1 || stats.TruncatedGroups[0].WindowStartUTC != a.spillGroup.Hour {
 		t.Fatalf("truncation marker was not recorded in spill entry: %+v", stats.TruncatedGroups)
 	}
-	if got, err := os.Stat(filepath.Join(r.dir, foldedLogName(a.spillGroup))); err != nil || got.Size() != foldedHashSize {
+	if got, err := os.Stat(filepath.Join(r.dir, r.foldedLogName(a.spillGroup))); err != nil || got.Size() != foldedHashSize {
 		t.Fatalf("spill log after cap refusal: stat=%v err=%v", got, err)
 	}
 }
@@ -1629,7 +1633,7 @@ func TestAggregatorFoldedHashLogDeduplicatesAcrossFlush(t *testing.T) {
 	if a.memoryBytes != MemoryBudget {
 		t.Fatalf("folded log exceeded memory budget: got %d want <= %d", a.memoryBytes, MemoryBudget)
 	}
-	logPath := filepath.Join(dir, foldedLogName(a.spillGroup))
+	logPath := filepath.Join(dir, r.foldedLogName(a.spillGroup))
 	info, err := os.Stat(logPath)
 	if err != nil {
 		t.Fatal(err)
@@ -1688,7 +1692,7 @@ func TestFoldedLogTruncationIsReportedAndMarked(t *testing.T) {
 	for _, domain := range []string{"truncate-a.example", "truncate-b.example", "truncate-c.example"} {
 		a.Record(Observation{Window: h, UserID: 1, EntryMappingID: 17, EntryMappingVer: 4, DestDomain: domain, FactSource: "requested_domain"})
 	}
-	if _, err := r.appendFoldedHash(a.spillGroup, canonicalHash16("beyond-bound")); !errors.Is(err, ErrFoldedLogTruncated) {
+	if _, err := r.appendFoldedHash(a.spillGroup, r.canonicalHash16("beyond-bound")); !errors.Is(err, ErrFoldedLogTruncated) {
 		t.Fatalf("append beyond folded-log bound error=%v, want ErrFoldedLogTruncated", err)
 	}
 	stats := a.Stats()

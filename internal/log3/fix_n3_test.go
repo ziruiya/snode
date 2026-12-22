@@ -26,7 +26,7 @@ func TestConsumeFoldedLogPartialTailAfterEOF(t *testing.T) {
 	for i := range content {
 		content[i] = byte(i % 251)
 	}
-	path := filepath.Join(dir, foldedLogName(g))
+	path := filepath.Join(dir, r.foldedLogName(g))
 	if err := os.WriteFile(path, content, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +105,7 @@ func TestFlushConsumeFailureRequeuesUnappendedRows(t *testing.T) {
 		h := HourStart(time.Now())
 		g1 := groupKey{Node: 1, User: 1, Hour: h.Format(time.RFC3339), AgentGeneration: 1}
 		a.Record(Observation{Window: h, UserID: 1, FactSource: "requested_ip", DestIP: "10.0.0.1", Sessions: 1})
-		if _, err := r.appendFoldedHash(g1, canonicalHash16("fix-n3-consume")); err != nil {
+		if _, err := r.appendFoldedHash(g1, r.canonicalHash16("fix-n3-consume")); err != nil {
 			t.Fatal(err)
 		}
 		a.mu.Lock()
@@ -114,7 +114,7 @@ func TestFlushConsumeFailureRequeuesUnappendedRows(t *testing.T) {
 		for u := 2; u <= 6; u++ {
 			a.Record(Observation{Window: h, UserID: u, FactSource: "requested_ip", DestIP: fmt.Sprintf("10.0.1.%d", u), Sessions: 1})
 		}
-		logName := foldedLogName(g1)
+		logName := r.foldedLogName(g1)
 		r.removeFile = func(path string) error {
 			if filepath.Base(path) == logName {
 				return errors.New("injected folded-log remove failure")

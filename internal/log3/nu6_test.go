@@ -315,14 +315,14 @@ func TestConsumeFailureDoesNotDuplicateOverflowCount(t *testing.T) {
 	g := groupKey{Node: 1, User: 1, Hour: h.Format(time.RFC3339), AgentGeneration: 1}
 	for _, domain := range []string{"dup-a.example", "dup-b.example"} {
 		k := key{Node: 1, User: 1, Hour: h, Domain: domain, Fact: "requested_domain"}
-		if _, err := r.appendFoldedHash(g, canonicalHash16(k)); err != nil {
+		if _, err := r.appendFoldedHash(g, r.canonicalHash16(k)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	a.mu.Lock()
 	a.foldedLogGroups[g] = false
 	a.mu.Unlock()
-	logPath := filepath.Join(dir, foldedLogName(g))
+	logPath := filepath.Join(dir, r.foldedLogName(g))
 	r.removeFile = func(path string) error {
 		if path == logPath {
 			return errors.New("injected remove failure")
@@ -743,7 +743,7 @@ func TestConsumeFoldedLogPartialFailureLeavesOriginal(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	path := filepath.Join(dir, foldedLogName(g))
+	path := filepath.Join(dir, r.foldedLogName(g))
 	original, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)

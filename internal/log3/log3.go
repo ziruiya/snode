@@ -6,6 +6,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hkdf"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -43,6 +44,10 @@ const (
 var (
 	ErrRingFull           = errors.New("ring log is full")
 	ErrFoldedLogTruncated = errors.New("folded-key ring log reached its entry limit")
+	// ErrInvalidRecord marks Ring.Append validation failures that
+	// are permanent: the row can never be appended, so Flush
+	// dead-letters it instead of retrying it forever (F-N-20-04).
+	ErrInvalidRecord = errors.New("log3: invalid ring record")
 )
 
 const pinStateFilename = ".pins.enc"
@@ -331,12 +336,14 @@ func (r *Ring) Append(row Row) error {
 	// Append is the ring's write gate (NU-6 M-3536): a row whose
 	// window does not parse would be filed under hour 0 and poison
 	// every window computation downstream, and a negative user id
-	// is never a real attribution.
+	// is never a real attribution. Both failures are permanent
+	// (ErrInvalidRecord): Flush dead-letters such rows instead of
+	// requeueing them forever (F-N-20-04).
 	if _, err := time.Parse(time.RFC3339, row.WindowStartUTC); err != nil {
-		return fmt.Errorf("ring record window_start_utc %q does not parse: %w", row.WindowStartUTC, err)
+		return fmt.Errorf("%w: ring record window_start_utc %q does not parse: %w", ErrInvalidRecord, row.WindowStartUTC, err)
 	}
 	if row.UserID < 0 {
-		return fmt.Errorf("ring record has negative user_id %d", row.UserID)
+		return fmt.Errorf("%w: ring record has negative user_id %d", ErrInvalidRecord, row.UserID)
 	}
 	row.Category = ""
 	b, err := json.Marshal(row)
@@ -463,26 +470,40 @@ func (r *Ring) admitWriteLocked(size int64) error {
 	return nil
 }
 
-func canonicalHash16(v interface{}) [foldedHashSize]byte {
+// canonicalHash16 hashes a folded key for on-disk dedup storage.
+// F-N-20-01: this used to be a plain unsalted SHA-256 truncation.
+// The hashed values include user_id/hour/dest_domain/dest_ip and
+// the hashes are written to the .folded-*.log/.spill.log files in
+// plaintext, so anyone holding those files could dictionary-attack
+// candidate domains offline and reconstruct user browsing records,
+// bypassing the AES encryption of the main records. The hash is
+// now HMAC-SHA256 keyed with the ring key — the same key material
+// DeriveKey produces for Encrypt/Decrypt — so folded hashes stay
+// under the same key management as the main records and cannot be
+// reproduced without the node credential.
+func (r *Ring) canonicalHash16(v interface{}) [foldedHashSize]byte {
 	b, _ := json.Marshal(v)
-	sum := sha256.Sum256(b)
+	mac := hmac.New(sha256.New, r.key[:])
+	_, _ = mac.Write([]byte("log3-folded-hash-v2\x00"))
+	_, _ = mac.Write(b)
+	sum := mac.Sum(nil)
 	var out [foldedHashSize]byte
 	copy(out[:], sum[:foldedHashSize])
 	return out
 }
 
-func foldedLogName(g groupKey) string {
+func (r *Ring) foldedLogName(g groupKey) string {
 	if g.spill {
 		return ".spill.log"
 	}
-	sum := canonicalHash16(g)
+	sum := r.canonicalHash16(g)
 	return ".folded-" + hex.EncodeToString(sum[:]) + ".log"
 }
 
 func (r *Ring) appendFoldedHash(g groupKey, hash [foldedHashSize]byte) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	path := filepath.Join(r.dir, foldedLogName(g))
+	path := filepath.Join(r.dir, r.foldedLogName(g))
 	info, err := os.Stat(path)
 	size := int64(0)
 	if err == nil {
@@ -547,7 +568,7 @@ func (r *Ring) appendFoldedHash(g groupKey, hash [foldedHashSize]byte) (bool, er
 func (r *Ring) foldedLogSize(g groupKey) (int64, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	info, err := os.Stat(filepath.Join(r.dir, foldedLogName(g)))
+	info, err := os.Stat(filepath.Join(r.dir, r.foldedLogName(g)))
 	if errors.Is(err, os.ErrNotExist) {
 		return 0, nil
 	}
@@ -615,7 +636,7 @@ func (r *Ring) readFoldedHashes(g groupKey, size int64, extra [][foldedHashSize]
 	if size == 0 && len(extra) == 0 {
 		return 0, nil
 	}
-	f, err := os.Open(filepath.Join(r.dir, foldedLogName(g)))
+	f, err := os.Open(filepath.Join(r.dir, r.foldedLogName(g)))
 	if err != nil && !(size == 0 && errors.Is(err, os.ErrNotExist)) {
 		return 0, err
 	}
@@ -826,7 +847,7 @@ func (r *Ring) consumeFoldedLog(g groupKey, consumed int64) error {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	path := filepath.Join(r.dir, foldedLogName(g))
+	path := filepath.Join(r.dir, r.foldedLogName(g))
 	info, err := os.Stat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -1725,6 +1746,7 @@ type AggregatorStats struct {
 	LateSealedDropped          int64            `json:"late_sealed_dropped"`
 	SuppressedRecordErrors     int64            `json:"suppressed_record_errors"`
 	FoldedStatsDropped         int64            `json:"folded_stats_dropped"`
+	DeadLetteredRows           int64            `json:"dead_lettered_rows"`
 	MemoryBytes                int              `json:"memory_bytes"`
 	MemoryBudgetBytes          int              `json:"memory_budget_bytes"`
 	FlushWorkspaceReserveBytes int              `json:"flush_workspace_reserve_bytes"`
@@ -1753,8 +1775,9 @@ type Aggregator struct {
 	// counted into an appended overflow row but whose consumption
 	// failed (NU-6 M-3502): the next Flush consumes them without
 	// counting them a second time.
-	pendingConsume map[groupKey]int64
-	recordErr      error
+	pendingConsume   map[groupKey]int64
+	recordErr        error
+	deadLetteredRows int64
 	// recordErrCount/suppressedErrs bound the retained recordErr
 	// chain (NU-6 M-3516).
 	recordErrCount int
@@ -1813,6 +1836,7 @@ func (a *Aggregator) Stats() AggregatorStats {
 		LateSealedDropped:      a.lateSealedDropped,
 		SuppressedRecordErrors: a.suppressedErrs,
 		FoldedStatsDropped:     a.foldedStatsDropped,
+		DeadLetteredRows:       a.deadLetteredRows,
 		MemoryBytes:            a.memoryBytes, MemoryBudgetBytes: MemoryBudget,
 		FlushWorkspaceReserveBytes: FlushWorkspaceReserve,
 	}
@@ -1944,6 +1968,13 @@ func (a *Aggregator) recordLocked(obs Observation, off int) {
 		}
 	}
 	if obs.DestPort < 0 || obs.DestPort > 65535 {
+		return
+	}
+	// F-N-20-04: negative user/node ids are corrupt input too. A
+	// negative user_id row is permanently rejected by Ring.Append,
+	// so admitting one here would freeze every Flush (and the
+	// SealedThrough watermark) behind it forever.
+	if obs.UserID < 0 || obs.NodeID < 0 {
 		return
 	}
 	if obs.Sessions < 0 || obs.Established < 0 || obs.DialFail < 0 || obs.BytesUp < 0 || obs.BytesDown < 0 {
@@ -2093,7 +2124,7 @@ func (a *Aggregator) foldLocked(g groupKey, k key, obs Observation, off int) {
 			}
 			folded[k] = struct{}{}
 		} else {
-			a.appendFoldedHashLocked(g, canonicalHash16(k), "append folded-key hash")
+			a.appendFoldedHashLocked(g, a.ring.canonicalHash16(k), "append folded-key hash")
 		}
 	}
 	if o == nil {
@@ -2175,7 +2206,7 @@ func (a *Aggregator) Flush() error {
 	groupExtras := func(g groupKey) [][foldedHashSize]byte {
 		extra := make([][foldedHashSize]byte, 0, len(a.foldedKeys[g])+len(omittedRowsByGroup[g]))
 		for foldedKey := range a.foldedKeys[g] {
-			extra = append(extra, canonicalHash16(foldedKey))
+			extra = append(extra, a.ring.canonicalHash16(foldedKey))
 		}
 		for _, row := range omittedRowsByGroup[g] {
 			omittedKey := key{
@@ -2183,7 +2214,7 @@ func (a *Aggregator) Flush() error {
 				Domain: row.DestDomain, IP: row.DestIP, Port: row.DestPort, Fact: row.FactSource,
 				Entry: row.EntryMappingID, EntryVer: row.EntryMappingVer, AgentGeneration: row.AgentGeneration,
 			}
-			extra = append(extra, canonicalHash16(omittedKey))
+			extra = append(extra, a.ring.canonicalHash16(omittedKey))
 		}
 		return extra
 	}
@@ -2494,6 +2525,40 @@ func (a *Aggregator) Flush() error {
 			continue
 		}
 		if err := a.ring.Append(item.row); err != nil {
+			if errors.Is(err, ErrInvalidRecord) {
+				// F-N-20-04 dead-letter: the row is permanently
+				// invalid (Ring.Append can never accept it), so
+				// requeueing it would freeze this and every
+				// later Flush behind it and SealedThrough would
+				// never advance. Drop the row, surface the loss
+				// via the warning and the DeadLetteredRows
+				// stat, release its charges exactly like a
+				// successful append, and keep its folded log on
+				// disk (the hashes remain the only record of
+				// its omitted keys). The error is deliberately
+				// not joined into recordErr: that would block
+				// the watermark, the freeze this fallback
+				// exists to prevent.
+				nlog.Core().Warn("log3 flush dead-lettered permanently invalid row", "node_id", item.row.NodeID, "user_id", item.row.UserID, "window_start_utc", item.row.WindowStartUTC, "error", err.Error())
+				a.mu.Lock()
+				a.deadLetteredRows++
+				charges := len(item.retryRows) + len(item.retryFoldedKeys)
+				if item.retryOverflow != nil {
+					charges++
+				}
+				a.memoryBytes -= charges * rowMemoryCost
+				if item.truncated {
+					if epoch, exists := a.truncatedGroups[group]; exists && epoch == truncatedSnapshot[group] {
+						delete(a.truncatedGroups, group)
+						a.memoryBytes -= rowMemoryCost
+					}
+				}
+				if item.foldedLogBytes > 0 || item.foldedLogGroup {
+					a.restoreFoldedLogGroupLocked(group, item.truncated)
+				}
+				a.mu.Unlock()
+				continue
+			}
 			a.mu.Lock()
 			a.recordErr = errors.Join(a.recordErr, recordErr)
 			requeuePending(appends[i:])
@@ -2669,7 +2734,7 @@ func (a *Aggregator) mergeRetryRowIntoOverflowLocked(g groupKey, k key, row *Row
 	}
 	if o == nil {
 		if !a.chargeLocked(rowMemoryCost) {
-			a.appendFoldedHashLocked(g, canonicalHash16(k), "append folded-key hash during retry")
+			a.appendFoldedHashLocked(g, a.ring.canonicalHash16(k), "append folded-key hash during retry")
 			a.foldedStatsDropped++
 			a.memoryBytes -= rowMemoryCost
 			return

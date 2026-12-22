@@ -50,7 +50,11 @@ func TestBrowseStateLegacyMigration(t *testing.T) {
 
 // FP-N-30: the spill log uses the neutral name.
 func TestFoldedSpillNeutralName(t *testing.T) {
-	if got := foldedLogName(groupKey{spill: true}); got != ".spill.log" {
+	r, err := NewRing(t.TempDir(), 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := r.foldedLogName(groupKey{spill: true}); got != ".spill.log" {
 		t.Fatalf("spill name = %q", got)
 	}
 }
