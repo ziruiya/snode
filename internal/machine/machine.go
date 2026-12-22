@@ -289,6 +289,9 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 
 func (o *Orchestrator) runNode(ctx context.Context, mn panel.MachineNode, mb *controlplane.NodeMailbox, ws *panel.WSClient, ready func()) error {
 	nodeCfg := o.cfg.ExpandMachineNode(mn.ID, mn.Type)
+	if nodeCfg == nil {
+		return fmt.Errorf("machine: ExpandMachineNode returned nil for node %d (config is not in machine mode)", mn.ID)
+	}
 
 	perNodeClient := o.client.ForNode(mn.ID)
 

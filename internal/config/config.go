@@ -694,6 +694,70 @@ func normalizeBaseURL(raw string) (string, string, error) {
 	return normalized, slug, nil
 }
 
+// validatePanelURL (F-N-04-36): panel.url must be a well-formed
+// http(s) URL with a host and no embedded credentials. Previously only
+// non-emptiness was checked, so malformed URLs and non-http(s)
+// schemes passed Load and only failed obscurely at runtime.
+func validatePanelURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return fmt.Errorf("panel.url %q is invalid: %w", raw, err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("panel.url %q must use http or https scheme", raw)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("panel.url %q must include a host", raw)
+	}
+	if u.User != nil {
+		return fmt.Errorf("panel.url must not contain userinfo credentials")
+	}
+	if u.Fragment != "" {
+		return fmt.Errorf("panel.url %q must not contain a fragment", raw)
+	}
+	return nil
+}
+
+// validateCertConfig (F-N-04-37): cert_mode must be one of the
+// documented enum values, and mode-specific required fields must be
+// present. Previously a misspelled cert_mode passed silently and the
+// node could run with an unintended (or no) TLS strategy.
+func (c *Config) validateCertConfig() error {
+	mode := strings.ToLower(strings.TrimSpace(c.Cert.CertMode))
+	switch mode {
+	case "":
+		// Auto-detect from the other fields (see CertConfig docs).
+		if c.Cert.AutoTLS && c.Cert.Domain == "" {
+			return fmt.Errorf("cert.domain is required when cert.auto_tls is enabled")
+		}
+		return nil
+	case "http":
+		if c.Cert.Domain == "" {
+			return fmt.Errorf("cert.domain is required when cert.cert_mode is 'http'")
+		}
+	case "dns":
+		if c.Cert.Domain == "" {
+			return fmt.Errorf("cert.domain is required when cert.cert_mode is 'dns'")
+		}
+		if c.Cert.DNSProvider == "" {
+			return fmt.Errorf("cert.dns_provider is required when cert.cert_mode is 'dns'")
+		}
+	case "self", "none":
+		// No additional required fields.
+	case "file":
+		if c.Cert.CertFile == "" || c.Cert.KeyFile == "" {
+			return fmt.Errorf("cert.cert_file and cert.key_file are required when cert.cert_mode is 'file'")
+		}
+	case "content":
+		if c.Cert.CertContent == "" || c.Cert.KeyContent == "" {
+			return fmt.Errorf("cert.cert_content and cert.key_content are required when cert.cert_mode is 'content'")
+		}
+	default:
+		return fmt.Errorf("cert.cert_mode must be one of http, dns, self, file, content, none (or empty for auto-detect), got %q", c.Cert.CertMode)
+	}
+	return nil
+}
+
 func (c *Config) validate() error {
 	if c.IsStandalone() {
 		if err := c.validateStandalone(); err != nil {
@@ -702,6 +766,9 @@ func (c *Config) validate() error {
 	} else if c.IsMachineMode() {
 		if c.Panel.URL == "" {
 			return fmt.Errorf("panel.url is required")
+		}
+		if err := validatePanelURL(c.Panel.URL); err != nil {
+			return err
 		}
 		if c.Machine.Token == "" {
 			return fmt.Errorf("machine.token is required")
@@ -712,6 +779,9 @@ func (c *Config) validate() error {
 	} else {
 		if c.Panel.URL == "" {
 			return fmt.Errorf("panel.url is required")
+		}
+		if err := validatePanelURL(c.Panel.URL); err != nil {
+			return err
 		}
 		if c.Panel.Token == "" {
 			return fmt.Errorf("panel.token is required")
@@ -734,8 +804,8 @@ func (c *Config) validate() error {
 	default:
 		return fmt.Errorf("kernel.type must be 'singbox' or 'xray', got '%s'", c.Kernel.Type)
 	}
-	if c.Cert.AutoTLS && c.Cert.Domain == "" {
-		return fmt.Errorf("cert.domain is required when cert.auto_tls is enabled")
+	if err := c.validateCertConfig(); err != nil {
+		return err
 	}
 	return c.validateTimers()
 }
@@ -776,6 +846,57 @@ func (c *Config) validateTimers() error {
 	return nil
 }
 
+// mergeCertOverride applies the non-zero fields of a per-node cert
+// override on top of dst (the inherited global cert config).
+// AutoTLS is a bool and cannot distinguish "unset" from an explicit
+// false, so it is applied only when the override enables it — the
+// same limitation the pre-existing field conventions already have.
+func mergeCertOverride(dst, override *CertConfig) {
+	if override.AutoTLS {
+		dst.AutoTLS = true
+	}
+	if override.Domain != "" {
+		dst.Domain = override.Domain
+	}
+	if override.Email != "" {
+		dst.Email = override.Email
+	}
+	if override.CertFile != "" {
+		dst.CertFile = override.CertFile
+	}
+	if override.KeyFile != "" {
+		dst.KeyFile = override.KeyFile
+	}
+	if override.CertDir != "" {
+		dst.CertDir = override.CertDir
+	}
+	if override.HTTPPort != 0 {
+		dst.HTTPPort = override.HTTPPort
+	}
+	if override.CertMode != "" {
+		dst.CertMode = override.CertMode
+	}
+	if override.DNSProvider != "" {
+		dst.DNSProvider = override.DNSProvider
+	}
+	if len(override.DNSEnv) > 0 {
+		merged := make(map[string]string, len(dst.DNSEnv)+len(override.DNSEnv))
+		for k, v := range dst.DNSEnv {
+			merged[k] = v
+		}
+		for k, v := range override.DNSEnv {
+			merged[k] = v
+		}
+		dst.DNSEnv = merged
+	}
+	if override.CertContent != "" {
+		dst.CertContent = override.CertContent
+	}
+	if override.KeyContent != "" {
+		dst.KeyContent = override.KeyContent
+	}
+}
+
 // ExpandNodes returns one *Config per node to run.
 // Single-node mode (Nodes empty): returns a slice containing the receiver.
 // Multi-node mode: returns one derived *Config per NodeEntry, each inheriting
@@ -790,7 +911,12 @@ func (c *Config) ExpandNodes() []*Config {
 		nodeCfg := *c // shallow copy — safe because slices/maps are not mutated
 		nodeCfg.Nodes = nil
 		nodeCfg.Panel.NodeID = entry.NodeID
-		nodeCfg.Panel.NodeType = entry.NodeType
+		// F-N-04-40: NodeEntry.NodeType is optional (omitempty); only a
+		// non-empty entry value may override the global Panel.NodeType,
+		// matching the Kernel/Cert override convention.
+		if entry.NodeType != "" {
+			nodeCfg.Panel.NodeType = entry.NodeType
+		}
 
 		// Per-node kernel overrides
 		if entry.Kernel != nil {
@@ -833,9 +959,13 @@ func (c *Config) ExpandNodes() []*Config {
 			}
 		}
 
-		// Per-node cert overrides
+		// Per-node cert overrides: field-level merge (F-N-04-41).
+		// Previously the whole CertConfig was replaced, so a partial
+		// per-node cert (e.g. only Domain) silently cleared the
+		// inherited CertMode/DNSProvider/DNSEnv/CertDir and could
+		// break DNS-01 issuance for that node.
 		if entry.Cert != nil {
-			nodeCfg.Cert = *entry.Cert
+			mergeCertOverride(&nodeCfg.Cert, entry.Cert)
 		}
 		if nodeCfg.Cert.CertDir == "" {
 			nodeCfg.Cert.CertDir = filepath.Join(nodeCfg.Kernel.ConfigDir, "certs")
@@ -853,6 +983,12 @@ func (c *Config) ExpandNodes() []*Config {
 }
 
 func (c *Config) ExpandMachineNode(nodeID int, nodeType string) *Config {
+	// F-N-04-43: guard against a nil receiver / non-machine config;
+	// the signature has no error channel, so return nil instead of
+	// panicking on c.Machine dereference. Caller must nil-check.
+	if c == nil || c.Machine == nil {
+		return nil
+	}
 	nodeCfg := *c
 	nodeCfg.Nodes = nil
 	nodeCfg.Panel.NodeID = nodeID
@@ -947,6 +1083,22 @@ func ValidateStartupLayout(instances []*Config) error {
 		registry[key] = owner
 		return nil
 	}
+	// registerDirOnce is for directories owned by a single expanded
+	// node (F-N-04-45): unlike registerDir it does not exempt a repeat
+	// registration under the same instance owner — two distinct nodes
+	// of one instance landing on one directory is exactly the
+	// conflict this layout check promises to catch.
+	registerDirOnce := func(registry map[string]string, kind, dir, owner string) error {
+		if strings.TrimSpace(dir) == "" {
+			return nil
+		}
+		key := canonicalDir(dir)
+		if other, ok := registry[key]; ok {
+			return fmt.Errorf("%s %q is shared by %s and %s", kind, dir, other, owner)
+		}
+		registry[key] = owner
+		return nil
+	}
 	for _, instance := range instances {
 		if instance == nil {
 			continue
@@ -981,11 +1133,21 @@ func ValidateStartupLayout(instances []*Config) error {
 			// though they are derived from the instance — register them
 			// so two nodes landing on one directory are caught here
 			// instead of overwriting each other at runtime.
-			if err := registerDir(configDirs, "kernel config_dir", node.Kernel.ConfigDir, owner); err != nil {
-				return err
-			}
-			if err := registerDir(certDirs, "cert cert_dir", node.Cert.CertDir, owner); err != nil {
-				return err
+			// F-N-04-45: each expanded node registers under its own
+			// owner (instance + node id) via registerDirOnce, so two
+			// nodes of the SAME instance sharing a directory are also
+			// caught (registerDir's same-owner exemption previously
+			// let exactly that case through). Single-node mode is
+			// skipped: ExpandNodes returns the instance itself, whose
+			// dirs were already registered above.
+			nodeOwner := fmt.Sprintf("%s/node-%d", owner, node.Panel.NodeID)
+			if len(instance.Nodes) > 0 {
+				if err := registerDirOnce(configDirs, "kernel config_dir", node.Kernel.ConfigDir, nodeOwner); err != nil {
+					return err
+				}
+				if err := registerDirOnce(certDirs, "cert cert_dir", node.Cert.CertDir, nodeOwner); err != nil {
+					return err
+				}
 			}
 			binding := fmt.Sprintf("%s/%d", strings.TrimSpace(node.Panel.URL), node.Panel.NodeID)
 			if other, ok := nodeBindings[binding]; ok {
