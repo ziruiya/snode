@@ -78,6 +78,7 @@ type ledgerRecord struct {
 type forensicBudgetLedger struct {
 	mu          sync.Mutex
 	nextID      uint64
+	peakTotal   int
 	selfBacking [forensicBudgetClassCount]int
 	used        [forensicBudgetClassCount]int
 	reserved    [forensicBudgetClassCount]int
@@ -103,6 +104,7 @@ func (b *forensicBudgetLedger) resetForTest() {
 	b.used = [forensicBudgetClassCount]int{}
 	b.reserved = [forensicBudgetClassCount]int{}
 	b.nextID = 0
+	b.peakTotal = 0
 	b.selfBacking = [forensicBudgetClassCount]int{}
 	b.records = [forensicBudgetClassCount][]ledgerRecord{}
 	b.recordMigrationHook = nil
@@ -162,6 +164,17 @@ func (b *forensicBudgetLedger) reserveHandle(class forensicBudgetClass, size int
 	b.records[class] = records
 	b.used[class] += size
 	b.reserved[class] += size
+	// High-water mark: admission is the only point where the ledger
+	// total grows, and a records growth transiently owns both backings,
+	// so charge newBacking on top of the post-admission total as well.
+	if total := b.totalLocked(); total > b.peakTotal {
+		b.peakTotal = total
+	}
+	if newBacking > 0 {
+		if total := b.totalLocked() + newBacking; total > b.peakTotal {
+			b.peakTotal = total
+		}
+	}
 	return id, true
 }
 
@@ -233,6 +246,16 @@ func (b *forensicBudgetLedger) settleFailureCount() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.settleFailures
+}
+
+// peakSnapshot returns the high-water mark of the ledger total since
+// the last resetForTest. Unlike repeated snapshot sampling it cannot
+// miss transients: the mark is updated under the ledger lock at every
+// admission, the only point where the total grows.
+func (b *forensicBudgetLedger) peakSnapshot() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.peakTotal
 }
 
 func (b *forensicBudgetLedger) snapshot() (int, [forensicBudgetClassCount]int) {

@@ -281,23 +281,6 @@ func TestRDRework_BUD_T2_ConcurrentOwnershipHardCap(t *testing.T) {
 	defer cancel()
 	c := rd2Collector(t, ch, 42)
 	base := c.start
-	stop, sampled := make(chan struct{}), make(chan struct{})
-	var samples, peak int
-	go func() {
-		defer close(sampled)
-		ticker := time.NewTicker(time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stop:
-				return
-			case <-ticker.C:
-				total, _ := agentForensicBudget.snapshot()
-				peak = max(peak, total)
-				samples++
-			}
-		}
-	}()
 	var workers sync.WaitGroup
 	for worker := 0; worker < 4; worker++ {
 		workers.Add(1)
@@ -332,20 +315,24 @@ func TestRDRework_BUD_T2_ConcurrentOwnershipHardCap(t *testing.T) {
 	cancel()
 	rd2Await(t, done, 3*time.Second, "delivery and owner shutdown")
 	rd2Await(t, ch.ownerExited, 3*time.Second, "owner exit")
-	close(stop)
-	<-sampled
 	raw, err := os.ReadFile(ch.forensicState)
 	if err != nil {
 		t.Fatal(err)
 	}
 	state, ok := parseForensicStateFile(raw)
-	if !ok || !state.CleanShutdown || state.Value < 2000 || samples == 0 || peak > ForensicMemoryBudget {
-		t.Fatalf("state=%+v valid=%t samples=%d peak=%d", state, ok, samples, peak)
+	// The hard cap is checked against the ledger high-water mark, which
+	// is updated under the ledger lock at every admission (the only
+	// point where the total grows), so a transient over-budget spike
+	// between two observations cannot be missed the way a ticker
+	// sampler could miss it (F-N-11-04).
+	peak := agentForensicBudget.peakSnapshot()
+	if !ok || !state.CleanShutdown || state.Value < 2000 || peak == 0 || peak > ForensicMemoryBudget {
+		t.Fatalf("state=%+v valid=%t peak=%d", state, ok, peak)
 	}
 	c.releaseForensicUsers()
 	c.releaseForensicSessions()
 	rd2A3Check(t, "joined", AuditMemory{LedgerSelfBacking: auditLedgerBacking(&agentForensicBudget)})
-	t.Logf("%d samples, peak %d bytes, durable watermark %d", samples, peak, state.Value)
+	t.Logf("ledger peak %d bytes, durable watermark %d", peak, state.Value)
 }
 
 func TestRDRework_BUD_T3_CategoryCoverageCharged(t *testing.T) {

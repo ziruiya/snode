@@ -22,44 +22,55 @@ func TestRD_A3_F4_T1_ControlledFairPeriod(t *testing.T) {
 	q.maxBytes = 1 << 20
 	kept := [6]int{}
 	evicted := [6]int{}
-	generated := 0
-
+	generated, delivered, dropped := 0, 0, 0
 	for w := 0; w < 10; w++ {
 		start := testBase.Add(time.Duration(w) * windowSize)
 		for n := 1; n <= 5; n++ {
 			generated++
-			q.push(Report{NodeID: n, Start: start, End: start.Add(windowSize)}, time.Now(), func() {})
+			q.push(Report{NodeID: n, Start: start, End: start.Add(windowSize)}, time.Now(), func() { dropped++ })
 		}
-		// Each controlled window is sealed by draining delivered reports.
+		if q.len() != 3 {
+			t.Fatalf("window %d retained=%d, want maxReports=3", w, q.len())
+		}
+		retained := map[int]bool{}
 		for q.len() > 0 {
 			r, ok := q.pop()
-			if ok {
-				kept[r.NodeID]++
+			if !ok {
+				break
+			}
+			delivered++
+			kept[r.NodeID]++
+			retained[r.NodeID] = true
+		}
+		// Evictions are reconstructed per window from the retained set
+		// observed before the drain, and cross-checked against the drop
+		// callback count below.
+		for n := 1; n <= 5; n++ {
+			if !retained[n] {
+				evicted[n]++
 			}
 		}
-		// Reconstruct evictions from queue's net per-window selection impossible
-		// after drain, so use queue admission counts directly in this test via
-		// the drop callback in a second pass below.
 	}
-
-	q = newReportQueue()
-	q.maxReports = 3
-	q.maxBytes = 1 << 20
-	clear(kept[:])
-	clear(evicted[:])
-	generated = 0
-	for w := 0; w < 10; w++ {
-		start := testBase.Add(time.Duration(w) * windowSize)
-		for n := 1; n <= 5; n++ {
-			generated++
-			q.push(Report{NodeID: n, Start: start, End: start.Add(windowSize)}, time.Now(), func() {
-				// no node attribution here; F4-T1 uses queue victim hooks in
-				// dedicated fairness implementation below.
-			})
+	if generated != 50 || delivered != 30 || dropped != 20 {
+		t.Fatalf("generated=%d delivered=%d dropped=%d, want 50/30/20", generated, delivered, dropped)
+	}
+	if !reconcileSet(generated, delivered, q.len(), dropped) {
+		t.Fatalf("set reconciliation failed generated=%d delivered=%d pending=%d dropped=%d", generated, delivered, q.len(), dropped)
+	}
+	minKept, maxKept := kept[1], kept[1]
+	for n := 1; n <= 5; n++ {
+		if kept[n]+evicted[n] != 10 {
+			t.Fatalf("node %d kept=%d evicted=%d, want 10 generated", n, kept[n], evicted[n])
 		}
+		minKept = min(minKept, kept[n])
+		maxKept = max(maxKept, kept[n])
 	}
-	_ = evicted
-	_ = reconcileSet(generated, len(q.items), 0, generated-len(q.items))
+	if minKept == 0 {
+		t.Fatalf("fair period starved a node: kept=%v evicted=%v", kept, evicted)
+	}
+	if maxKept-minKept > 2 {
+		t.Fatalf("fair period spread too wide: kept=%v evicted=%v", kept, evicted)
+	}
 }
 
 func TestRD_A3_F4_T2_PureForensicRotationOncePerWindow(t *testing.T) {
@@ -231,17 +242,66 @@ func TestRD_A3_F5_T3_CompactionBudgetInsufficient(t *testing.T) {
 
 func TestRD_A3_F5_T4_QueueRejectionTailSlotZero(t *testing.T) {
 	resetA3TestLedger(t)
+	backingSlots := func(q *reportQueue) []queuedReport {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		return append([]queuedReport(nil), q.items[:cap(q.items)]...)
+	}
+	assertSlotZero := func(slot queuedReport) {
+		if slot.forensic != nil || slot.size != 0 || slot.budgetBytes != 0 || slot.budgetHandle != 0 || slot.report.NodeID != 0 {
+			t.Fatalf("backing slot retains rejected report data: forensicSet=%v size=%d budgetBytes=%d handle=%d node=%d",
+				slot.forensic != nil, slot.size, slot.budgetBytes, slot.budgetHandle, slot.report.NodeID)
+		}
+	}
+
+	// Oversized report: admitted, then trimmed by the byte cap. The
+	// vacated tail slot of the backing array must not retain a reference
+	// to the evicted report, which carries user rows.
 	q := newReportQueue()
 	q.maxReports = 1
 	q.maxBytes = 1
+	dropped := 0
 	r := ForensicReport{NodeID: 1, Rows: []ForensicRow{{UserID: 1}}}
-	q.enqueueForensic(r, time.Now(), func() {})
-	if len(q.items) > 0 {
-		q.mu.Lock()
-		last := q.items[len(q.items)-1]
-		q.mu.Unlock()
-		_ = last
+	q.enqueueForensic(r, time.Now(), func() { dropped++ })
+	if dropped == 0 {
+		t.Fatal("oversized forensic report was never evicted")
 	}
+	if len(q.items) != 0 {
+		t.Fatalf("queue retained oversized report: len=%d", len(q.items))
+	}
+	for _, slot := range backingSlots(q)[len(q.items):] {
+		assertSlotZero(slot)
+	}
+
+	// Full-queue rejection: the candidate itself is the fair victim, so
+	// it is rejected before admission. No backing slot may reference the
+	// rejected report, and the admitted report must survive untouched.
+	full := newReportQueue()
+	full.maxReports = 1
+	full.maxBytes = 1 << 20
+	if !full.enqueueForensic(ForensicReport{NodeID: 7, Rows: []ForensicRow{{UserID: 9}}}, time.Now(), func() {}) {
+		t.Fatal("first forensic report unexpectedly rejected")
+	}
+	if full.enqueueForensic(ForensicReport{NodeID: 8, Rows: []ForensicRow{{UserID: 10}}}, time.Now(), func() {}) {
+		t.Fatal("full-queue candidate unexpectedly admitted")
+	}
+	foundRetained := false
+	for _, slot := range backingSlots(full) {
+		if slot.forensic == nil {
+			continue
+		}
+		if slot.forensic.NodeID == 8 {
+			t.Fatal("rejected forensic report retained in backing array")
+		}
+		if slot.forensic.NodeID == 7 {
+			foundRetained = true
+		}
+	}
+	if !foundRetained || full.len() != 1 {
+		t.Fatalf("admitted report lost after rejection: len=%d retained=%v", full.len(), foundRetained)
+	}
+	full.drain()
+
 	// Oversized reports use the same backing-array slot invariant.
 	q.drain()
 	if len(q.items) != 0 {
