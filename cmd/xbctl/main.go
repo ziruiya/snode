@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"sort"
@@ -1890,33 +1891,120 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 		return fmt.Errorf("marshal config: %w", err)
 	}
 	// Write-back validation: the marshalled output must parse and must
-	// still contain every instance we intended to write. Never replace
-	// the live config with output that fails either check (F-N-01-46/75).
+	// still contain every instance we intended to write, field for
+	// field. Never replace the live config with output that fails the
+	// check (F-N-01-46/75, F-N-02-30).
+	if err := validateMarshalledConfig(data, out, instances, &root.Config); err != nil {
+		return err
+	}
+	return writeFileAtomicWithBackup(path, data, 0o600)
+}
+
+// validateMarshalledConfig is the write-back check for writeRootConfig:
+// data (the YAML about to be written) must parse and must carry every
+// field of every instance in instances, plus the top-level shared
+// sections taken from top. Comparison is field-by-field on the
+// re-parsed structs, so a marshal regression that drops any checked
+// field fails here instead of silently writing a stripped config
+// (F-N-02-30).
+func validateMarshalledConfig(data []byte, out fileRootConfig, instances []config.Config, top *config.Config) error {
 	var check config.RootConfig
 	if err := yaml.Unmarshal(data, &check); err != nil {
 		return fmt.Errorf("validate marshalled config: %w", err)
 	}
-	gotInstances := normalizeRootInstances(&check)
-	if len(gotInstances) != len(instances) {
-		return fmt.Errorf("validate marshalled config: instance count %d, want %d; refusing to write", len(gotInstances), len(instances))
+	// InstanceID lives only in the file representation
+	// (config.Config.InstanceID is yaml:"-"), so instance IDs are
+	// compared against the file structs that were actually marshalled.
+	var checkFile fileRootConfig
+	if err := yaml.Unmarshal(data, &checkFile); err != nil {
+		return fmt.Errorf("validate marshalled config: %w", err)
 	}
-	// F-N-02-30: count alone lets field-level loss through. Compare
-	// the identity/addressing fields of every instance as written.
+	gotInstances := normalizeRootInstances(&check)
+	if len(gotInstances) != len(instances) || len(checkFile.Instances) != len(out.Instances) {
+		return fmt.Errorf("validate marshalled config: instance count %d/%d, want %d; refusing to write", len(gotInstances), len(checkFile.Instances), len(instances))
+	}
 	for i, want := range instances {
 		got := gotInstances[i]
+		if checkFile.Instances[i].ID != out.Instances[i].ID || checkFile.Instances[i].ID != want.InstanceID {
+			return fmt.Errorf("validate marshalled config: instance %d id %q differs after marshal, want %q; refusing to write", i, checkFile.Instances[i].ID, want.InstanceID)
+		}
 		if got.Panel.URL != want.Panel.URL || got.Panel.NodeID != want.Panel.NodeID ||
 			got.HealthPort != want.HealthPort || got.Panel.TokenEnv != want.Panel.TokenEnv ||
 			got.Kernel.Type != want.Kernel.Type {
 			return fmt.Errorf("validate marshalled config: instance %d fields differ after marshal (url/node/health/token_env/kernel); refusing to write", i)
 		}
+		// F-N-02-30 minimum set: the credential and node-type fields
+		// pinned by the F-N-02-29 contract must round-trip verbatim.
+		if got.Panel.Token != want.Panel.Token || got.Panel.NodeType != want.Panel.NodeType {
+			return fmt.Errorf("validate marshalled config: instance %d panel token/node_type differ after marshal; refusing to write", i)
+		}
 		if (got.Machine == nil) != (want.Machine == nil) {
 			return fmt.Errorf("validate marshalled config: instance %d machine presence differs after marshal; refusing to write", i)
 		}
-		if got.Machine != nil && want.Machine != nil && got.Machine.MachineID != want.Machine.MachineID {
-			return fmt.Errorf("validate marshalled config: instance %d machine id differs after marshal; refusing to write", i)
+		if got.Machine != nil && want.Machine != nil {
+			if got.Machine.MachineID != want.Machine.MachineID ||
+				got.Machine.Token != want.Machine.Token ||
+				got.Machine.TokenEnv != want.Machine.TokenEnv ||
+				got.Machine.DiagnosticsASNTable != want.Machine.DiagnosticsASNTable {
+				return fmt.Errorf("validate marshalled config: instance %d machine fields differ after marshal; refusing to write", i)
+			}
+		}
+		// Structured subsections: whole-section equality on the
+		// re-parsed structs (normalised through a same-type YAML
+		// round-trip so nil vs empty collections do not false-fire).
+		if !configSubsectionEqual(got.Kernel, want.Kernel) ||
+			!configSubsectionEqual(got.Log, want.Log) ||
+			!configSubsectionEqual(got.Node, want.Node) ||
+			!configSubsectionEqual(got.Runtime, want.Runtime) ||
+			!configSubsectionEqual(got.WS, want.WS) ||
+			!configSubsectionEqual(got.Cert, want.Cert) ||
+			!configSubsectionEqual(got.Log3, want.Log3) ||
+			!configSubsectionEqual(got.Standalone, want.Standalone) ||
+			!configSubsectionEqual(got.Nodes, want.Nodes) ||
+			!configSubsectionEqual(got.Machine, want.Machine) {
+			return fmt.Errorf("validate marshalled config: instance %d structured sections differ after marshal (kernel/log/node/runtime/ws/cert/log3/standalone/nodes/machine); refusing to write", i)
 		}
 	}
-	return writeFileAtomicWithBackup(path, data, 0o600)
+	// The top-level shared sections are written from root.Config too;
+	// the same field-level loss must be caught there.
+	if top != nil {
+		gotTop := check.Config
+		if gotTop.HealthPort != top.HealthPort ||
+			!configSubsectionEqual(gotTop.Kernel, top.Kernel) ||
+			!configSubsectionEqual(gotTop.Log, top.Log) ||
+			!configSubsectionEqual(gotTop.Node, top.Node) ||
+			!configSubsectionEqual(gotTop.Runtime, top.Runtime) ||
+			!configSubsectionEqual(gotTop.WS, top.WS) ||
+			!configSubsectionEqual(gotTop.Cert, top.Cert) ||
+			!configSubsectionEqual(gotTop.Log3, top.Log3) ||
+			!configSubsectionEqual(gotTop.Standalone, top.Standalone) {
+			return fmt.Errorf("validate marshalled config: top-level shared sections differ after marshal; refusing to write")
+		}
+	}
+	return nil
+}
+
+// configSubsectionEqual reports whether two config subsections are
+// equal after both are normalised through a YAML round-trip of their
+// own type, so that nil vs empty slices/maps (which YAML does not
+// distinguish) compare equal while any real field difference fails.
+func configSubsectionEqual(a, b any) bool {
+	return reflect.DeepEqual(yamlRoundTripped(a), yamlRoundTripped(b))
+}
+
+func yamlRoundTripped(v any) any {
+	if v == nil {
+		return nil
+	}
+	data, err := yaml.Marshal(v)
+	if err != nil {
+		return v
+	}
+	fresh := reflect.New(reflect.TypeOf(v))
+	if err := yaml.Unmarshal(data, fresh.Interface()); err != nil {
+		return v
+	}
+	return fresh.Elem().Interface()
 }
 
 func certConfigNonZero(c config.CertConfig) bool {
