@@ -9,6 +9,7 @@ import (
 	"sort"
 
 	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/xboard-node/internal/nlog"
 	"golang.org/x/time/rate"
 )
 
@@ -126,7 +127,13 @@ func ComputeHash(nc *model.NodeSpec, users []model.UserSpec) string {
 	copy(sorted, users)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].ID < sorted[j].ID })
 	for _, u := range sorted {
-		fmt.Fprintf(h, "%d:%s,", u.ID, u.UUID)
+		// F-N-13-14: the user part used to hash only ID+UUID, so a
+		// change to SpeedLimit/DeviceLimit/SpeedLimitBps — all of
+		// which feed the generated kernel config — left the hash
+		// unchanged and the required rebuild was skipped. Hash every
+		// UserSpec field. NOTE: this changes every hash value, so the
+		// first comparison after deploy rebuilds once (harmless).
+		fmt.Fprintf(h, "%d:%s:%d:%d:%d,", u.ID, u.UUID, u.SpeedLimit, u.DeviceLimit, u.SpeedLimitBps)
 	}
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
@@ -144,10 +151,20 @@ func ComputeHash(nc *model.NodeSpec, users []model.UserSpec) string {
 func UserDiff(oldUsers, newUsers []model.UserSpec) (toAdd, toRemove []model.UserSpec) {
 	oldMap := make(map[int]model.UserSpec, len(oldUsers))
 	for _, u := range oldUsers {
+		// F-N-13-15: duplicate IDs used to overwrite silently, losing
+		// a credential rotation in the diff. Last occurrence still
+		// wins (callers may pass pre-deduped panel data), but the
+		// duplication is now logged instead of swallowed.
+		if _, dup := oldMap[u.ID]; dup {
+			nlog.Core().Warn("UserDiff: duplicate user ID in old user list, last occurrence wins", "id", u.ID)
+		}
 		oldMap[u.ID] = u
 	}
 	newMap := make(map[int]model.UserSpec, len(newUsers))
 	for _, u := range newUsers {
+		if _, dup := newMap[u.ID]; dup {
+			nlog.Core().Warn("UserDiff: duplicate user ID in new user list, last occurrence wins", "id", u.ID)
+		}
 		newMap[u.ID] = u
 	}
 

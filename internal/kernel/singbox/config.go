@@ -25,15 +25,31 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 
 	// Panel-defined custom outbounds (structured, converted to sing-box native)
 	for _, co := range nc.CustomOutbounds {
+		// F-N-13-37: duplicate tags (within the panel list, within
+		// the local static list, or across both) used to be appended
+		// blindly; sing-box then rejected the WHOLE config and the
+		// node could not start, with the cause invisible at this
+		// layer. Now the later duplicate is skipped and logged at
+		// error level; the first definition wins.
+		key := strings.ToLower(co.Tag)
+		if co.Tag != "" && tags[key] {
+			nlog.Core().Error("duplicate outbound tag in panel custom outbounds, skipping duplicate", "tag", co.Tag)
+			continue
+		}
 		outbounds = append(outbounds, outboundConfigToSingbox(co))
-		tags[strings.ToLower(co.Tag)] = true
+		tags[key] = true
 	}
 
 	// Static outbounds from local config file
 	for _, co := range kcfg.CustomOutbound {
 		tag, _ := co["tag"].(string)
 		if tag != "" {
-			tags[strings.ToLower(tag)] = true
+			key := strings.ToLower(tag)
+			if tags[key] {
+				nlog.Core().Error("duplicate outbound tag in local custom outbounds, skipping duplicate", "tag", tag)
+				continue
+			}
+			tags[key] = true
 		}
 		outbounds = append(outbounds, M(co))
 	}
@@ -113,6 +129,11 @@ func prependLog3RouteActions(cfg M) {
 		prepended = append(prepended, M{"action": "sniff"}, M{"action": "resolve"})
 		prepended = append(prepended, rules...)
 		route["rules"] = prepended
+	default:
+		// F-N-13-36: an unexpected rules representation used to skip
+		// the LOG-3 sniff/resolve prepend silently. Log it so the
+		// missing LOG-3 actions are diagnosable.
+		nlog.Core().Warn("prependLog3RouteActions: unexpected route rules type, LOG-3 actions not prepended", "type", fmt.Sprintf("%T", route["rules"]))
 	}
 }
 
@@ -203,9 +224,19 @@ func outboundConfigToSingbox(oc model.OutboundConfig) M {
 								host, portStr, err := net.SplitHostPort(ep)
 								if err == nil {
 									newPeer["address"] = host
-									port, _ := strconv.Atoi(portStr)
-									newPeer["port"] = port
+									// F-N-13-26: a non-numeric port used
+									// to be written as port=0 silently.
+									if port, perr := strconv.Atoi(portStr); perr == nil {
+										newPeer["port"] = port
+									} else {
+										nlog.Core().Warn("wireguard peer endpoint has non-numeric port, omitting port", "endpoint", ep)
+									}
 								} else {
+									// F-N-13-26: endpoint without a port
+									// used to become a portless peer
+									// silently; keep the address but
+									// surface the malformed endpoint.
+									nlog.Core().Warn("wireguard peer endpoint has no port, using address only", "endpoint", ep)
 									newPeer["address"] = ep
 								}
 							}
@@ -246,7 +277,10 @@ func outboundConfigToSingbox(oc model.OutboundConfig) M {
 	}
 
 	if oc.ProxyTag != "" {
-		m["proxy_tag"] = oc.ProxyTag
+		// F-N-13-27: "proxy_tag" is xray outbound vocabulary; the
+		// sing-box equivalent is "detour". The old key was silently
+		// ignored by sing-box, so chained proxying never took effect.
+		m["detour"] = oc.ProxyTag
 	}
 	return m
 }
@@ -367,6 +401,10 @@ func buildRoutes(panelRoutes []model.RouteRule, customRules []model.CustomRouteR
 				"192.0.0.0/24",
 				"192.168.0.0/16",
 				"198.18.0.0/15",
+				// F-N-13-24: 0.0.0.0/8 ("this network") can reach the
+				// local host on some stacks; it was missing from the
+				// SSRF block list.
+				"0.0.0.0/8",
 			},
 		},
 		M{
@@ -375,6 +413,8 @@ func buildRoutes(panelRoutes []model.RouteRule, customRules []model.CustomRouteR
 				"fc00::/7",
 				"fe80::/10",
 				"::1/128",
+				// F-N-13-24: ::/128 is the IPv6 unspecified address.
+				"::/128",
 			},
 		},
 	)
@@ -463,6 +503,13 @@ func compilePanelRouteRule(pr model.RouteRule) []M {
 	case "proxy":
 		if pr.ActionValue != "" {
 			outbound = pr.ActionValue
+		} else {
+			// F-N-13-21: a proxy action without a target used to fall
+			// through to outbound="block", silently compiling the
+			// panel's proxy intent into a block. Skip the rule and
+			// log it instead.
+			nlog.Core().Warn("panel route rule with proxy action has no target, skipping rule", "match", pr.Match)
+			return nil
 		}
 	}
 
@@ -701,9 +748,25 @@ func mergeCustomSingbox(cfg M, kcfg config.KernelConfig) {
 		cfg["dns"] = v
 	}
 
-	// experimental — custom replaces
+	// experimental — custom merges key-wise (F-N-13-28): a wholesale
+	// replace used to silently drop the cache_file block buildConfig
+	// had just auto-enabled for geo rule_set caching whenever the
+	// custom file carried any experimental section. Custom keys win
+	// per key; generated keys the custom file does not mention (notably
+	// cache_file) survive.
 	if v, ok := custom["experimental"]; ok {
-		cfg["experimental"] = v
+		if customExp, ok := v.(map[string]any); ok {
+			if existing, ok := cfg["experimental"].(M); ok {
+				for k, val := range customExp {
+					existing[k] = val
+				}
+				cfg["experimental"] = existing
+			} else {
+				cfg["experimental"] = v
+			}
+		} else {
+			cfg["experimental"] = v
+		}
 	}
 
 	// outbounds — append custom entries
@@ -740,6 +803,17 @@ func mergeCustomSingboxRoute(cfg M, customRoute map[string]any) {
 	}
 
 	// rules — custom rules prepended (so they match before panel rules)
+	//
+	// FROZEN (F-N-13-29, trust boundary — do not "fix" unilaterally):
+	// the custom sing-box config file is LOCAL OPERATOR input (same
+	// trust class as kcfg.CustomRoute, whose precedence over the
+	// private-range blocks is the deliberate operator escape hatch of
+	// FIX2-N1). Rules from this file therefore MAY precede the SSRF
+	// private blocks and MAY override route.final: the operator who
+	// can write this file already controls the node. Panel-issued
+	// routes are a different trust class and remain behind the blocks
+	// (see buildRoutes). Narrowing this precedence is a policy change
+	// for the operator contract, not a local code fix.
 	if v, ok := customRoute["rules"]; ok {
 		if existing, ok := route["rules"].([]M); ok {
 			route["rules"] = kernel.MergePrependList(existing, v)
@@ -926,7 +1000,14 @@ func buildVMess(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TL
 
 func buildVLESS(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
 	if nc.Decryption != "" && nc.Decryption != "none" {
-		nlog.Core().Warn("sing-box does not support VLESS encryption (decryption), use xray kernel for this feature")
+		// F-N-13-31: this used to log a warning and then serve the
+		// inbound WITHOUT the encryption the panel asked for — a
+		// silent security downgrade. Fail closed instead: refuse to
+		// build the inbound (buildInbound/buildConfig then emit no
+		// inbound, a loud, visible failure) rather than run plaintext
+		// under an encrypted configuration's name.
+		nlog.Core().Error("sing-box does not support VLESS encryption (decryption); refusing to build inbound unencrypted, use xray kernel for this feature", "decryption", nc.Decryption)
+		return nil
 	}
 
 	base["type"] = "vless"
@@ -953,7 +1034,9 @@ func buildVLESS(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TL
 			base["tls"] = tls
 		}
 	} else if nc.TLS == 2 {
-		base["tls"] = buildRealityConfig(nc)
+		if reality := buildRealityConfig(nc); reality != nil {
+			base["tls"] = reality
+		}
 	}
 
 	return base
@@ -981,7 +1064,9 @@ func buildTrojan(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.T
 			base["tls"] = tls
 		}
 	} else if nc.TLS == 2 {
-		base["tls"] = buildRealityConfig(nc)
+		if reality := buildRealityConfig(nc); reality != nil {
+			base["tls"] = reality
+		}
 	}
 
 	// If still no TLS/Reality but cert paths exist, enable TLS (panel may omit tls=1).
@@ -1249,10 +1334,16 @@ func buildTLSConfig(nc *model.NodeSpec, tc kernel.TLSCert) M {
 }
 
 func buildRealityConfig(nc *model.NodeSpec) M {
-	tls := M{"enabled": true}
 	if nc.TLSSettings == nil {
-		return tls
+		// F-N-13-33: TLS=2 (Reality) without TLS settings used to
+		// produce a bare {enabled:true} TLS object — neither Reality
+		// material nor certificates — and hand the broken config to
+		// sing-box. Return nil (callers omit the tls block) and log
+		// the misconfiguration at its source.
+		nlog.Core().Error("reality TLS requested but node has no TLS settings, omitting tls config")
+		return nil
 	}
+	tls := M{"enabled": true}
 
 	reality := M{"enabled": true}
 	var settings struct {
@@ -1365,6 +1456,16 @@ func applyProxyProtocol(base M, nc *model.NodeSpec) {
 	}
 }
 
+// hasTraversalSegment reports whether p contains a ".." path segment.
+func hasTraversalSegment(p string) bool {
+	for _, seg := range strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
 // extractECHInbound extracts ECH config for sing-box server (inbound).
 // sing-box InboundECHOptions needs: enabled, key (PEM array), key_path.
 func extractECHInbound(tlsSettings map[string]interface{}) M {
@@ -1387,8 +1488,21 @@ func extractECHInbound(tlsSettings map[string]interface{}) M {
 		hasSource = true
 	}
 	if keyPath, _ := echMap["key_path"].(string); keyPath != "" {
-		ech["key_path"] = keyPath
-		hasSource = true
+		// F-N-13-35: key_path is panel-supplied but read by sing-box
+		// from the NODE's filesystem. Reject path traversal (".."
+		// segments) so the panel cannot steer the read outside an
+		// intended location by walking the tree; a plain absolute or
+		// relative path without traversal is the operator's ECH key
+		// location. (Residual, logged for the record: an absolute
+		// path without ".." is still panel-chosen; confining it to a
+		// base directory needs the kernel config dir plumbed into
+		// this builder — cross-cutting change, not done here.)
+		if hasTraversalSegment(keyPath) {
+			nlog.Core().Warn("ECH key_path contains path traversal, ignoring key_path", "key_path", keyPath)
+		} else {
+			ech["key_path"] = keyPath
+			hasSource = true
+		}
 	}
 	if !hasSource {
 		nlog.Core().Warn("ECH enabled but no key or key_path provided")

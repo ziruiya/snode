@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+
+	"github.com/ziruiya/xboard-node/internal/nlog"
 )
 
 // canonicalGeneratedHash hashes the generated sing-box configuration
@@ -85,29 +87,40 @@ func shortHash(hash string) string {
 func canonicalizeConfigValue(v any) any {
 	data, err := json.Marshal(v)
 	if err != nil {
+		// F-N-13-17: failures used to return the raw value silently,
+		// letting un-normalized values into the hash (spurious
+		// "changed" verdicts / Reloads). The fallback is unchanged
+		// but is now logged.
+		nlog.Core().Warn("canonicalize config: marshal failed, hashing raw value", "error", err)
 		return v
 	}
 	var generic any
 	if err := json.Unmarshal(data, &generic); err != nil {
+		nlog.Core().Warn("canonicalize config: unmarshal failed, hashing raw value", "error", err)
 		return v
 	}
-	return canonicalizeGeneric(generic)
+	return canonicalizeGenericKeyed(generic, "")
 }
 
-func canonicalizeGeneric(v any) any {
+// canonicalizeGenericKeyed is canonicalizeGeneric with the parent map
+// key carried down. F-N-13-16: credential-list sorting used to apply
+// to ANY array whose elements all carry uuid/password, including
+// arrays whose order is semantic (e.g. a settings list). Only arrays
+// stored under a "users" key — the inbound user lists — are sorted.
+func canonicalizeGenericKeyed(v any, key string) any {
 	switch t := v.(type) {
 	case map[string]any:
 		out := make(map[string]any, len(t))
 		for k, val := range t {
-			out[k] = canonicalizeGeneric(val)
+			out[k] = canonicalizeGenericKeyed(val, k)
 		}
 		return out
 	case []any:
 		out := make([]any, len(t))
 		for i, val := range t {
-			out[i] = canonicalizeGeneric(val)
+			out[i] = canonicalizeGenericKeyed(val, "")
 		}
-		if isCredentialList(out) {
+		if key == "users" && isCredentialList(out) {
 			sort.SliceStable(out, func(i, j int) bool {
 				return configValueSortKey(out[i]) < configValueSortKey(out[j])
 			})

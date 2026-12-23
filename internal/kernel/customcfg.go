@@ -3,12 +3,17 @@ package kernel
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
 	"github.com/ziruiya/xboard-node/internal/nlog"
 	"gopkg.in/yaml.v3"
 )
+
+// maxCustomConfigSize bounds LoadCustomConfig reads (F-N-13-05).
+// Real custom configs are a few KiB; 16 MiB is generous headroom.
+const maxCustomConfigSize = 16 << 20
 
 // LoadCustomConfig reads a custom config file (JSON or YAML) and returns it
 // as a generic map. Returns nil if path is empty or file does not exist.
@@ -17,13 +22,23 @@ func LoadCustomConfig(path string) (map[string]any, error) {
 		return nil, nil
 	}
 
-	data, err := os.ReadFile(path)
+	// F-N-13-05: cap the read — an unbounded os.ReadFile of an
+	// abnormally large custom config could exhaust node memory.
+	f, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			nlog.Core().Warn("custom config file not found, skipping", "path", path)
 			return nil, nil
 		}
 		return nil, fmt.Errorf("read custom config %s: %w", path, err)
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxCustomConfigSize+1))
+	if err != nil {
+		return nil, fmt.Errorf("read custom config %s: %w", path, err)
+	}
+	if int64(len(data)) > maxCustomConfigSize {
+		return nil, fmt.Errorf("custom config %s exceeds %d bytes", path, maxCustomConfigSize)
 	}
 
 	if len(data) == 0 {
@@ -73,10 +88,19 @@ func toSliceOfMaps(v any) ([]map[string]any, bool) {
 	switch items := v.(type) {
 	case []any:
 		result := make([]map[string]any, 0, len(items))
+		dropped := 0
 		for _, item := range items {
 			if m, ok := toMap(item); ok {
 				result = append(result, m)
+			} else {
+				dropped++
 			}
+		}
+		// F-N-13-06: non-map elements used to vanish silently (and a
+		// fully non-map list made the whole merge a silent no-op).
+		// Surface the loss; the merge result itself is unchanged.
+		if dropped > 0 {
+			nlog.Core().Warn("custom config list merge dropped non-map elements", "dropped", dropped, "kept", len(result))
 		}
 		return result, len(result) > 0
 	case []map[string]any:
@@ -93,7 +117,15 @@ func toMap(v any) (map[string]any, bool) {
 	case map[any]any:
 		result := make(map[string]any, len(m))
 		for k, val := range m {
-			result[fmt.Sprint(k)] = val
+			key := fmt.Sprint(k)
+			// F-N-13-07: distinct source keys (e.g. int 1 and string
+			// "1") stringify to the same key and used to overwrite
+			// each other silently. Last still wins, but the collision
+			// is now detected and logged.
+			if _, exists := result[key]; exists {
+				nlog.Core().Warn("custom config key collision after stringification", "key", key)
+			}
+			result[key] = val
 		}
 		return result, true
 	default:

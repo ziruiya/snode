@@ -9,6 +9,7 @@
 package jitter
 
 import (
+	"math"
 	"math/rand"
 	"sync"
 	"time"
@@ -38,9 +39,16 @@ func RandomizedCap(max time.Duration) time.Duration {
 	if max <= 0 {
 		return max
 	}
-	lo := max * 3 / 4
-	span := max/2 + 1
-	return lo + time.Duration(rand.Int63n(int64(span)))
+	// F-N-13-02: max*3 overflows for max near the Duration ceiling.
+	// lo = max - max/4 is the same 0.75*max without the overflowing
+	// multiply, and the span is clamped so lo+span never exceeds
+	// math.MaxInt64 (the ideal 1.25*max is unrepresentable there).
+	lo := max - max/4
+	span := max / 2
+	if span > math.MaxInt64-lo {
+		span = math.MaxInt64 - lo
+	}
+	return lo + time.Duration(rand.Int63n(int64(span+1)))
 }
 
 // BackoffDelay returns a full-jitter wait uniform in (0, cap] where
@@ -99,7 +107,17 @@ type Ticker struct {
 	once    sync.Once
 }
 
+// minTickerInterval substitutes for a non-positive NewTicker interval
+// (F-N-13-03): Periodic passes non-positive values through unchanged,
+// so time.NewTimer fired immediately and the run loop busy-spun at
+// full CPU. A non-positive interval is a caller/config error; clamp
+// to a sane cadence instead of spinning.
+const minTickerInterval = time.Second
+
 func NewTicker(d time.Duration) *Ticker {
+	if d <= 0 {
+		d = minTickerInterval
+	}
 	ch := make(chan time.Time, 1)
 	t := &Ticker{C: ch, ch: ch, stop: make(chan struct{}), stopped: make(chan struct{})}
 	go t.run(d)
