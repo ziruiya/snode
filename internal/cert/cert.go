@@ -374,9 +374,22 @@ func (m *Manager) Start(ctx context.Context) error {
 	}
 }
 
-// Stop is a no-op: certmagic's background goroutine is cancelled via the
-// context passed to ManageAsync.
-func (m *Manager) Stop() {}
+// Stop cancels the ACME background work started by Start (certmagic's
+// ManageAsync renewal goroutine runs under the derived context stored
+// in acmeCancel). Previously Stop was a no-op, so a caller that only
+// called Stop — without cancelling the context it had passed to
+// Start — leaked the renewal goroutine for the life of the process
+// (F-N-03-20). The loaded certificate material is left in place;
+// Stop is idempotent.
+func (m *Manager) Stop() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.acmeCancel != nil {
+		m.acmeCancel()
+		m.acmeCancel = nil
+	}
+	m.acmeStarted = false
+}
 
 // ─── Mode: file ────────────────────────────────────────────────────────────
 
@@ -639,7 +652,7 @@ func (m *Manager) buildACMEIssuer(dnsSolver *certmagic.DNS01Solver) certmagic.AC
 const persistedCertRenewalWindow = 30 * 24 * time.Hour
 
 // validatePersistedCertLifetime parses the leaf certificate in certPEM and
-// reports an error when it is expired or expires within
+// reports an error when it is not yet valid, expired, or expires within
 // persistedCertRenewalWindow of now. Any parse failure is also an error:
 // callers must fail safe and regenerate rather than load material whose
 // lifetime cannot be established.
@@ -651,6 +664,14 @@ func validatePersistedCertLifetime(certPEM []byte, now time.Time) error {
 	leaf, err := x509.ParseCertificate(block.Bytes)
 	if err != nil {
 		return fmt.Errorf("parse persisted certificate: %w", err)
+	}
+	// F-N-03-21: a certificate whose validity has not begun yet is
+	// just as unusable as an expired one — without this check a
+	// not-yet-valid persisted cert was loaded as serving material
+	// and every TLS handshake with it failed until NotBefore.
+	if now.Before(leaf.NotBefore) {
+		return fmt.Errorf("certificate is not valid before %s (now %s)",
+			leaf.NotBefore.Format(time.RFC3339), now.Format(time.RFC3339))
 	}
 	if remaining := leaf.NotAfter.Sub(now); remaining <= persistedCertRenewalWindow {
 		return fmt.Errorf("certificate expires at %s (remaining %s within renewal window %s)",

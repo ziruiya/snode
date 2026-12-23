@@ -70,6 +70,43 @@ func main() {
 	runWithReload(instances, *configPath)
 }
 
+// generationReadiness tracks per-unit initialisation of one service
+// generation and flips the shared health flag only once every unit has
+// signalled ready (F-N-03-09).
+type generationReadiness struct {
+	mu      sync.Mutex
+	pending int
+	target  *atomic.Bool
+}
+
+func newGenerationReadiness(target *atomic.Bool, units int) *generationReadiness {
+	g := &generationReadiness{pending: units, target: target}
+	if units <= 0 {
+		// Nothing to wait for: the generation is trivially ready.
+		target.Store(true)
+	} else {
+		// Clear any readiness left over from a previous generation so
+		// probes cannot pass against this generation's still-starting
+		// services on a stale flag.
+		target.Store(false)
+	}
+	return g
+}
+
+// ready records one unit's completed initialisation. Extra calls are
+// ignored so a unit signalling twice cannot mask a missing one.
+func (g *generationReadiness) ready() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.pending <= 0 {
+		return
+	}
+	g.pending--
+	if g.pending == 0 {
+		g.target.Store(true)
+	}
+}
+
 // runWithReload restarts all node services when the config file changes.
 func runWithReload(instances []*config.Config, configPath string) {
 	var healthSrv *http.Server
@@ -204,6 +241,24 @@ func runWithReload(instances []*config.Config, configPath string) {
 		}
 		errCh := make(chan error, errCap)
 		doneCh := make(chan struct{})
+
+		// F-N-03-09: /healthz may report ready only once every service
+		// unit of this generation has actually completed its
+		// initialisation (node services via RunWithReady, machine
+		// instances via the orchestrator ready hook). Previously
+		// healthReady was stored unconditionally right after the
+		// goroutines were launched, so readiness probes passed against
+		// services that were still starting — or had already failed.
+		readyUnits := 0
+		for _, instance := range instances {
+			if instance.IsMachineMode() {
+				readyUnits++
+			} else {
+				readyUnits += len(instance.ExpandNodes())
+			}
+		}
+		genReady := newGenerationReadiness(&healthReady, readyUnits)
+
 		var wg sync.WaitGroup
 		for _, instanceCfg := range instances {
 			instanceCfg := instanceCfg
@@ -212,7 +267,7 @@ func runWithReload(instances []*config.Config, configPath string) {
 				defer wg.Done()
 				if instanceCfg.IsMachineMode() {
 					nlog.Core().Info("starting machine instance", "instance", instanceCfg.InstanceID, "machine_id", instanceCfg.Machine.MachineID, "panel_url", instanceCfg.Panel.URL)
-					if err := machines[instanceCfg].RunWithGeneration(ctx, managers[instanceCfg]); err != nil {
+					if err := machines[instanceCfg].RunWithGenerationReady(ctx, managers[instanceCfg], genReady.ready); err != nil {
 						nlog.Core().Error("machine instance exited with error", "instance", instanceCfg.InstanceID, "error", err)
 						errCh <- err
 						cancel()
@@ -239,7 +294,7 @@ func runWithReload(instances []*config.Config, configPath string) {
 							}
 						}
 						svc := service.New(nodeCfg)
-						if err := svc.Run(ctx); err != nil {
+						if err := svc.RunWithReady(ctx, genReady.ready); err != nil {
 							nlog.Core().Error("node service exited with error", "instance", nodeCfg.InstanceID, "node_id", nodeCfg.Panel.NodeID, "error", err)
 							errCh <- err
 							cancel()
@@ -250,7 +305,6 @@ func runWithReload(instances []*config.Config, configPath string) {
 			}()
 		}
 		go func() { wg.Wait(); close(doneCh) }()
-		healthReady.Store(true)
 
 		var newInstances []*config.Config
 		select {

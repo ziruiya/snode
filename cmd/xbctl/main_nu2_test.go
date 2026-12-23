@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -329,12 +330,23 @@ func captureStdout(t *testing.T, fn func()) string {
 		t.Fatal(err)
 	}
 	os.Stdout = w
+	// F-N-03-02: restore os.Stdout even when fn panics (previously the
+	// restore sat after fn() on the happy path only, so a panic left
+	// the whole test process writing into a dead pipe), and drain the
+	// pipe concurrently until EOF — the previous single Read of at
+	// most 4096 bytes silently truncated longer output and could make
+	// assertions pass or fail on a prefix of what was printed.
+	defer func() { os.Stdout = old }()
+	done := make(chan string, 1)
+	go func() {
+		out, _ := io.ReadAll(r)
+		done <- string(out)
+	}()
 	fn()
 	_ = w.Close()
-	os.Stdout = old
-	buf := make([]byte, 4096)
-	n, _ := r.Read(buf)
-	return string(buf[:n])
+	out := <-done
+	_ = r.Close()
+	return out
 }
 
 func TestNU2RunConfigHealthPort(t *testing.T) {

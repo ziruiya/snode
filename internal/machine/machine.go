@@ -141,6 +141,18 @@ func (o *Orchestrator) AcquireGeneration() (*relay.Manager, func(), error) {
 
 // RunWithGeneration runs under a generation lease already held by the caller.
 func (o *Orchestrator) RunWithGeneration(ctx context.Context, relayMgr *relay.Manager) error {
+	return o.RunWithGenerationReady(ctx, relayMgr, nil)
+}
+
+// RunWithGenerationReady is RunWithGeneration with a readiness hook:
+// ready, when non-nil, is invoked once the machine's initial node
+// discovery has succeeded and its initial node services and the WS
+// mux have been launched (each node service completes its own
+// initialisation inside service.RunWithReady). It is never invoked
+// when discovery fails. The node agent uses it to gate /healthz
+// readiness on actual initialisation instead of goroutine launch
+// (F-N-03-09).
+func (o *Orchestrator) RunWithGenerationReady(ctx context.Context, relayMgr *relay.Manager, ready func()) error {
 	nodesResp, err := o.client.GetMachineNodes()
 	if err != nil {
 		return fmt.Errorf("initial node discovery: %w", err)
@@ -222,6 +234,10 @@ func (o *Orchestrator) RunWithGeneration(ctx context.Context, relayMgr *relay.Ma
 
 	// Initial mailboxes must exist before the panel sends the WS baseline.
 	o.startWS(ctx)
+
+	if ready != nil {
+		ready()
+	}
 
 	discoveryTicker := time.NewTicker(o.pullInterval)
 	statusTicker := time.NewTicker(o.pushInterval)

@@ -99,6 +99,12 @@ func TestDownloadVerifiedFileMissingEntryRejected(t *testing.T) {
 	if err := downloadVerifiedFile(srv.URL+"/releases/latest/download/"+artifact, artifact, "latest", dest); err == nil {
 		t.Fatal("download with no manifest entry for the artifact was accepted")
 	}
+	// F-N-03-04: like the bad-checksum and missing-manifest cases
+	// above, a rejected download must not leave the unverified file
+	// behind on disk.
+	if _, statErr := os.Stat(dest); !os.IsNotExist(statErr) {
+		t.Fatalf("unverified file left behind: %v", statErr)
+	}
 }
 
 func TestParseSHA256SUMS(t *testing.T) {

@@ -33,7 +33,7 @@ func TestGenerationLeaseProcess(t *testing.T) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	t.Cleanup(cancel)
 	echo, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -47,13 +47,28 @@ func TestGenerationLeaseProcess(t *testing.T) {
 			_, _ = io.Copy(conn, conn)
 		}
 	}()
-	portProbe, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	// F-N-03-14: the probe listener is closed before the agent
+	// process binds the port itself, so another process can win the
+	// race for the port in between (TOCTOU) and the agent then never
+	// becomes ready. The port therefore lives in an atomic (the mock
+	// panel serves the current value on every /config request), the
+	// startup below re-probes a fresh port and retries when the
+	// agent does not become ready, and the takeover start re-probes
+	// as well — a stolen port now costs one retry, not a flaky
+	// failure.
+	var port atomic.Int64
+	proxyAddr := ""
+	probePort := func() {
+		t.Helper()
+		portProbe, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		proxyAddr = portProbe.Addr().String()
+		port.Store(int64(portProbe.Addr().(*net.TCPAddr).Port))
+		portProbe.Close()
 	}
-	proxyAddr := portProbe.Addr().String()
-	port := portProbe.Addr().(*net.TCPAddr).Port
-	portProbe.Close()
+	probePort()
 
 	type frame struct {
 		Event string          `json:"event"`
@@ -101,7 +116,7 @@ func TestGenerationLeaseProcess(t *testing.T) {
 		// private-range block, so this mock panel must not rely on
 		// them to reach the loopback echo target; the allow rule is
 		// provided as a LOCAL kernel custom_route in agent.yaml below.
-		fmt.Fprintf(w, `{"protocol":"http","listen_ip":"127.0.0.1","server_port":%d,"state_revision":7}`, port)
+		fmt.Fprintf(w, `{"protocol":"http","listen_ip":"127.0.0.1","server_port":%d,"state_revision":7}`, port.Load())
 	})
 	mux.HandleFunc("/api/v2/server/user", func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprint(w, `{"state_revision":8,"users":[{"id":17,"uuid":"test-user"}]}`)
@@ -155,19 +170,30 @@ func TestGenerationLeaseProcess(t *testing.T) {
 			return nil
 		}
 	}
-	stop := start()
-	firstWS := waitConnection()
-
+	// Start the agent. If the probed port was stolen between probe
+	// and bind (F-N-03-14), the proxy never becomes ready: stop the
+	// attempt, probe a fresh port and retry instead of failing.
+	var stop func()
 	var proxy net.Conn
-	for ctx.Err() == nil {
-		proxy, err = net.DialTimeout("tcp4", proxyAddr, 100*time.Millisecond)
+	for attempt := 1; ; attempt++ {
+		stopAttempt := start()
+		deadline := time.Now().Add(6 * time.Second)
+		for time.Now().Before(deadline) && ctx.Err() == nil {
+			proxy, err = net.DialTimeout("tcp4", proxyAddr, 100*time.Millisecond)
+			if err == nil {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
 		if err == nil {
+			stop = stopAttempt
 			break
 		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if err != nil {
-		t.Fatalf("proxy never became ready: %v", err)
+		stopAttempt()
+		if attempt == 3 {
+			t.Fatalf("proxy never became ready after %d attempts: %v", attempt, err)
+		}
+		probePort()
 	}
 	defer proxy.Close()
 	_ = proxy.SetDeadline(time.Now().Add(20 * time.Second))
@@ -208,8 +234,35 @@ func TestGenerationLeaseProcess(t *testing.T) {
 			}
 		}
 	}
+	// The live session id is learned from the report stream itself:
+	// with a burnt retry attempt (F-N-03-14) the successful attempt's
+	// session is not necessarily number 1.
+	waitDeviceAny := func() (int64, string) {
+		t.Helper()
+		for {
+			select {
+			case report := <-reports:
+				if report.data == want {
+					return report.session, report.data
+				}
+			case <-ctx.Done():
+				t.Fatal("panel never received the live device")
+				return 0, ""
+			}
+		}
+	}
 	assertProxy("before")
-	before := waitDevice(1, false)
+	firstSession, before := waitDeviceAny()
+	// Connections are queued in session order, so the
+	// firstSession-th queued connection is the live agent's current
+	// one; any earlier ones belong to burnt attempts.
+	var firstWS *websocket.Conn
+	for n := int64(0); n < firstSession; n++ {
+		firstWS = waitConnection()
+	}
+	// Close counters are asserted relative to this point, so a burnt
+	// retry attempt cannot skew them.
+	closedAtStart := closed.Load()
 	requestCount := requests.Load()
 	loserCtx, stopLoser := context.WithTimeout(ctx, 3*time.Second)
 	defer stopLoser()
@@ -219,21 +272,24 @@ func TestGenerationLeaseProcess(t *testing.T) {
 		strings.Count(string(output), "relay cannot acquire traffic state") != 1 {
 		t.Fatalf("duplicate startup = %v, output %s", err, output)
 	}
-	if requests.Load() != requestCount || sessions.Load() != 1 || closed.Load() != 0 {
+	if requests.Load() != requestCount || sessions.Load() != firstSession || closed.Load() != closedAtStart {
 		t.Fatal("duplicate startup contacted the panel or disturbed the first WS connection")
 	}
 	assertProxy("after")
 	firstWS.Close()
 	waitConnection()
-	if after := waitDevice(2, true); after != before {
+	if after := waitDevice(firstSession+1, true); after != before {
 		t.Fatalf("device table changed from %s to %s", before, after)
 	}
 	assertProxy("reconnected")
 	stop()
+	// The released port can be grabbed before the takeover process
+	// binds it (F-N-03-14): probe a fresh one for this start too.
+	probePort()
 	stopNext := start()
 	waitConnection()
-	if sessions.Load() != 3 {
-		t.Fatalf("takeover opened %d total sessions, want 3", sessions.Load())
+	if sessions.Load() != firstSession+2 {
+		t.Fatalf("takeover opened %d total sessions, want %d", sessions.Load(), firstSession+2)
 	}
 	stopNext()
 }
