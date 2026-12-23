@@ -59,10 +59,26 @@ func TestTrackedConn_GovernanceLifecycleOnExistingConnection(t *testing.T) {
 	}
 	// First burst is instant; the next 102400 bytes take ~1s.
 	countFn(102400)
-	start := time.Now()
-	countFn(102400)
-	if elapsed := time.Since(start); elapsed < 700*time.Millisecond {
-		t.Errorf("existing connection not throttled after activation: 102400 bytes paced in %v", elapsed)
+	// F-N-15-06: do not judge throttling by a post-hoc wall-clock
+	// elapsed threshold (scheduler noise moves the measurement, not
+	// the pacing). Judge by non-completion instead: the paced count
+	// must still be in flight 500ms after it starts — load can only
+	// delay completion further, never accelerate token accrual —
+	// and must then complete within a generous bound.
+	paced := make(chan struct{})
+	go func() {
+		defer close(paced)
+		countFn(102400)
+	}()
+	select {
+	case <-paced:
+		t.Error("existing connection not throttled after activation: 102400 bytes paced instantly")
+	case <-time.After(500 * time.Millisecond):
+	}
+	select {
+	case <-paced:
+	case <-time.After(15 * time.Second):
+		t.Fatal("throttled count of 102400 bytes did not complete within 15s")
 	}
 	if counted.Load() != 4096+204800 {
 		t.Errorf("counted = %d, want %d (counting must stay complete)", counted.Load(), 4096+204800)
@@ -80,10 +96,20 @@ func TestTrackedConn_GovernanceLifecycleOnExistingConnection(t *testing.T) {
 	if lim := conn.currentLimiter(); lim != nil {
 		t.Errorf("fully released: currentLimiter = %v, want nil", lim)
 	}
-	start = time.Now()
-	countFn(1 << 20)
-	if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
-		t.Errorf("released connection still throttled: 1MiB count took %v", elapsed)
+	// F-N-15-07: an upper wall-clock bound (300ms) false-reds under
+	// load, where counting itself slows down. The released path is
+	// an unpaced counter add: require completion within 5s, which a
+	// connection still throttled at the governed 102400 B/s (1MiB
+	// would take ~10s) cannot meet, while ordinary load can.
+	released := make(chan struct{})
+	go func() {
+		defer close(released)
+		countFn(1 << 20)
+	}()
+	select {
+	case <-released:
+	case <-time.After(5 * time.Second):
+		t.Error("released connection still throttled: 1MiB count did not complete within 5s")
 	}
 }
 
@@ -96,6 +122,21 @@ func TestWaitForTokens_OverBurstRequestIsChunked(t *testing.T) {
 	done := make(chan error, 1)
 	start := time.Now()
 	go func() { done <- waitForTokens(context.Background(), lim, 60000) }()
+	// 60000 tokens at 20000/s with a 20000-token burst: the first
+	// chunk is instant, the remaining 40000 tokens need ~2s of
+	// accrual — completion far earlier would mean the limiter was
+	// bypassed, far later (or never) means it deadlocked.
+	// F-N-15-08: judge the lower bound by non-completion at 1500ms
+	// (load can only delay accrual, never accelerate it), not by a
+	// post-hoc elapsed measurement.
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("waitForTokens(60000 @ burst 20000): %v", err)
+		}
+		t.Errorf("over-burst request completed in %v — limiter bypassed", time.Since(start))
+	case <-time.After(1500 * time.Millisecond):
+	}
 	select {
 	case err := <-done:
 		if err != nil {
@@ -103,13 +144,6 @@ func TestWaitForTokens_OverBurstRequestIsChunked(t *testing.T) {
 		}
 	case <-time.After(15 * time.Second):
 		t.Fatal("waitForTokens hung on an over-burst request (P0-04 regression)")
-	}
-	// 60000 tokens at 20000/s with a 20000-token burst: the first
-	// chunk is instant, the remaining 40000 tokens need ~2s of
-	// accrual — completion far earlier would mean the limiter was
-	// bypassed, far later (or never) means it deadlocked.
-	if elapsed := time.Since(start); elapsed < 1500*time.Millisecond {
-		t.Errorf("over-burst request completed in %v — limiter bypassed", elapsed)
 	}
 }
 
@@ -226,12 +260,18 @@ func TestWaitForTokens_ContextCancel(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
-	start := time.Now()
-	err := waitForTokens(ctx, lim, 60000)
-	if err == nil {
-		t.Fatal("expected context error, got nil")
-	}
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Errorf("cancellation took %v, want prompt return", elapsed)
+	// F-N-15-10: the 1s wall-clock upper bound false-reds under load
+	// (the goroutine may not even be scheduled within 1s). Promptness
+	// is structural — WaitN wakes on ctx.Done — so require return
+	// within a generous 10s and keep the error assertion exact.
+	done := make(chan error, 1)
+	go func() { done <- waitForTokens(ctx, lim, 60000) }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected context error, got nil")
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("cancellation did not return within 10s, want prompt return on ctx.Done")
 	}
 }

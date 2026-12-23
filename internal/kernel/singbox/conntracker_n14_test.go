@@ -59,7 +59,7 @@ func TestRateLimitedReadCloserWithLimiterTruncatesToBurst(t *testing.T) {
 func TestRoutedConnectionRejectsUnauthorizedUUID(t *testing.T) {
 	for _, uuid := range []string{"", "ghost-uuid"} {
 		t.Run(fmt.Sprintf("uuid=%q", uuid), func(t *testing.T) {
-			tracker := NewConnTracker(0)
+			tracker := NewConnTracker()
 			tracker.SetUserMap(map[string]int{"uuid-1": 1})
 
 			raw := &testConn{}
@@ -81,7 +81,7 @@ func TestRoutedConnectionRejectsUnauthorizedUUID(t *testing.T) {
 func TestRoutedPacketConnectionRejectsUnauthorizedUUID(t *testing.T) {
 	for _, uuid := range []string{"", "ghost-uuid"} {
 		t.Run(fmt.Sprintf("uuid=%q", uuid), func(t *testing.T) {
-			tracker := NewConnTracker(0)
+			tracker := NewConnTracker()
 			tracker.SetUserMap(map[string]int{"uuid-1": 1})
 
 			pipeConn, peer := net.Pipe()
@@ -110,7 +110,7 @@ func TestRoutedPacketConnectionRejectsUnauthorizedUUID(t *testing.T) {
 // rejected — the gate decision and the IP reservation are one atomic
 // step, so no candidate can slip through on a stale snapshot.
 func TestDeviceGateConcurrentOverflowRejected(t *testing.T) {
-	tracker := NewConnTracker(0)
+	tracker := NewConnTracker()
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
 	tracker.SetDeviceLimitFunc(func(string) (int, bool) { return 2, true })
 
@@ -193,7 +193,7 @@ func TestDeviceGateConcurrentOverflowRejected(t *testing.T) {
 // first admission is between gate evaluation and reservation — is
 // pinned deterministically by TestDeviceGateAdmissionAtomicityProbe.
 func TestDeviceGateConcurrentAdmissionStaysBounded(t *testing.T) {
-	tracker := NewConnTracker(0)
+	tracker := NewConnTracker()
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
 	tracker.SetDeviceLimitFunc(func(string) (int, bool) { return 2, true })
 
@@ -279,7 +279,7 @@ func TestDeviceGateConcurrentAdmissionStaysBounded(t *testing.T) {
 // invocation is impossible before the release, and under non-atomic
 // admission it happens immediately.
 func TestDeviceGateAdmissionAtomicityProbe(t *testing.T) {
-	tracker := NewConnTracker(0)
+	tracker := NewConnTracker()
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
 
 	entered := make(chan struct{}, 2)
@@ -337,7 +337,7 @@ func TestDeviceGateAdmissionAtomicityProbe(t *testing.T) {
 // every concurrent admission is registered exactly once and drains
 // back to zero on close — no lost or double reservations.
 func TestDeviceGateConcurrentAccountingIntegrity(t *testing.T) {
-	tracker := NewConnTracker(0)
+	tracker := NewConnTracker()
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
 	tracker.SetDeviceLimitFunc(func(string) (int, bool) { return 1000, true })
 

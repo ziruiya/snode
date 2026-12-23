@@ -22,16 +22,27 @@ import (
 	"github.com/ziruiya/xboard-node/internal/model"
 )
 
+// listenOrSkip is the single listen-failure policy for this file
+// (F-N-15-17): permission errors (EPERM/EACCES in restricted
+// sandboxes) skip — visibly, via t.Skipf — and every other error
+// is fatal. Previously only the tcp4 echo listen skipped while
+// the tcp6 reservation listen fataled on the same condition.
+func listenOrSkip(t *testing.T, network, address string) net.Listener {
+	t.Helper()
+	listener, err := net.Listen(network, address)
+	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
+		t.Skipf("loopback socket unavailable (%s %s): %v", network, address, err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return listener
+}
+
 func TestEmptyAuthInbound(t *testing.T) {
 	for _, protocol := range []string{"socks", "http"} {
 		t.Run(protocol, func(t *testing.T) {
-			echo, err := net.Listen("tcp4", "127.0.0.1:0")
-			if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
-				t.Skipf("loopback socket unavailable: %v", err)
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
+			echo := listenOrSkip(t, "tcp4", "127.0.0.1:0")
 			defer echo.Close()
 			go func() {
 				for {
@@ -46,17 +57,7 @@ func TestEmptyAuthInbound(t *testing.T) {
 				}
 			}()
 
-			reserved, err := net.Listen("tcp6", "[::]:0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			port := reserved.Addr().(*net.TCPAddr).Port
-			reserved.Close()
-			address := fmt.Sprintf("127.0.0.1:%d", port)
-			spec := model.NodeSpec{
-				Protocol:   protocol,
-				ServerPort: port,
-			}
+			spec := model.NodeSpec{Protocol: protocol}
 			// FIX2-N1: only LOCAL config routes may precede the
 			// private-IP block, so the echo allow rule lives in the
 			// local kernel config, not in the panel-issued spec.
@@ -66,10 +67,31 @@ func TestEmptyAuthInbound(t *testing.T) {
 			}
 			users := []model.UserSpec{{ID: 1, UUID: "local-test-user"}}
 			username := users[0].UUID
-			s := New(config.KernelConfig{LogLevel: "warn", CustomRoute: localAllow})
-			s.platform = batch5Platform{}
-			if err := s.Start(&spec, nil, kernel.TLSCert{}); err != nil {
-				t.Fatal(err)
+			// F-N-15-16: reserving a port and releasing it before
+			// sing-box rebinds leaves a TOCTOU window in which
+			// another process can claim the port and fail the
+			// bind. Retry the reserve+start cycle on a fresh port
+			// instead of failing the test for a lost race.
+			var s *SingBox
+			var address string
+			for attempt := 0; attempt < 8; attempt++ {
+				reserved := listenOrSkip(t, "tcp6", "[::]:0")
+				port := reserved.Addr().(*net.TCPAddr).Port
+				reserved.Close()
+				spec.ServerPort = port
+				address = fmt.Sprintf("127.0.0.1:%d", port)
+				s = New(config.KernelConfig{LogLevel: "warn", CustomRoute: localAllow})
+				s.platform = batch5Platform{}
+				if err := s.Start(&spec, nil, kernel.TLSCert{}); err == nil {
+					break
+				} else {
+					t.Logf("start attempt %d on reserved port %d failed: %v (retrying on a fresh port)", attempt, port, err)
+					s.Stop()
+					s = nil
+				}
+			}
+			if s == nil {
+				t.Fatal("sing-box did not start on any reserved port after 8 attempts")
 			}
 			defer s.Stop()
 			instance := s.box
@@ -79,14 +101,35 @@ func TestEmptyAuthInbound(t *testing.T) {
 			}
 			assertClosed := func(t *testing.T, state string) {
 				t.Helper()
-				for _, credentials := range [][2]string{{"", ""}, {username, "wrong"}, {username, username}} {
-					conn, err := connect(credentials[0], credentials[1])
-					if conn != nil {
-						conn.Close()
+				// F-N-15-18: a single dial racing the listener
+				// close (notably via the Reload clear path) can
+				// observe a timeout or a not-yet-closed listener.
+				// Poll until every credential set is refused or
+				// the 3s budget expires, then fail with the last
+				// observed error.
+				deadline := time.Now().Add(3 * time.Second)
+				for {
+					var lastErr error
+					var lastCredentials [2]string
+					allRefused := true
+					for _, credentials := range [][2]string{{"", ""}, {username, "wrong"}, {username, username}} {
+						conn, err := connect(credentials[0], credentials[1])
+						if conn != nil {
+							conn.Close()
+						}
+						if !errors.Is(err, syscall.ECONNREFUSED) {
+							allRefused = false
+							lastErr = err
+							lastCredentials = credentials
+						}
 					}
-					if !errors.Is(err, syscall.ECONNREFUSED) {
-						t.Fatalf("%s: expected closed listener for credentials %q, got %v", state, credentials, err)
+					if allRefused {
+						return
 					}
+					if time.Now().After(deadline) {
+						t.Fatalf("%s: expected closed listener for credentials %q, got %v", state, lastCredentials, lastErr)
+					}
+					time.Sleep(50 * time.Millisecond)
 				}
 			}
 			assertAuthenticated := func(t *testing.T) net.Conn {
@@ -160,6 +203,14 @@ func TestEmptyAuthInbound(t *testing.T) {
 	}
 }
 
+// basicAuthValue encodes HTTP Basic credentials. F-N-15-19: the
+// standard base64 alphabet is required — the URL-safe alphabet
+// silently emits a different header for credential bytes that
+// encode to '+' or '/'.
+func basicAuthValue(username, password string) string {
+	return base64.StdEncoding.EncodeToString([]byte(username + ":" + password))
+}
+
 func connectAuthTestProxy(protocol, address, target, username, password string) (net.Conn, error) {
 	conn, err := net.DialTimeout("tcp", address, 2*time.Second)
 	if err != nil {
@@ -175,7 +226,7 @@ func connectAuthTestProxy(protocol, address, target, username, password string) 
 	} else {
 		request := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n", target, target)
 		if username != "" {
-			request += "Proxy-Authorization: Basic " + base64.URLEncoding.EncodeToString([]byte(username+":"+password)) + "\r\n"
+			request += "Proxy-Authorization: Basic " + basicAuthValue(username, password) + "\r\n"
 		}
 		if _, err = io.WriteString(conn, request+"\r\n"); err == nil {
 			var response *http.Response

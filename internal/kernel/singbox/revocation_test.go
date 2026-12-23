@@ -20,10 +20,20 @@ func TestBatch1ARevokedUUIDClosesEstablishedTCPAndUDP(t *testing.T) {
 	tcp, tcpPeer := net.Pipe()
 	udp, udpPeer := net.Pipe()
 	keep, keepPeer := net.Pipe()
-	for _, conn := range []net.Conn{tcp, tcpPeer, udp, udpPeer, keep, keepPeer} {
+	all := []net.Conn{tcp, tcpPeer, udp, udpPeer, keep, keepPeer}
+	for _, conn := range all {
 		t.Cleanup(func() { conn.Close() })
-		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
 	}
+	// F-N-15-24: one shared 3s absolute deadline for the whole
+	// test made every later phase inherit whatever scheduling
+	// delay earlier phases consumed. Each phase gets a fresh 3s
+	// window instead.
+	refreshDeadlines := func() {
+		for _, conn := range all {
+			_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		}
+	}
+	refreshDeadlines()
 	revoked := testInboundContext("revoked", "1.1.1.1")
 	tcpFlow := tracker.RoutedConnection(ctx, tcp, revoked, nil, nil)
 	udpFlow := tracker.RoutedPacketConnection(ctx, bufio.NewUnbindPacketConnWithAddr(udp, singM.ParseSocksaddr("9.9.9.9:53")), revoked, nil, nil)
@@ -47,6 +57,7 @@ func TestBatch1ARevokedUUIDClosesEstablishedTCPAndUDP(t *testing.T) {
 		return err
 	}, udpPeer)
 
+	refreshDeadlines()
 	tracker.SetUserMap(map[string]int{"retained": 2})
 	for _, peer := range []net.Conn{tcpPeer, udpPeer} {
 		var b [1]byte
@@ -54,7 +65,9 @@ func TestBatch1ARevokedUUIDClosesEstablishedTCPAndUDP(t *testing.T) {
 			t.Fatalf("revoked transport still alive: read %d, err %v", n, err)
 		}
 	}
+	refreshDeadlines()
 	assertForward(func() error { _, err := keepFlow.Write([]byte{42}); return err }, keepPeer)
+	refreshDeadlines()
 	if got := tracker.CloseByUUID("retained"); got != 1 {
 		t.Fatalf("CloseByUUID closed %d connections, want 1", got)
 	}

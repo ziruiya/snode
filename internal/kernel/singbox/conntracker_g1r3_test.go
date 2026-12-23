@@ -18,11 +18,18 @@ import (
 // production callback closes the connection). Logging alone would
 // leave the connection transmitting unpaced.
 func TestPaceCounted_NonCancellationFailureConverges(t *testing.T) {
-	// 1 byte/s, burst 1: after the single initial token, every
-	// further byte needs a 1s wait — far beyond the 200ms context
-	// deadline, so WaitN fails at once with ctx.Err() still nil.
-	lim := rate.NewLimiter(rate.Limit(1), 1)
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	// One token per minute, burst 1: after the single initial
+	// token, every further byte needs a 60s wait — far beyond the
+	// 5s context deadline, so WaitN fails at once with ctx.Err()
+	// still nil.
+	// F-N-15-11: the previous shape (1 byte/s, 200ms deadline) let
+	// scheduling delay carry the no-progress retries across the
+	// deadline, flipping the failure classification to
+	// cancellation. With a 60s required wait against a 5s deadline
+	// the refusal is immediate and the classification cannot flip
+	// unless the test goroutine stalls for seconds.
+	lim := rate.NewLimiter(rate.Every(time.Minute), 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	// paceCounted runs synchronously in this goroutine, so plain
@@ -85,11 +92,16 @@ func TestPaceCounted_SuccessDoesNotConverge(t *testing.T) {
 // happen is the connection carrying on unpaced).
 func TestCountFunc_PacingFailureClosesConnection(t *testing.T) {
 	tracker := NewConnTracker()
-	lim := rate.NewLimiter(rate.Limit(1), 1)
+	// F-N-15-12: same deterministic shape as F-N-15-11 — a 60s
+	// required wait against a 5s deadline fails immediately as a
+	// non-cancellation error; scheduling delay before the count
+	// cannot flip it onto the cancellation path (which would
+	// leave the connection open and flake the assertion below).
+	lim := rate.NewLimiter(rate.Every(time.Minute), 1)
 	tracker.SetSpeedLimitFunc(func(string) *rate.Limiter { return lim })
 
 	base := &testConn{}
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	conn := &trackedConn{
 		Conn:    base,

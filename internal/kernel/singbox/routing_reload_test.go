@@ -19,14 +19,8 @@ import (
 func TestRoutingReloadForwardsAndSettlesTraffic(t *testing.T) {
 	first := routingTestEcho(t)
 	second := routingTestEcho(t)
-	reserved, err := net.Listen("tcp6", "[::]:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := reserved.Addr().(*net.TCPAddr).Port
-	reserved.Close()
 
-	spec := model.NodeSpec{Protocol: "socks", ServerPort: port}
+	spec := model.NodeSpec{Protocol: "socks"}
 	users := []model.UserSpec{{ID: 1, UUID: "loopback-user"}}
 	dir := t.TempDir()
 	cache := filepath.Join(dir, "cache.db")
@@ -36,10 +30,31 @@ func TestRoutingReloadForwardsAndSettlesTraffic(t *testing.T) {
 	}
 	// FIX2-N1: the loopback allow rules are local-operator routes
 	// (kcfg.CustomRoute), the only source that precedes the private block.
-	s := New(config.KernelConfig{LogLevel: "warn", CustomConfig: custom, CustomRoute: routingTestAllow(first)})
-	s.platform = batch5Platform{}
-	if err := s.Start(&spec, users, kernel.TLSCert{}); err != nil {
-		t.Fatal(err)
+	// F-N-15-25: reserve+release+rebind has the same TOCTOU window
+	// as F-N-15-16 — retry the cycle on a fresh port when the bind
+	// race is lost instead of failing the test.
+	var s *SingBox
+	var port int
+	for attempt := 0; attempt < 8; attempt++ {
+		reserved, err := net.Listen("tcp6", "[::]:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port = reserved.Addr().(*net.TCPAddr).Port
+		reserved.Close()
+		spec.ServerPort = port
+		s = New(config.KernelConfig{LogLevel: "warn", CustomConfig: custom, CustomRoute: routingTestAllow(first)})
+		s.platform = batch5Platform{}
+		if err := s.Start(&spec, users, kernel.TLSCert{}); err == nil {
+			break
+		} else {
+			t.Logf("start attempt %d on reserved port %d failed: %v (retrying on a fresh port)", attempt, port, err)
+			s.Stop()
+			s = nil
+		}
+	}
+	if s == nil {
+		t.Fatal("sing-box did not start on any reserved port after 8 attempts")
 	}
 	defer s.Stop()
 
@@ -60,26 +75,33 @@ func TestRoutingReloadForwardsAndSettlesTraffic(t *testing.T) {
 	tally := tracker.New()
 	sample := func(wantDelta, wantTotal int64) {
 		t.Helper()
-		deadline := time.Now().Add(time.Second)
+		// F-N-15-27: the 1s wall-clock deadline false-reds when
+		// traffic settlement takes longer under load; settlement
+		// is eventual, so poll for up to 15s.
+		deadline := time.Now().Add(15 * time.Second)
 		for {
 			traffic, ips, count, err := s.GetUserTraffic(context.Background())
 			want := [2]int64{wantTotal, wantTotal}
 			if err != nil {
 				t.Fatal(err)
 			}
-			if traffic[1] == want {
+			// F-N-15-28: never index the map unchecked — a
+			// missing user entry is a readable failure (or a
+			// transient state worth another poll), not a panic.
+			entry, ok := traffic[1]
+			if ok && entry == want {
 				tally.Process(traffic, ips, count)
 				delta := tally.FlushTraffic()[1]
 				if delta != [2]int64{wantDelta, wantDelta} {
-					t.Fatalf("cumulative %v, delta %v, want delta %d each way", traffic[1], delta, wantDelta)
+					t.Fatalf("cumulative %v, delta %v, want delta %d each way", entry, delta, wantDelta)
 				}
-				t.Logf("cumulative upload/download %v, newly sampled %v", traffic[1], delta)
+				t.Logf("cumulative upload/download %v, newly sampled %v", entry, delta)
 				return
 			}
 			if time.Now().After(deadline) {
-				t.Fatalf("traffic got %v, want %v", traffic[1], want)
+				t.Fatalf("traffic got %v (user 1 present: %v), want %v", traffic, ok, want)
 			}
-			time.Sleep(time.Millisecond)
+			time.Sleep(5 * time.Millisecond)
 		}
 	}
 
@@ -95,8 +117,16 @@ func TestRoutingReloadForwardsAndSettlesTraffic(t *testing.T) {
 	// the local allow rule at the second echo target.
 	s.cfg.CustomRoute = routingTestAllow(second)
 	reloaded := make(chan error, 1)
+	// F-N-15-26: give the during-swap exchange a real handshake.
+	// Reload cannot pass s.mu until the test releases it, so the
+	// exchange below is guaranteed to run while the reload is in
+	// flight (invoked, not yet able to swap) — previously it raced
+	// the reload and could silently run entirely before or after
+	// the swap it was named for.
+	s.mu.Lock()
 	go func() { reloaded <- s.Reload(&replacement, users, kernel.TLSCert{}) }()
 	exchange(old, "during-swap")
+	s.mu.Unlock()
 	if err := <-reloaded; err != nil {
 		t.Fatal(err)
 	}

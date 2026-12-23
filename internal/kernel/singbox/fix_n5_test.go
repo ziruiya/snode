@@ -15,7 +15,10 @@ package singbox
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/netip"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -322,4 +325,168 @@ func TestFIXN5_RawEscapeHatchStillOverridesPrivateBlock(t *testing.T) {
 	if !ok || outbound != "block" {
 		t.Fatalf("non-allowlisted loopback flow: first outbound = %q (matched %v), want block", outbound, ok)
 	}
+}
+
+// Merge note (train-node): the helpers below are R2-P3-026's
+// hand-written mirror, retained only for the JSON-decoded port
+// shape pinned by r2p3026_fixes_test.go (F-N-15-23). The FIX-N5
+// verdict tests above use the real router per F-N-15-22.
+func fixN5IPInCIDRs(ip string, cidrs []string) bool {
+	parsed := net.ParseIP(ip)
+	if parsed == nil {
+		return false
+	}
+	for _, c := range cidrs {
+		_, network, err := net.ParseCIDR(c)
+		if err == nil && network.Contains(parsed) {
+			return true
+		}
+	}
+	return false
+}
+
+func fixN5PortIn(port int, ports []int, ranges []string) bool {
+	for _, p := range ports {
+		if p == port {
+			return true
+		}
+	}
+	for _, r := range ranges {
+		parts := strings.SplitN(r, ":", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		lo, err1 := strconv.Atoi(parts[0])
+		hi, err2 := strconv.Atoi(parts[1])
+		if err1 == nil && err2 == nil && port >= lo && port <= hi {
+			return true
+		}
+	}
+	return false
+}
+
+// fixN5PortValues normalises a rule's port list across the
+// representations it can actually arrive in (F-N-15-23): []int
+// from compileCustomRouteRule/splitPorts, or []any of float64
+// when a raw rule was decoded from JSON config. The previous
+// []int-only assertion silently treated every JSON-shaped port
+// list as empty, so the mirror judged flows unmatched that the
+// real kernel matches.
+func fixN5PortValues(v any) []int {
+	switch list := v.(type) {
+	case []int:
+		return list
+	case []uint16:
+		out := make([]int, len(list))
+		for i, p := range list {
+			out[i] = int(p)
+		}
+		return out
+	case []any:
+		out := make([]int, 0, len(list))
+		for _, item := range list {
+			switch n := item.(type) {
+			case float64:
+				out = append(out, int(n))
+			case int:
+				out = append(out, n)
+			case int64:
+				out = append(out, int(n))
+			case json.Number:
+				if parsed, err := n.Int64(); err == nil {
+					out = append(out, int(parsed))
+				}
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// fixN5RuleMatches mirrors sing-box route evaluation for the field
+// shapes buildRoutes emits: every field present in a rule must match
+// (AND); absent fields impose no condition.
+func fixN5RuleMatches(rule M, f fixN5Flow) bool {
+	if v, ok := rule["domain"].([]string); ok {
+		found := false
+		for _, d := range v {
+			if f.domain == d {
+				found = true
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	if v, ok := rule["domain_suffix"].([]string); ok {
+		found := false
+		for _, s := range v {
+			if f.domain == s || strings.HasSuffix(f.domain, "."+s) {
+				found = true
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	if v, ok := rule["ip_cidr"].([]string); ok {
+		if f.ip == "" || !fixN5IPInCIDRs(f.ip, v) {
+			return false
+		}
+	}
+	if v, ok := rule["network"].([]string); ok {
+		found := false
+		for _, n := range v {
+			if f.network == n {
+				found = true
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	if _, hasPort := rule["port"]; hasPort {
+		ports := fixN5PortValues(rule["port"])
+		ranges, _ := rule["port_range"].([]string)
+		if !fixN5PortIn(f.port, ports, ranges) {
+			return false
+		}
+	} else if v, ok := rule["port_range"].([]string); ok {
+		if !fixN5PortIn(f.port, nil, v) {
+			return false
+		}
+	}
+	if v, ok := rule["source_ip_cidr"].([]string); ok {
+		if f.srcIP == "" || !fixN5IPInCIDRs(f.srcIP, v) {
+			return false
+		}
+	}
+	if _, hasPort := rule["source_port"]; hasPort {
+		ports := fixN5PortValues(rule["source_port"])
+		ranges, _ := rule["source_port_range"].([]string)
+		if !fixN5PortIn(f.srcPort, ports, ranges) {
+			return false
+		}
+	} else if v, ok := rule["source_port_range"].([]string); ok {
+		if !fixN5PortIn(f.srcPort, nil, v) {
+			return false
+		}
+	}
+	return true
+}
+
+// fixN5FirstOutbound returns the outbound of the first rule (in
+// generated order) that matches the flow, mirroring sing-box's
+// first-match route evaluation.
+func fixN5FirstOutbound(rules []M, f fixN5Flow) (string, bool) {
+	for _, rule := range rules {
+		outbound, ok := rule["outbound"].(string)
+		if !ok {
+			continue // action-only rules (sniff/resolve) carry no outbound
+		}
+		if fixN5RuleMatches(rule, f) {
+			return outbound, true
+		}
+	}
+	return "", false
 }

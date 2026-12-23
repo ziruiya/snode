@@ -182,7 +182,15 @@ func TestPacingConvergenceMarksPolicyAndNormalCloseKeepsEstablished(t *testing.T
 	pacing := &trackedConn{
 		Conn: &testConn{}, tracker: tracker, uuid: "u", userID: 7,
 		ctx: func() context.Context {
-			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			// F-N-15-01: the limiter below has burst 0, so WaitN
+			// fails IMMEDIATELY with an exceeds-burst error and the
+			// convergence is deterministic; the context deadline
+			// is only a backstop. A 200ms deadline let scheduling
+			// delay expire the context before the count ran, which
+			// flipped paceCounted onto the quiet cancellation path
+			// and made this test flake — the deadline is now far
+			// beyond any scheduling delay.
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			t.Cleanup(cancel)
 			return ctx
 		}(),
@@ -204,12 +212,22 @@ func TestPacingConvergenceMarksPolicyAndNormalCloseKeepsEstablished(t *testing.T
 func TestCloseByUUIDMarksAllTrackedConnectionsPolicy(t *testing.T) {
 	tracker := NewConnTracker()
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
-	tcp := tracker.RoutedConnection(context.Background(), &testConn{}, testInboundContext("uuid-1", "1.1.1.1"), nil, nil).(*trackedConn)
+	// F-N-15-02/-03: checked assertions — a wrapper type change must
+	// fail readably here, not panic.
+	tcpWrapped := tracker.RoutedConnection(context.Background(), &testConn{}, testInboundContext("uuid-1", "1.1.1.1"), nil, nil)
+	tcp, ok := tcpWrapped.(*trackedConn)
+	if !ok {
+		t.Fatalf("RoutedConnection type = %T, want *trackedConn", tcpWrapped)
+	}
 	packetBase, packetPeer := net.Pipe()
 	defer packetPeer.Close()
-	packet := tracker.RoutedPacketConnection(context.Background(),
+	packetWrapped := tracker.RoutedPacketConnection(context.Background(),
 		bufio.NewUnbindPacketConnWithAddr(packetBase, singM.ParseSocksaddr("9.9.9.9:53")),
-		testInboundContext("uuid-1", "1.1.1.2"), nil, nil).(*trackedPacketConn)
+		testInboundContext("uuid-1", "1.1.1.2"), nil, nil)
+	packet, ok := packetWrapped.(*trackedPacketConn)
+	if !ok {
+		t.Fatalf("RoutedPacketConnection type = %T, want *trackedPacketConn", packetWrapped)
+	}
 
 	tracker.CloseByUUID("uuid-1")
 	if !tcp.policyClose.Load() {
@@ -262,7 +280,11 @@ func TestTrackedConnHandshakeSuccessKeepsConnectErrorClear(t *testing.T) {
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
 	base := &testConn{}
 	wrapped := tracker.RoutedConnection(context.Background(), base, testInboundContext("uuid-1", "1.1.1.1"), nil, nil)
-	tracked := wrapped.(*trackedConn)
+	// F-N-15-04: checked assertion (see F-N-15-02).
+	tracked, ok := wrapped.(*trackedConn)
+	if !ok {
+		t.Fatalf("wrapped type = %T, want *trackedConn", wrapped)
+	}
 
 	// Exactly what the connection manager does after a successful dial.
 	if err := N.ReportConnHandshakeSuccess(wrapped, base); err != nil {
@@ -315,7 +337,11 @@ func TestTrackedPacketConnHandshakeSuccessKeepsConnectErrorClear(t *testing.T) {
 	wrapped := tracker.RoutedPacketConnection(context.Background(),
 		bufio.NewUnbindPacketConnWithAddr(udp, singM.ParseSocksaddr("9.9.9.9:53")),
 		testInboundContext("uuid-1", "1.1.1.1"), nil, nil)
-	tracked := wrapped.(*trackedPacketConn)
+	// F-N-15-05: checked assertion (see F-N-15-02).
+	tracked, ok := wrapped.(*trackedPacketConn)
+	if !ok {
+		t.Fatalf("wrapped type = %T, want *trackedPacketConn", wrapped)
+	}
 
 	// The remote conn argument is only forwarded to
 	// PacketConnHandshakeSuccess implementations; ours reports via

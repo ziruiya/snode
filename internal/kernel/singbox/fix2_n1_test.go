@@ -37,6 +37,28 @@ func fix2N1IndexOfOutbound(rules []M, outbound string, cidr string) int {
 	return -1
 }
 
+// fix2N1AssertPrivateBlock verifies that rules[idx] is one of the
+// private-range block rules (F-N-15-21): an index-only ordering
+// assertion cannot tell a block rule from any other rule that
+// happens to sit at that index.
+func fix2N1AssertPrivateBlock(t *testing.T, rules []M, idx int, cidr string) {
+	t.Helper()
+	if idx >= len(rules) {
+		t.Fatalf("rules[%d] missing (only %d rules), want private block containing %s", idx, len(rules), cidr)
+	}
+	rule := rules[idx]
+	if rule["outbound"] != "block" {
+		t.Fatalf("rules[%d] outbound = %v, want block (private-range guard)", idx, rule["outbound"])
+	}
+	cidrs, _ := rule["ip_cidr"].([]string)
+	for _, c := range cidrs {
+		if c == cidr {
+			return
+		}
+	}
+	t.Fatalf("rules[%d] ip_cidr = %v, want it to contain %s", idx, cidrs, cidr)
+}
+
 func TestFIX2N1_PanelPrivateRulesAreBlockedByPrivateBlock(t *testing.T) {
 	structured := []model.CustomRouteRule{{
 		Name:   "panel-private-direct",
@@ -50,11 +72,17 @@ func TestFIX2N1_PanelPrivateRulesAreBlockedByPrivateBlock(t *testing.T) {
 	rules := route["rules"].([]M)
 	evaluator := newFixN5RealRouter(t, route)
 
-	// Both private block rules precede every panel-issued rule.
+	// F-N-15-21: exact shape — total count, indices 0-1 verified
+	// to BE the private blocks, and exact panel rule positions.
+	if len(rules) != 4 {
+		t.Fatalf("rules count: got %d, want 4 (2 private blocks + panel raw + panel structured)", len(rules))
+	}
+	fix2N1AssertPrivateBlock(t, rules, 0, "10.0.0.0/8")
+	fix2N1AssertPrivateBlock(t, rules, 1, "::1/128")
 	structuredIdx := fix2N1IndexOfOutbound(rules, "direct", "10.0.0.0/8")
 	rawIdx := fix2N1IndexOfOutbound(rules, "direct", "192.168.0.0/16")
-	if structuredIdx < 2 || rawIdx < 2 {
-		t.Fatalf("panel rules must follow the 2 private blocks: structured at %d, raw at %d", structuredIdx, rawIdx)
+	if rawIdx != 2 || structuredIdx != 3 {
+		t.Fatalf("panel rules must follow the 2 private blocks: raw at %d, structured at %d, want exactly 2 and 3", rawIdx, structuredIdx)
 	}
 
 	// First-match evaluation: private destinations hit the block,
@@ -75,6 +103,12 @@ func TestFIX2N1_LocalPrivateRuleStillPrecedesPrivateBlock(t *testing.T) {
 	rules := route["rules"].([]M)
 	evaluator := newFixN5RealRouter(t, route)
 
+	// F-N-15-21: exact shape — the local rule, then the 2 blocks.
+	if len(rules) != 3 {
+		t.Fatalf("rules count: got %d, want 3 (1 local raw + 2 private blocks)", len(rules))
+	}
+	fix2N1AssertPrivateBlock(t, rules, 1, "10.0.0.0/8")
+	fix2N1AssertPrivateBlock(t, rules, 2, "::1/128")
 	if idx := fix2N1IndexOfOutbound(rules, "direct", "127.0.0.1/32"); idx != 0 {
 		t.Fatalf("local raw rule index = %d, want 0 (before the private blocks)", idx)
 	}
@@ -111,8 +145,14 @@ func TestFIX2N1_PanelPublicRulesStillApplyAfterBlock(t *testing.T) {
 		}
 	}
 	structuredIdx := fix2N1IndexOfOutbound(rules, "direct", "1.1.1.0/24")
-	if rawIdx < 2 || structuredIdx < 2 || rawIdx > structuredIdx {
-		t.Fatalf("panel order after blocks: raw at %d, structured at %d, want 2 <= raw < structured", rawIdx, structuredIdx)
+	// F-N-15-21: exact shape and positions.
+	if len(rules) != 4 {
+		t.Fatalf("rules count: got %d, want 4 (2 private blocks + panel raw + panel structured)", len(rules))
+	}
+	fix2N1AssertPrivateBlock(t, rules, 0, "10.0.0.0/8")
+	fix2N1AssertPrivateBlock(t, rules, 1, "::1/128")
+	if rawIdx != 2 || structuredIdx != 3 {
+		t.Fatalf("panel order after blocks: raw at %d, structured at %d, want exactly 2 and 3", rawIdx, structuredIdx)
 	}
 
 	outbound, ok := evaluator.FirstOutbound(fixN5Flow{domain: "panel.example", ip: "93.184.216.34", network: "tcp", port: 443})
