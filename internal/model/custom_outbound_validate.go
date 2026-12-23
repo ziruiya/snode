@@ -27,7 +27,14 @@ func ValidateCustomOutboundsForKernel(outbounds []OutboundConfig, kernelType str
 		}
 	}
 
-	seen := make(map[string]struct{}, len(outbounds))
+	seen := make(map[string]struct{}, len(outbounds)+2)
+	// F-N-22-14: the built-in tags are pre-seeded into availableTags
+	// below so proxy_tag may target them, but they must also be
+	// pre-seeded into seen — otherwise a custom outbound may claim
+	// "direct"/"block" as its own tag and shadow the built-in
+	// outbound semantics.
+	seen["direct"] = struct{}{}
+	seen["block"] = struct{}{}
 	availableTags := make(map[string]struct{}, len(outbounds)+len(additionalTags)+2)
 	availableTags["direct"] = struct{}{}
 	availableTags["block"] = struct{}{}

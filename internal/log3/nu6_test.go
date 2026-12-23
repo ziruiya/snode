@@ -1,8 +1,7 @@
 package log3
 
-// NU-6 regression tests (2026-12-21): one or more per production
-// fix in the NU-6 batch. Cluster ids refer to
-// node-track/02-audit-remainder.md §2.2.
+// Regression tests (2026-12-21): one or more per production fix in
+// this batch.
 
 import (
 	"context"
@@ -21,7 +20,7 @@ import (
 	"time"
 )
 
-// M-3426: concurrent offset merges must not lose each other's
+// Concurrent offset merges must not lose each other's
 // entries (the merge is a read-modify-write cycle).
 func TestBrowseOffsetsConcurrentMergesDoNotLoseEntries(t *testing.T) {
 	dir := t.TempDir()
@@ -45,7 +44,7 @@ func TestBrowseOffsetsConcurrentMergesDoNotLoseEntries(t *testing.T) {
 	}
 }
 
-// M-3425: a corrupt sidecar loads as empty (and is logged), never
+// A corrupt sidecar loads as empty (and is logged), never
 // as a partial map.
 func TestLoadBrowseOffsetsCorruptFileReturnsEmpty(t *testing.T) {
 	dir := t.TempDir()
@@ -58,7 +57,7 @@ func TestLoadBrowseOffsetsCorruptFileReturnsEmpty(t *testing.T) {
 	}
 }
 
-// M-3444: browse state save is atomic (temp + rename) and leaves
+// Browse state save is atomic (temp + rename) and leaves
 // no temp residue.
 func TestBrowseStateSaveLeavesNoTempFiles(t *testing.T) {
 	dir := t.TempDir()
@@ -84,7 +83,7 @@ func TestBrowseStateSaveLeavesNoTempFiles(t *testing.T) {
 	}
 }
 
-// M-3441/M-3400: Stop on a never-started exporter returns.
+// Stop on a never-started exporter returns.
 func TestExporterStopWithoutStartReturns(t *testing.T) {
 	r, err := NewRing(t.TempDir(), 1, "token")
 	if err != nil {
@@ -101,7 +100,7 @@ func TestExporterStopWithoutStartReturns(t *testing.T) {
 	}
 }
 
-// M-3433 (Stop side): Stop on a never-started freeze client
+// Stop on a never-started freeze client
 // returns, and Stop after Start waits for the poll goroutine.
 func TestFreezeStopWithoutStartReturns(t *testing.T) {
 	c := NewFreezeClient("http://127.0.0.1:1", "token", 1, 1, 1, DisabledRing())
@@ -114,7 +113,7 @@ func TestFreezeStopWithoutStartReturns(t *testing.T) {
 	}
 }
 
-// M-3430: SetPollInterval wakes a running client's current wait.
+// SetPollInterval wakes a running client's current wait.
 func TestFreezeSetPollIntervalTakesEffectOnRunningClient(t *testing.T) {
 	var polls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
@@ -139,11 +138,9 @@ func TestFreezeSetPollIntervalTakesEffectOnRunningClient(t *testing.T) {
 	}
 }
 
-// M-3403/M-3429: a non-2xx reply surfaces the status, not a decode
+// A non-2xx reply surfaces the status, not a decode
 // error; a 2xx reply with an empty body is a success.
 func TestFreezeDoRawStatusBeforeDecode(t *testing.T) {
-	h := HourStart(time.Now())
-	_ = h
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 		_, _ = w.Write([]byte("not json at all"))
@@ -170,7 +167,7 @@ func TestFreezeDoRawStatusBeforeDecode(t *testing.T) {
 	}
 }
 
-// M-3405: a fresh-upload ack with hash_ok but slice_id 0 is not a
+// A fresh-upload ack with hash_ok but slice_id 0 is not a
 // success; the command ends in a failed ack after the retries.
 func TestFreezeUploadAckWithoutSliceIDFails(t *testing.T) {
 	r, err := NewRing(t.TempDir(), 1, "token")
@@ -214,7 +211,7 @@ func TestFreezeUploadAckWithoutSliceIDFails(t *testing.T) {
 	}
 }
 
-// M-3454/M-3478: a folded log whose last append is older than
+// A folded log whose last append is older than
 // Retention becomes evictable under capacity pressure; a fresh one
 // stays protected and the append is refused.
 func TestEvictionReapsRetentionExpiredFoldedLog(t *testing.T) {
@@ -261,7 +258,7 @@ func TestEvictionReapsRetentionExpiredFoldedLog(t *testing.T) {
 	}
 }
 
-// M-3451: records removed by capacity pressure (not by age) count
+// Records removed by capacity pressure (not by age) count
 // as dropped.
 func TestEvictionCountsCapacityDroppedRecords(t *testing.T) {
 	dir := t.TempDir()
@@ -302,7 +299,7 @@ func TestEvictionCountsCapacityDroppedRecords(t *testing.T) {
 	}
 }
 
-// M-3502: when consuming a counted folded log fails, the next
+// When consuming a counted folded log fails, the next
 // Flush consumes it WITHOUT minting a second overflow row.
 func TestConsumeFailureDoesNotDuplicateOverflowCount(t *testing.T) {
 	dir := t.TempDir()
@@ -354,7 +351,7 @@ func TestConsumeFailureDoesNotDuplicateOverflowCount(t *testing.T) {
 	}
 }
 
-// M-3525: a failed Flush restores folded keys even when the item
+// A failed Flush restores folded keys even when the item
 // carried no overflow row.
 func TestRequeueRestoresFoldedKeysWithoutOverflowRow(t *testing.T) {
 	dir := t.TempDir()
@@ -383,7 +380,7 @@ func TestRequeueRestoresFoldedKeysWithoutOverflowRow(t *testing.T) {
 	}
 }
 
-// M-3526: a truncation marker re-created by a concurrent Record
+// A truncation marker re-created by a concurrent Record
 // during the append phase survives the in-flight Flush.
 func TestTruncatedMarkerRecreatedDuringFlushSurvives(t *testing.T) {
 	dir := t.TempDir()
@@ -422,8 +419,8 @@ func TestTruncatedMarkerRecreatedDuringFlushSurvives(t *testing.T) {
 	}
 }
 
-// M-3477: covered in TestPinSliceDoesNotExtendExistingPin.
-// M-3481/M-3483: pin argument validation.
+// Covered in TestPinSliceDoesNotExtendExistingPin.
+// Pin argument validation.
 func TestPinValidationRejectsBadArgs(t *testing.T) {
 	r, err := NewRing(t.TempDir(), 1, "token")
 	if err != nil {
@@ -445,7 +442,7 @@ func TestPinValidationRejectsBadArgs(t *testing.T) {
 	}
 }
 
-// M-3488: an expired pin serves no payload and refuses new ones.
+// An expired pin serves no payload and refuses new ones.
 func TestPinPayloadExpiredPinRefused(t *testing.T) {
 	r, err := NewRing(t.TempDir(), 1, "token")
 	if err != nil {
@@ -473,7 +470,7 @@ func TestPinPayloadExpiredPinRefused(t *testing.T) {
 	}
 }
 
-// M-3491/M-3458: a pin state that cannot be decrypted is
+// A pin state that cannot be decrypted is
 // quarantined and the ring still starts.
 func TestLoadPinsQuarantinesCorruptState(t *testing.T) {
 	dir := t.TempDir()
@@ -510,7 +507,7 @@ func TestLoadPinsQuarantinesCorruptState(t *testing.T) {
 	}
 }
 
-// M-3460: one invalid persisted pin is skipped; valid pins load.
+// One invalid persisted pin is skipped; valid pins load.
 func TestLoadPinsSkipsInvalidEntryKeepsValid(t *testing.T) {
 	dir := t.TempDir()
 	key, err := DeriveKey(1, "token")
@@ -548,7 +545,7 @@ func TestLoadPinsSkipsInvalidEntryKeepsValid(t *testing.T) {
 	}
 }
 
-// M-3455: empty machine token is refused at key derivation.
+// Empty machine token is refused at key derivation.
 func TestDeriveKeyRejectsEmptyToken(t *testing.T) {
 	if _, err := DeriveKey(1, ""); err == nil {
 		t.Fatal("empty token derived a key")
@@ -558,7 +555,7 @@ func TestDeriveKeyRejectsEmptyToken(t *testing.T) {
 	}
 }
 
-// M-3519: a symlinked ring directory is refused.
+// A symlinked ring directory is refused.
 func TestNewRingRejectsSymlinkDir(t *testing.T) {
 	real := t.TempDir()
 	link := filepath.Join(t.TempDir(), "link")
@@ -570,7 +567,7 @@ func TestNewRingRejectsSymlinkDir(t *testing.T) {
 	}
 }
 
-// M-3505/M-3510/M-3512: observation validation at Record.
+// Observation validation at Record.
 func TestRecordValidationDropsInvalidObservations(t *testing.T) {
 	r, err := NewRing(t.TempDir(), 1, "token")
 	if err != nil {
@@ -601,7 +598,7 @@ func TestRecordValidationDropsInvalidObservations(t *testing.T) {
 	}
 }
 
-// M-3536: Append validates the row window and user id.
+// Append validates the row window and user id.
 func TestAppendRejectsMalformedRows(t *testing.T) {
 	r, err := NewRing(t.TempDir(), 1, "token")
 	if err != nil {
@@ -616,7 +613,7 @@ func TestAppendRejectsMalformedRows(t *testing.T) {
 	}
 }
 
-// M-3463: the extras reader serves partial hashes across small
+// The extras reader serves partial hashes across small
 // buffers instead of returning (0, nil).
 func TestFoldedHashSliceReaderPartialBuffers(t *testing.T) {
 	hashes := make([][foldedHashSize]byte, 3)
@@ -650,7 +647,7 @@ func TestFoldedHashSliceReaderPartialBuffers(t *testing.T) {
 	}
 }
 
-// M-3465: a failed run-file removal keeps the active mark and the
+// A failed run-file removal keeps the active mark and the
 // byte charge.
 func TestRemoveCountRunFailureKeepsMarkAndBytes(t *testing.T) {
 	dir := t.TempDir()
@@ -696,7 +693,7 @@ func TestRemoveCountRunFailureKeepsMarkAndBytes(t *testing.T) {
 	}
 }
 
-// M-3448: CoverageHours counts real coverage and reports corrupt
+// CoverageHours counts real coverage and reports corrupt
 // records instead of silently returning a smaller number.
 func TestCoverageHoursReportsCorruptRecord(t *testing.T) {
 	dir := t.TempDir()
@@ -725,7 +722,7 @@ func TestCoverageHoursReportsCorruptRecord(t *testing.T) {
 	}
 }
 
-// M-3470: a failed partial consume leaves the original log
+// A failed partial consume leaves the original log
 // byte-identical; a successful one leaves exactly the tail.
 func TestConsumeFoldedLogPartialFailureLeavesOriginal(t *testing.T) {
 	dir := t.TempDir()
@@ -785,7 +782,7 @@ func TestConsumeFoldedLogPartialFailureLeavesOriginal(t *testing.T) {
 	}
 }
 
-// M-3440: a repair for an empty hour INSIDE retention exports an
+// A repair for an empty hour INSIDE retention exports an
 // empty batch; only an hour older than retention is unavailable.
 func TestRepairEmptyHourWithinRetentionExportsEmpty(t *testing.T) {
 	r, err := NewRing(t.TempDir(), 1, "token")
@@ -816,7 +813,7 @@ func TestRepairEmptyHourWithinRetentionExportsEmpty(t *testing.T) {
 	}
 }
 
-// M-3432: a failing repair keeps the current and remaining hours
+// A failing repair keeps the current and remaining hours
 // pending instead of dropping them.
 func TestHandleRepairsRequeuesOnFailure(t *testing.T) {
 	r, err := NewRing(t.TempDir(), 1, "token")
@@ -843,7 +840,7 @@ func TestHandleRepairsRequeuesOnFailure(t *testing.T) {
 	}
 }
 
-// M-3445: a 2xx ack with an unparseable body is an error, not an
+// A 2xx ack with an unparseable body is an error, not an
 // empty ack.
 func TestBrowsePostAckParseFailureSurfaces(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
@@ -856,13 +853,23 @@ func TestBrowsePostAckParseFailureSurfaces(t *testing.T) {
 	}
 }
 
-// M-3439: SetHTTPClient racing post is synchronised.
+// SetHTTPClient racing post is synchronised.
 func TestBrowseClientSetHTTPClientConcurrentPost(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
 		_ = json.NewEncoder(w).Encode(browseAck{Status: "applied"})
 	}))
 	defer server.Close()
 	c := NewBrowseClient(server.URL, "token", 3, 1)
+	// F-N-22-02: the posts must be asserted, not just raced — if every
+	// post failed (e.g. the client swap broke the request path), the
+	// old version of this test still passed and only the race detector
+	// guarded anything.
+	type postResult struct {
+		ack    browseAck
+		status int
+		err    error
+	}
+	results := make(chan postResult, 25)
 	var wg sync.WaitGroup
 	for i := 0; i < 25; i++ {
 		wg.Add(2)
@@ -872,8 +879,23 @@ func TestBrowseClientSetHTTPClientConcurrentPost(t *testing.T) {
 		}()
 		go func() {
 			defer wg.Done()
-			_, _, _ = c.post(context.Background(), browseBatchPayload{HourStartUTC: 1, Rows: []LiteRow{}})
+			ack, status, err := c.post(context.Background(), browseBatchPayload{HourStartUTC: 1, Rows: []LiteRow{}})
+			results <- postResult{ack: ack, status: status, err: err}
 		}()
 	}
 	wg.Wait()
+	close(results)
+	n := 0
+	for r := range results {
+		n++
+		if r.err != nil {
+			t.Fatalf("concurrent post failed: %v", r.err)
+		}
+		if r.status != http.StatusOK || r.ack.Status != "applied" {
+			t.Fatalf("concurrent post = status %d ack %+v, want 200/applied", r.status, r.ack)
+		}
+	}
+	if n != 25 {
+		t.Fatalf("collected %d post results, want 25", n)
+	}
 }

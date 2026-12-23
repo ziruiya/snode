@@ -15,13 +15,34 @@ import (
 	"github.com/ziruiya/xboard-node/internal/config"
 )
 
-func TestDiscoveryRetriesFailedNodeAndResetsBackoff(t *testing.T) {
-	reserved, err := net.Listen("tcp6", "[::]:0")
+// reserveFreePort returns a currently-free TCP port without
+// requiring IPv6 (F-N-22-10: the old tcp6 [::] reservation Fatal'd
+// on hosts without IPv6). Callers must re-verify with
+// ensurePortStillFree immediately before the port is handed to the
+// node, which closes the practical steal window between the
+// reservation being released and the node binding the port.
+func reserveFreePort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", ":0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	port := reserved.Addr().(*net.TCPAddr).Port
-	reserved.Close()
+	defer ln.Close()
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+func ensurePortStillFree(t *testing.T, port int) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
+	if err != nil {
+		return reserveFreePort(t)
+	}
+	ln.Close()
+	return port
+}
+
+func TestDiscoveryRetriesFailedNodeAndResetsBackoff(t *testing.T) {
+	port := reserveFreePort(t)
 
 	var attempts atomic.Int32
 	var healthy, unbound atomic.Bool
@@ -129,6 +150,7 @@ func TestDiscoveryRetriesFailedNodeAndResetsBackoff(t *testing.T) {
 	o.retries[7] = retry
 	o.mu.Unlock()
 	network.Store("tcp")
+	port = ensurePortStillFree(t, port)
 	o.rediscover(ctx)
 	waitFor(func() bool {
 		o.mu.Lock()

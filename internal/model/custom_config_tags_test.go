@@ -79,3 +79,48 @@ func TestValidateOutboundTagCollisions_RejectsDuplicateRawSources(t *testing.T) 
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
+
+// F-N-22-11: duplicates within the structured list itself must be
+// caught by validateOutboundTagCollisions alone (case-insensitive).
+func TestValidateOutboundTagCollisions_RejectsDuplicateWithinStructured(t *testing.T) {
+	err := validateOutboundTagCollisions([]OutboundConfig{
+		{Tag: "warp"},
+		{Tag: "WARP"},
+	}, nil)
+	if err == nil {
+		t.Fatal("expected duplicate-within-structured error, got nil")
+	}
+	if !strings.Contains(err.Error(), `custom_outbounds[1].tag duplicates "WARP" from custom_outbounds[0]`) {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+// F-N-22-12: a non-object entry in a custom config's outbounds list
+// is a hard error, not a silently dropped item.
+func TestCollectCustomConfigOutboundTagSources_RejectsNonObjectEntry(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "custom.json")
+	if err := os.WriteFile(path, []byte(`{"outbounds":[{"tag":"ok"},"bogus"]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := collectCustomConfigOutboundTagSources(path); err == nil {
+		t.Fatal("expected error for non-object outbounds entry, got nil")
+	} else if !strings.Contains(err.Error(), "outbounds[1] must be an object") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+// F-N-22-14: custom outbounds may not claim the built-in tags.
+func TestValidateCustomOutbounds_RejectsBuiltinTags(t *testing.T) {
+	for _, tag := range []string{"direct", "block", "DIRECT", "Block"} {
+		err := ValidateCustomOutbounds([]OutboundConfig{
+			{Tag: tag, Protocol: "socks", Settings: map[string]any{"server": "2.2.2.2", "server_port": 1080}},
+		})
+		if err == nil {
+			t.Fatalf("tag %q: expected built-in tag rejection, got nil", tag)
+		}
+		if !strings.Contains(err.Error(), "duplicates") {
+			t.Fatalf("tag %q: unexpected error: %v", tag, err)
+		}
+	}
+}

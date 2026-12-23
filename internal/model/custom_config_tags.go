@@ -67,7 +67,10 @@ func collectCustomConfigOutboundTagSources(path string) ([]outboundTagSource, er
 		}
 	}
 
-	items, ok := toSliceOfMaps(decoded["outbounds"])
+	items, ok, err := toSliceOfMaps(decoded["outbounds"])
+	if err != nil {
+		return nil, fmt.Errorf("parse custom config outbounds: %w", err)
+	}
 	if !ok {
 		return nil, nil
 	}
@@ -83,24 +86,29 @@ func collectCustomConfigOutboundTagSources(path string) ([]outboundTagSource, er
 	return sources, nil
 }
 
-func toSliceOfMaps(v any) ([]map[string]any, bool) {
+// toSliceOfMaps converts a decoded list value to a slice of maps.
+// F-N-22-12: a non-map entry is a malformed item, not an item to
+// drop silently — dropping it would hide its tag from the collision
+// and available-tag sets with no error anywhere, so it is reported.
+func toSliceOfMaps(v any) ([]map[string]any, bool, error) {
 	if v == nil {
-		return nil, false
+		return nil, false, nil
 	}
 	switch items := v.(type) {
 	case []any:
 		result := make([]map[string]any, 0, len(items))
-		for _, item := range items {
+		for i, item := range items {
 			mapped, ok := toMap(item)
-			if ok {
-				result = append(result, mapped)
+			if !ok {
+				return nil, false, fmt.Errorf("outbounds[%d] must be an object, got %T", i, item)
 			}
+			result = append(result, mapped)
 		}
-		return result, len(result) > 0
+		return result, len(result) > 0, nil
 	case []map[string]any:
-		return items, len(items) > 0
+		return items, len(items) > 0, nil
 	default:
-		return nil, false
+		return nil, false, nil
 	}
 }
 
@@ -139,6 +147,11 @@ func validateOutboundTagCollisions(structured []OutboundConfig, additional []out
 		if prev, exists := seen[key]; exists {
 			return fmt.Errorf("custom_outbounds[%d].tag duplicates %q from %s", i, outbound.Tag, prev)
 		}
+		// F-N-22-11: record structured tags too — without this the
+		// second loop only ever checked against additional sources
+		// and earlier structured entries were never compared with
+		// each other by this function.
+		seen[key] = fmt.Sprintf("custom_outbounds[%d]", i)
 	}
 	return nil
 }

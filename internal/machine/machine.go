@@ -107,6 +107,15 @@ func (s healthSource) ClockOffset() (time.Duration, bool) { return 0, false }
 func (s healthSource) DriftReason() string                { return "" }
 
 func New(cfg *config.Config) *Orchestrator {
+	// F-N-22-09: fail fast with a readable message instead of a nil
+	// dereference deep inside the constructor when a caller hands in
+	// an incomplete config.
+	if cfg == nil {
+		panic("machine.New: config must not be nil")
+	}
+	if cfg.Machine == nil {
+		panic("machine.New: config.Machine must not be nil (machine mode requires a machine config)")
+	}
 	panelCfg := config.PanelConfig{
 		URL:       cfg.Panel.URL,
 		Token:     cfg.Machine.Token,
@@ -225,8 +234,19 @@ func (o *Orchestrator) RunWithGenerationReady(ctx context.Context, relayMgr *rel
 	if hchan, err := health.NewChannel(o.cfg.Panel.URL, o.cfg.Machine.Token, o.cfg.Machine.MachineID); err == nil {
 		hcol := health.NewCollector(healthSource{o}, health.NextGeneration(o.cfg.Kernel.ConfigDir))
 		hctx, hcancel := context.WithCancel(context.Background())
-		defer hcancel()
-		go hchan.Run(hctx, hcol)
+		// F-N-22-08: wait for the health goroutine to exit before
+		// Run returns, matching the diagnostic channel and relay
+		// shutdown discipline — otherwise it can briefly outlive
+		// Run and overlap the hot-reloaded generation's channel.
+		hdone := make(chan struct{})
+		go func() {
+			defer close(hdone)
+			hchan.Run(hctx, hcol)
+		}()
+		defer func() {
+			hcancel()
+			<-hdone
+		}()
 	} else {
 		nlog.Core().Warn("health reporter unavailable")
 	}
@@ -318,7 +338,16 @@ func (o *Orchestrator) runNode(ctx context.Context, mn panel.MachineNode, mb *co
 	// Pre-fetch node config to detect transport-based kernel requirements.
 	// If the transport (e.g. xhttp) is incompatible with the configured kernel
 	// (e.g. singbox), auto-switch to the required kernel for this node.
-	if cfgSnapshot, err := perNodeClient.GetConfig(); err == nil && cfgSnapshot != nil {
+	cfgSnapshot, prefetchErr := perNodeClient.GetConfig()
+	if prefetchErr != nil {
+		// F-N-22-06: a failed pre-fetch skips the kernel auto-switch
+		// below; that must be distinguishable in the log from "no
+		// switch needed", otherwise a panel outage looks identical
+		// to a healthy no-op. Fixed category only: the raw error may
+		// embed the panel URL or credential material.
+		nlog.Core().Warn("machine: node config pre-fetch failed; kernel auto-switch skipped", "node_id", mn.ID, "category", "config_prefetch_failed")
+	}
+	if prefetchErr == nil && cfgSnapshot != nil {
 		resolved, err := model.ResolveKernelForTransport(cfgSnapshot.Network, nodeCfg.Kernel.Type)
 		if err != nil {
 			return err
@@ -628,8 +657,20 @@ func (p *machineNodePush) SendDeviceReport(devices map[int][]string) {
 	p.ws.SendDeviceReportForNode(p.nodeID, devices)
 }
 
-func (p *machineNodePush) Session() uint64 { return p.ws.Session() }
+// F-N-22-07: Session and SendDeviceReportForSession guard a nil ws
+// exactly like IsConnected and SendDeviceReport above — a push
+// adapter whose WS client is gone must report "no session" / drop
+// the report, never panic.
+func (p *machineNodePush) Session() uint64 {
+	if p.ws == nil {
+		return 0
+	}
+	return p.ws.Session()
+}
 
 func (p *machineNodePush) SendDeviceReportForSession(devices map[int][]string, session uint64) {
+	if p.ws == nil {
+		return
+	}
 	p.ws.SendDeviceReportForSession(p.nodeID, devices, session)
 }

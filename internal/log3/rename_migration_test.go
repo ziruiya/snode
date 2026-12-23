@@ -58,3 +58,48 @@ func TestFoldedSpillNeutralName(t *testing.T) {
 		t.Fatalf("spill name = %q", got)
 	}
 }
+
+// F-N-22-05: a new file created concurrently after the existence
+// checks must never be overwritten by the legacy migration, and the
+// legacy file must survive (its state is not silently destroyed).
+func TestLegacyMigrationDoesNotOverwriteConcurrentNewFile(t *testing.T) {
+	dir := t.TempDir()
+	legacy := filepath.Join(dir, ".legacy-state.json")
+	newPath := filepath.Join(dir, ".state.json")
+	if err := os.WriteFile(legacy, []byte(`{"legacy":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hook := func() {
+		if err := os.WriteFile(newPath, []byte(`{"fresh":true}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	migrateLegacyStateFileHook(dir, ".state.json", ".legacy-state.json", hook)
+	got, err := os.ReadFile(newPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != `{"fresh":true}` {
+		t.Fatalf("concurrent new file was overwritten by migration: %s", got)
+	}
+	if _, err := os.Stat(legacy); err != nil {
+		t.Fatalf("legacy file lost after lost race: %v", err)
+	}
+}
+
+// F-N-22-05: the plain path still migrates (link + remove legacy).
+func TestLegacyMigrationMovesFile(t *testing.T) {
+	dir := t.TempDir()
+	legacy := filepath.Join(dir, ".legacy-state.json")
+	if err := os.WriteFile(legacy, []byte(`{"k":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	migrateLegacyStateFile(dir, ".state.json", ".legacy-state.json")
+	got, err := os.ReadFile(filepath.Join(dir, ".state.json"))
+	if err != nil || string(got) != `{"k":1}` {
+		t.Fatalf("migrated file = %q, %v", got, err)
+	}
+	if _, err := os.Stat(legacy); !os.IsNotExist(err) {
+		t.Fatalf("legacy file still exists after migration: %v", err)
+	}
+}
