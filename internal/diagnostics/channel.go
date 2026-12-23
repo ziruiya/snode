@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,6 +23,9 @@ import (
 )
 
 const (
+	// ingestPath is the panel-side ingest route contract, pinned by
+	// rename_paths_test.go: the node cannot choose or randomise it
+	// without breaking delivery to the panel (F-N-07-01, frozen).
 	ingestPath                = "/api/v2/diagnostics/logs/ingest"
 	maxBody                   = 4 << 20
 	maxCounter                = (1 << 53) - 1
@@ -65,6 +69,8 @@ type queuedReport struct {
 }
 
 // forensicDropHook can block an admitted drop before it takes the watermark lock.
+// Test seam for the frozen RD suites (F-N-07-02, frozen): unexported,
+// settable only from inside this package, and nil in production.
 var forensicDropHook atomic.Pointer[func(*Channel)]
 
 func (c *Channel) dropForensic() {
@@ -153,7 +159,7 @@ type reportQueue struct {
 	nodes                        *intOpenTable[time.Time]
 	maxReports                   int
 	maxBytes                     int
-	// Fairness state for the singleton fallback in evictionIndex:
+	// Fairness state for the singleton fallback in fairEvictionIndexLocked:
 	// order holds node IDs in first-appearance order (pos indexes
 	// it), and rot is the retention-priority rotation, advanced by
 	// exactly one per new window (detected via the report window
@@ -193,7 +199,8 @@ const (
 	forensicBeforeDirectorySync
 )
 
-// forensicStateWriteHook is nil in production.
+// forensicStateWriteHook is nil in production. Test seam for the
+// frozen RD suites (F-N-07-02, frozen): unexported, same-package only.
 var forensicStateWriteHook atomic.Pointer[func(string, forensicStateWriteStage) error]
 
 func (c *Channel) writeForensicState(state forensicStateFile) error {
@@ -537,7 +544,10 @@ func (q *reportQueue) push(r Report, now time.Time, onDrop func()) {
 	q.bytes += size
 	limit := q.softLimit()
 	for len(q.items) > 0 && (len(q.items) > limit || len(q.items) > q.maxReports || q.bytes > q.maxBytes) {
-		idx := q.evictionIndex()
+		idx := q.fairEvictionIndexLocked()
+		if idx < 0 {
+			break
+		}
 		q.bytes -= q.items[idx].size
 		q.removeAt(idx)
 		onDrop()
@@ -568,15 +578,6 @@ func (q *reportQueue) observeWindowLocked(start time.Time) {
 		q.lastStart = start
 		q.hasStart = true
 	}
-}
-
-// evictionIndex picks which queued report to sacrifice, via the one
-// fair selector: largest node backlog first, ties by rotation rank,
-// oldest report of the victim node. (It previously took an incoming
-// node parameter it never used, implying an incoming-first rule that
-// the selector does not implement.)
-func (q *reportQueue) evictionIndex() int {
-	return q.fairEvictionIndexLocked()
 }
 
 // fairEvictionIndexLocked applies one selector to every queue eviction:
@@ -648,7 +649,13 @@ func (q *reportQueue) fairEvictionIndexLocked() int {
 // backing array does not retain a reference to the removed report
 // (LOG1-M-06-R3-R1).
 func (q *reportQueue) removeAt(idx int) {
-	if idx >= 0 && idx < len(q.items) && q.items[idx].forensic != nil {
+	// A selector returning -1 (or any out-of-range index) must be a
+	// no-op here, not a slice panic: callers treat a failed removal
+	// as "nothing evicted" and stop their eviction loop (F-N-07-06).
+	if idx < 0 || idx >= len(q.items) {
+		return
+	}
+	if q.items[idx].forensic != nil {
 		node := q.items[idx].forensic.NodeID
 		count, _ := q.forensicNodeCounts.Get(node)
 		if count <= 1 {
@@ -785,9 +792,9 @@ func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop fu
 	q.forensicNodeCounts.Set(r.NodeID, count+1)
 	limit := q.softLimit()
 	for len(q.items) > 0 && (len(q.items) > limit || len(q.items) > q.maxReports || q.bytes > q.maxBytes) {
-		idx := q.evictIndexForensicLocked()
+		idx := q.fairEvictionIndexLocked()
 		if idx < 0 {
-			idx = q.evictionIndex()
+			break
 		}
 		q.bytes -= q.items[idx].size
 		agentForensicBudget.releaseHandle(q.items[idx].budgetHandle)
@@ -800,12 +807,6 @@ func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop fu
 	// failures above return false, so callers can distinguish a real
 	// budget rejection from trimming.
 	return true
-}
-
-// evictIndexForensicLocked chooses the largest node backlog, then the oldest
-// queued report within that node. q.mu must be held by the caller.
-func (q *reportQueue) evictIndexForensicLocked() int {
-	return q.fairEvictionIndexLocked()
 }
 
 // evictionIndexWithCandidate runs the fair selector over the virtual set
@@ -941,7 +942,7 @@ func (q *reportQueue) popForensicWithCharge() (*ForensicReport, int, uint64, boo
 func (q *reportQueue) evictOldestForensic(onDrop func()) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	idx := q.evictIndexForensicLocked()
+	idx := q.fairEvictionIndexLocked()
 	if idx < 0 {
 		return false
 	}
@@ -1183,6 +1184,8 @@ func readBoundedStateFile(path string, limit int64) ([]byte, error) {
 	return data, nil
 }
 
+// firstInitMarkerRenameHook is nil in production. Test seam for the
+// frozen RD suites (F-N-07-02, frozen): unexported, same-package only.
 var firstInitMarkerRenameHook atomic.Pointer[func(string, string) error]
 
 func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) {
@@ -1192,8 +1195,20 @@ func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) 
 		len(token) == 0 || len(token) > 255 || stateDir == "" {
 		return nil, errors.New("invalid machine diagnostic endpoint, credentials or state directory")
 	}
-	url.Path, url.RawPath = ingestPath, ""
+	// Preserve any path prefix the base URL carries (path-prefixed
+	// reverse-proxy deployments): the ingest route is appended to
+	// the prefix, not substituted for it (F-N-07-09).
+	if url.Path == "" || url.Path == "/" {
+		url.Path = ingestPath
+	} else {
+		url.Path = strings.TrimRight(url.Path, "/") + ingestPath
+	}
+	url.RawPath = ""
 	transport := &http.Transport{MaxIdleConns: 1, IdleConnTimeout: time.Minute}
+	// The diag-* state filenames are a cross-component contract
+	// (internal/machine/machine.go constructs the forensic path
+	// independently) and name the on-disk lineage files: renaming
+	// them would orphan existing lineages (F-N-07-08, frozen).
 	c := &Channel{endpoint: url.String(), token: token, machine: machine,
 		state:         filepath.Join(stateDir, "diag-m1-dropped-"+strconv.Itoa(machine)),
 		forensicState: filepath.Join(stateDir, "diag-forensic-dropped-"+strconv.Itoa(machine)),
@@ -1588,7 +1603,10 @@ func parseForensicStateFile(raw []byte) (forensicStateFile, bool) {
 		if err != nil {
 			return forensicStateFile{}, false
 		}
-		name := key.(string)
+		name, ok := key.(string)
+		if !ok {
+			return forensicStateFile{}, false
+		}
 		if _, exists := fields[name]; exists || len(fields) == 4 {
 			return forensicStateFile{}, false
 		}
@@ -1978,6 +1996,11 @@ func (c *Channel) persistSnapshot(request forensicPersistRequest) error {
 		return errors.New("stale forensic persist sequence below confirmed watermark")
 	}
 	c.forensicSeq = max(c.forensicSeq, request.seq)
+	// The persisted Seq is the lifted in-memory sequence, not the
+	// request's older one: writing request.seq after the lift would
+	// persist a regressed sequence that a restart would accept,
+	// breaking persisted monotonicity (F-N-07-13).
+	seq := c.forensicSeq
 	c.persistenceMu.Unlock()
 	if c.forensicPersistFn != nil {
 		if err := c.forensicPersistFn(); err != nil {
@@ -1988,13 +2011,13 @@ func (c *Channel) persistSnapshot(request forensicPersistRequest) error {
 		if request.value >= c.forensicPersisted {
 			c.forensicPersisted = request.value
 			c.publishedTotal = request.value
-			c.forensicPersistedSeq = max(c.forensicPersistedSeq, request.seq)
+			c.forensicPersistedSeq = max(c.forensicPersistedSeq, seq)
 		}
 		c.persistenceMu.Unlock()
 		return nil
 	}
 	state := forensicStateFile{
-		Value: request.value, Seq: request.seq, CleanShutdown: request.clean,
+		Value: request.value, Seq: seq, CleanShutdown: request.clean,
 		CounterBaseUnverified: c.historicalUnverified,
 	}
 	if err := c.writeForensicState(state); err != nil {
@@ -2005,7 +2028,7 @@ func (c *Channel) persistSnapshot(request forensicPersistRequest) error {
 	if request.value >= c.forensicPersisted {
 		c.forensicPersisted = request.value
 		c.publishedTotal = request.value
-		c.forensicPersistedSeq = max(c.forensicPersistedSeq, request.seq)
+		c.forensicPersistedSeq = max(c.forensicPersistedSeq, seq)
 	}
 	c.persistenceMu.Unlock()
 	return nil
@@ -2162,6 +2185,19 @@ func (c *Channel) observeForensicWindow(start time.Time, node int) {
 	c.forensicQueue.mu.Unlock()
 }
 
+// forensicQueueSnapshot reads c.forensicQueue under queueMu, the
+// same lock the lazy writers in enqueueForensic and
+// observeForensicWindow hold: unsynchronised reads of the field
+// (Run's send loop, prepareFinalPersist, shutdown) raced those
+// writes on embedded/test-constructed channels (F-N-07-14).
+// Production NewChannel channels pre-build the queue, so the
+// snapshot is the pre-built queue there.
+func (c *Channel) forensicQueueSnapshot() *reportQueue {
+	c.queueMu.Lock()
+	defer c.queueMu.Unlock()
+	return c.forensicQueue
+}
+
 func (c *Channel) evictForensicForM1(incomingReports, incomingBytes int) {
 	if c.forensicQueue == nil {
 		return
@@ -2187,7 +2223,8 @@ func (c *Channel) prepareFinalPersist() (forensicPersistRequest, bool) {
 	if state != SubsystemDraining && state != SubsystemPersisting {
 		return forensicPersistRequest{}, false
 	}
-	shardsTerminal := !c.forensicPending.Load() && (c.forensicQueue == nil || c.forensicQueue.len() == 0)
+	forensicQueue := c.forensicQueueSnapshot()
+	shardsTerminal := !c.forensicPending.Load() && (forensicQueue == nil || forensicQueue.len() == 0)
 	c.persistenceMu.Lock()
 	defer c.persistenceMu.Unlock()
 	if c.forensicFrozen.Load() {
@@ -2295,7 +2332,7 @@ func (c *Channel) Run(ctx context.Context) {
 			forensicInFlight = false
 			finishForensic(result, false)
 		case now := <-ticker.C:
-			m1Persisted := c.persist() == nil
+			m1Persisted := c.persistM1() == nil
 			if pending == nil {
 				if report, ok := c.queue.pop(); ok {
 					pending = &report
@@ -2319,8 +2356,8 @@ func (c *Channel) Run(ctx context.Context) {
 				nextM1 = time.Now()
 				continue
 			}
-			if pendingForensic == nil && c.forensicQueue != nil {
-				pendingForensic, _, pendingForensicHandle, _ = c.forensicQueue.popForensicWithCharge()
+			if pendingForensic == nil && c.forensicQueueSnapshot() != nil {
+				pendingForensic, _, pendingForensicHandle, _ = c.forensicQueueSnapshot().popForensicWithCharge()
 				c.forensicPending.Store(pendingForensic != nil)
 			}
 			if pendingForensic != nil && !forensicInFlight &&
@@ -2380,8 +2417,15 @@ func (c *Channel) shutdown(pending *Report, pendingForensic *ForensicReport, pen
 		if result == ExitCleanStop {
 			c.setSubsystemState(SubsystemStopped)
 		} else {
+			// Non-clean exits terminate at STOPPED_UNCLEAN: the
+			// frozen transition matrix (LIFE-L1) gives it no
+			// outgoing edge, so it is a terminal state, not a
+			// waypoint to STOPPED (F-N-07-16). The second call
+			// covers only the DEGRADED_DISABLED origin, whose
+			// sole legal exit is STOPPED; from DRAINING or
+			// PERSISTING it is a no-op after the first call.
 			c.setSubsystemState(SubsystemStoppedUnclean)
-			c.setSubsystemState(SubsystemStopped) // DEGRADED_DISABLED
+			c.setSubsystemState(SubsystemStopped)
 		}
 		release := func() {
 			if unsentAckHandle != 0 {
@@ -2416,7 +2460,12 @@ func (c *Channel) shutdown(pending *Report, pendingForensic *ForensicReport, pen
 	if c.currentSubsystemState() == SubsystemInit {
 		c.setSubsystemState(SubsystemDegradedDisabled)
 	}
-	c.setSubsystemState(SubsystemDraining)
+	// DRAINING is reachable only from ACTIVE (frozen matrix,
+	// LIFE-L1). INIT and DEGRADED_DISABLED origins have no live
+	// lineage to finalize — persistSnapshot refuses degraded
+	// writes — so their final forensic persist is intentionally
+	// skipped and the exit settles UNCLEAN below (F-N-07-17).
+	draining := c.setSubsystemState(SubsystemDraining)
 	c.queueMu.Unlock()
 	c.logSubsystemState()
 	if inFlight {
@@ -2430,10 +2479,19 @@ func (c *Channel) shutdown(pending *Report, pendingForensic *ForensicReport, pen
 				// Settle the late delivery exactly as an on-time
 				// shutdown settlement would: an unaccepted shard is
 				// a counted forensic drop, not a silent release
-				// (F-N-05-61).
-				result := <-delivery
-				if !result.accepted {
-					c.recordForensicDrop()
+				// (F-N-05-61). The wait is bounded by the exit
+				// budget: if no result ever arrives (a sender
+				// goroutine that died without sending), the budget
+				// handle is still released and the pending flag
+				// cleared instead of leaking both forever
+				// (F-N-07-18). An unarrived result is not counted
+				// as a drop: its acceptance is unknown.
+				select {
+				case result := <-delivery:
+					if !result.accepted {
+						c.recordForensicDrop()
+					}
+				case <-time.After(c.exitBudget()):
 				}
 				agentForensicBudget.releaseHandle(pendingHandle)
 				c.forensicPending.Store(false)
@@ -2458,19 +2516,21 @@ func (c *Channel) shutdown(pending *Report, pendingForensic *ForensicReport, pen
 		c.recordForensicDrop()
 		c.forensicPending.Store(false)
 	}
-	if c.forensicQueue != nil {
-		for n := c.forensicQueue.drain(); n > 0; n-- {
+	if forensicQueue := c.forensicQueueSnapshot(); forensicQueue != nil {
+		for n := forensicQueue.drain(); n > 0; n-- {
 			c.recordForensicDrop()
 		}
 	}
 	if expired() {
 		return
 	}
-	_ = c.persist()
+	_ = c.persistM1()
 	if expired() {
 		return
 	}
-	c.setSubsystemState(SubsystemPersisting)
+	if draining {
+		c.setSubsystemState(SubsystemPersisting)
+	}
 	c.logSubsystemState()
 
 	request, ok := c.prepareFinalPersist()
@@ -2550,13 +2610,19 @@ func (c *Channel) shutdown(pending *Report, pendingForensic *ForensicReport, pen
 // or a second object is not a well-formed ACK and must not be treated
 // as acceptance (F-N-05-77).
 type ingestAck struct {
-	Ack  bool
-	Code string
+	Ack  bool   `json:"ack"`
+	Code string `json:"code"`
 }
 
 func decodeIngestAck(body io.Reader) (ingestAck, bool) {
 	var ack ingestAck
 	decoder := json.NewDecoder(io.LimitReader(body, 16<<10))
+	// Strict means strict: unknown fields are rejected, so a panel
+	// response whose shape drifts is not silently accepted as an
+	// ACK via case-insensitive field matching (F-N-07-19). Field
+	// names still match the json tags case-insensitively, which
+	// covers the capitalised spelling in the wire contract tests.
+	decoder.DisallowUnknownFields()
 	if decoder.Decode(&ack) != nil {
 		return ack, false
 	}
@@ -2663,6 +2729,23 @@ func (c *Channel) sendForensic(ctx context.Context, r ForensicReport) (retry, ac
 		c.sampleResponse(resp, time.Since(start), time.Now())
 	}
 	return false, accepted
+}
+
+// persistM1 persists the M1 drop counter and reports a failure on
+// the lifecycle log channel instead of swallowing it: a persist
+// that keeps failing otherwise stranded reports until TTL with no
+// operator-visible signal, and the final shutdown persist dropped
+// its error entirely (F-N-07-15). The send is non-blocking, like
+// logSubsystemState, so a full log channel never stalls delivery.
+func (c *Channel) persistM1() error {
+	err := c.persist()
+	if err != nil && c.stateLog != nil {
+		select {
+		case c.stateLog <- "persist=m1 error=" + err.Error():
+		default:
+		}
+	}
+	return err
 }
 
 func (c *Channel) persist() error {
