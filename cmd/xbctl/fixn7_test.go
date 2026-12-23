@@ -33,6 +33,17 @@ func TestWriteRootConfigPreservesFields(t *testing.T) {
 	if err := writeRootConfig(path, root); err != nil {
 		t.Fatal(err)
 	}
+	// F-N-01-03 (write side): config.Config.InstanceID is yaml:"-" and is
+	// re-derived by LoadRoot (assignInstanceIDs/AutoInstanceID), so the
+	// writable round-trip cannot return it; what writeRootConfig must not
+	// lose is the id it stamps into the file itself.
+	written, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(written), "id: inst-1") {
+		t.Fatalf("instance id lost on rewrite: %s", written)
+	}
 	loaded, err := loadWritableRootConfig(path)
 	if err != nil {
 		t.Fatal(err)
@@ -43,10 +54,27 @@ func TestWriteRootConfigPreservesFields(t *testing.T) {
 	if loaded.Log3.DataDir != "/var/log3" {
 		t.Fatalf("top-level log3 lost: %+v", loaded.Log3)
 	}
-	if loaded.Kernel.GeoDataDir != "/geo" || loaded.Kernel.CustomConfig != "/custom.json" {
+	if loaded.Kernel.Type != "singbox" || loaded.Kernel.LogLevel != "warn" || loaded.Kernel.ConfigDir != "/etc/xboard-node" || loaded.Kernel.GeoDataDir != "/geo" || loaded.Kernel.CustomConfig != "/custom.json" {
 		t.Fatalf("shared kernel fields lost: %+v", loaded.Kernel)
 	}
+	// F-N-01-08: assert the instance count first so a lost instance
+	// fails with a diagnostic instead of an index-out-of-range panic.
+	if len(loaded.Instances) != 1 {
+		t.Fatalf("instances lost on rewrite: got %d, want 1", len(loaded.Instances))
+	}
 	got := loaded.Instances[0]
+	if got.HealthPort != 65531 {
+		t.Fatalf("instance health_port lost: %d", got.HealthPort)
+	}
+	if got.Panel.URL != "https://panel.example.com" {
+		t.Fatalf("instance panel url lost: %q", got.Panel.URL)
+	}
+	if got.Panel.NodeID != 7 {
+		t.Fatalf("instance panel node_id lost: %d", got.Panel.NodeID)
+	}
+	if got.Kernel.Type != "singbox" || got.Kernel.ConfigDir != "/etc/xboard-node/instances/inst-1" {
+		t.Fatalf("instance kernel fields lost: %+v", got.Kernel)
+	}
 	if got.Panel.Token != "direct-token" {
 		t.Fatalf("direct panel token lost on rewrite")
 	}
@@ -87,6 +115,15 @@ func TestPruneCredentialKeysKeepsSharedKey(t *testing.T) {
 	if strings.Contains(string(data), "OTHER_KEY") {
 		t.Fatalf("unshared removed key should be pruned: %q", data)
 	}
+	// F-N-01-09: pruning rewrites the credentials file; its 0600
+	// permissions must survive the rewrite.
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("credentials file perm widened by prune: %o", info.Mode().Perm())
+	}
 }
 
 // F-N-01-77 regression: replacing an instance keeps stored fields the
@@ -98,7 +135,7 @@ func TestPreserveInstanceFields(t *testing.T) {
 	prev.Standalone = &config.StandaloneConfig{Enabled: true}
 	next := config.Config{}
 	preserveInstanceFields(&next, prev)
-	if next.Cert.Domain != "node.example.com" || len(next.Nodes) != 1 || next.Standalone == nil {
+	if next.Cert.Domain != "node.example.com" || len(next.Nodes) != 1 || next.Nodes[0].NodeID != 3 || next.Standalone == nil || !next.Standalone.Enabled {
 		t.Fatalf("fields not preserved: %+v", next)
 	}
 }
