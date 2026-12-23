@@ -20,7 +20,7 @@ import (
 )
 
 func TestAggregatorRetainsIndependentFactsForSameDomain(t *testing.T) {
-	// Setup errors are checked, not discarded (NU-6 M-3571): a
+	// Setup errors are checked, not discarded: a
 	// failed NewRing used to leave a nil ring whose panic hid the
 	// real setup problem.
 	r, err := NewRing(t.TempDir(), 12, "secret")
@@ -30,10 +30,10 @@ func TestAggregatorRetainsIndependentFactsForSameDomain(t *testing.T) {
 	a := NewAggregator(r, 1, 7)
 	h := HourStart(time.Now())
 	a.Record(Observation{Window: h, UserID: 1, DestDomain: "example.com", DestPort: 443, FactSource: "requested_domain", Sessions: 1})
-	a.Record(Observation{Window: h, UserID: 1, DestIP: "8.8.8.8", DestPort: 443, FactSource: "requested_ip", Sessions: 1})
+	a.Record(Observation{Window: h, UserID: 1, DestIP: "192.0.2.8", DestPort: 443, FactSource: "requested_ip", Sessions: 1})
 	a.Record(Observation{Window: h, UserID: 1, DestDomain: "example.com", DestIP: "", DestPort: 443, FactSource: "dns_query", Sessions: 1})
 	a.Record(Observation{Window: h, UserID: 1, DestDomain: "sni.example", DestPort: 443, FactSource: "sni_observed", Sessions: 1})
-	a.Record(Observation{Window: h, UserID: 1, DestDomain: "example.com", DestPort: 443, FactSource: "requested_domain", ResolvedIPs: []string{"1.2.3.4"}, Sessions: 1})
+	a.Record(Observation{Window: h, UserID: 1, DestDomain: "example.com", DestPort: 443, FactSource: "requested_domain", ResolvedIPs: []string{"192.0.2.34"}, Sessions: 1})
 	if err := a.Flush(); err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +56,10 @@ func TestAggregatorRetainsIndependentFactsForSameDomain(t *testing.T) {
 }
 
 func TestTopKOverflowAccounting(t *testing.T) {
-	r, _ := NewRing(t.TempDir(), 1, "token")
+	r, err := NewRing(t.TempDir(), 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
 	a := NewAggregator(r, 1, 1)
 	h := HourStart(time.Now())
 	for i := 0; i < TopK+20; i++ {
@@ -64,7 +67,7 @@ func TestTopKOverflowAccounting(t *testing.T) {
 		if i < 20 {
 			quality = 0
 		}
-		// Realistic distinct domains (NU-6 M-3542): the fixture
+		// Realistic distinct domains: the fixture
 		// used string(rune(i)), i.e. control characters and
 		// NUL bytes as "domains", which no real observation
 		// can contain.
@@ -73,9 +76,10 @@ func TestTopKOverflowAccounting(t *testing.T) {
 	if err := a.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	rows, _ := r.ReadSlice([]int{9}, h, h.Add(time.Hour))
-	var overflow Omit
-	_ = overflow
+	rows, err := r.ReadSlice([]int{9}, h, h.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
 	var overflowCount int64
 	for _, row := range rows {
 		if row.Overflow {
@@ -98,7 +102,10 @@ func TestTopKOverflowAccounting(t *testing.T) {
 }
 
 func TestTopKOverflowKeepsAttributionGroupsSeparate(t *testing.T) {
-	r, _ := NewRing(t.TempDir(), 1, "token")
+	r, err := NewRing(t.TempDir(), 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
 	a := NewAggregator(r, 1, 1)
 	h := HourStart(time.Now())
 	for _, attribution := range []struct {
@@ -137,8 +144,6 @@ func TestTopKOverflowKeepsAttributionGroupsSeparate(t *testing.T) {
 		}
 	}
 }
-
-type Omit struct{}
 
 func TestRingEvictionAndEncryptedRoundTrip(t *testing.T) {
 	dir := t.TempDir()
@@ -380,19 +385,27 @@ func TestPinSliceDoesNotExtendExistingPin(t *testing.T) {
 	if err := r.PinSlice("same-command", []int{1}, start, end); err != nil {
 		t.Fatal(err)
 	}
-	// The key comes from the production helper (NU-6 M-3545),
+	// The key comes from the production helper,
 	// not a hand-copied format string that drifts from pinKey.
 	key := r.pinKey("same-command", start, end)
-	firstUntil := r.pinSpecs[key].until
-	time.Sleep(10 * time.Millisecond)
+	// Deterministic non-extension check: plant a sentinel expiry
+	// that no now+PinTTL computation could produce, instead of
+	// advancing the wall clock with a sleep (whose scheduling
+	// drift could make the two computed expiries compare equal
+	// or unequal for the wrong reason). A re-pin that extended
+	// the pin would overwrite the sentinel in both maps.
+	sentinel := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	r.pins[key] = sentinel
+	r.pinSpecs[key].until = sentinel
+	firstUntil := sentinel
 	if err := r.PinSlice("same-command", []int{1}, start, end); err != nil {
 		t.Fatal(err)
 	}
 	if got := r.pinSpecs[key].until; !got.Equal(firstUntil) {
 		t.Fatalf("pin expiry extended: first=%s second=%s", firstUntil, got)
 	}
-	// A re-pin naming a DIFFERENT user set is refused (NU-6
-	// M-3477): the idempotency key is command+window, and the
+	// A re-pin naming a DIFFERENT user set is refused:
+	// the idempotency key is command+window, and the
 	// pin used to silently keep serving the first set.
 	if err := r.PinSlice("same-command", []int{1, 2}, start, end); err == nil {
 		t.Fatal("re-pin with a different user set was silently accepted")
@@ -426,7 +439,7 @@ func TestPinSliceExistingLivePinBypassesRetentionGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Same user set as the stored pin: a re-pin with a different
-	// set is refused since NU-6 M-3477 (see
+	// set is refused (see
 	// TestPinSliceDoesNotExtendExistingPin).
 	if err := r.PinSlice("existing-old", []int{1}, start, end); err != nil {
 		t.Fatalf("live existing pin was rejected past retention: %v", err)
@@ -492,8 +505,14 @@ func TestEvictionResyncCountsLivePinStateAndPayload(t *testing.T) {
 }
 
 func TestKeyDerivationAndEncryptDecrypt(t *testing.T) {
-	k1, _ := DeriveKey(99, "secret")
-	k2, _ := DeriveKey(99, "secret")
+	k1, err := DeriveKey(99, "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	k2, err := DeriveKey(99, "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if k1 != k2 {
 		t.Fatal("derivation not deterministic")
 	}
@@ -512,13 +531,16 @@ func TestKeyDerivationAndEncryptDecrypt(t *testing.T) {
 
 func TestFreezeClientSuccessAndNoPrecommandTraffic(t *testing.T) {
 	dir := t.TempDir()
-	r, _ := NewRing(dir, 7, "token")
+	r, err := NewRing(dir, 7, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
 	h := HourStart(time.Now())
 	row := Row{WindowStartUTC: h.Format(time.RFC3339), NodeID: 3, UserID: 5, AgentGeneration: 1, DestDomain: "freeze.invalid", DestPort: 443, FactSource: "requested_domain", Sessions: 1, Category: ""}
 	if err := r.Append(row); err != nil {
 		t.Fatal(err)
 	}
-	// Handler counters are atomic (NU-6 M-3552): the handler runs
+	// Handler counters are atomic: the handler runs
 	// on server goroutines and the plain ints raced with the test
 	// goroutine's reads.
 	var slicePosts, acked, commands atomic.Int32
@@ -562,10 +584,10 @@ func TestFreezeHashMismatchRetriesThenAckFailed(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := HourStart(time.Now())
-	// The setup Append is checked (NU-6 M-3572): discarding its
+	// The setup Append is checked: discarding its
 	// error made later assertions fail for the wrong reason when
 	// the fixture row was never written.
-	if err := r.Append(Row{WindowStartUTC: h.Format(time.RFC3339), UserID: 1, FactSource: "requested_ip", DestIP: "1.1.1.1"}); err != nil {
+	if err := r.Append(Row{WindowStartUTC: h.Format(time.RFC3339), UserID: 1, FactSource: "requested_ip", DestIP: "192.0.2.1"}); err != nil {
 		t.Fatal(err)
 	}
 	var attempts, failed atomic.Int32
@@ -671,7 +693,7 @@ func TestFreezeCommandNodeScopeAcksFailedWithoutPin(t *testing.T) {
 	r.mu.Lock()
 	pins := len(r.pinSpecs)
 	r.mu.Unlock()
-	// Since NU-6 M-3435 the wrong-node command is answered with a
+	// The wrong-node command is answered with a
 	// failed ack (so the panel stops re-issuing it) instead of
 	// being silently skipped; it still creates no pin and uploads
 	// no slice.
@@ -686,7 +708,7 @@ func TestFreezeAckFailureKeepsPinAndAckPrecedesUnpin(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := HourStart(time.Now())
-	// The setup Append is checked (NU-6 M-3541), like M-3571.
+	// The setup Append is checked.
 	if err := r.Append(Row{WindowStartUTC: h.Format(time.RFC3339), UserID: 5, FactSource: "requested_ip"}); err != nil {
 		t.Fatal(err)
 	}
@@ -997,7 +1019,10 @@ func TestFreezeFailedTerminalAckKeepsPin(t *testing.T) {
 
 func TestReadSliceCorruptWindowRecordReturnsError(t *testing.T) {
 	dir := t.TempDir()
-	r, _ := NewRing(dir, 1, "token")
+	r, err := NewRing(dir, 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
 	h := HourStart(time.Now())
 	if err := r.Append(Row{WindowStartUTC: h.Format(time.RFC3339), UserID: 1, FactSource: "requested_ip"}); err != nil {
 		t.Fatal(err)
@@ -1017,10 +1042,13 @@ func TestReadSliceCorruptWindowRecordReturnsError(t *testing.T) {
 func TestRingHardCapReturnsErrRingFullWhenAllCandidatesPinned(t *testing.T) {
 	dir := t.TempDir()
 	h := HourStart(time.Now())
-	row := Row{WindowStartUTC: h.Format(time.RFC3339), NodeID: 1, UserID: 1, FactSource: "requested_ip", DestIP: "1.1.1.1"}
-	encoded, _ := json.Marshal(row)
-	// The frame size is measured through the real Encrypt path
-	// (NU-6 M-3543): the nonce/tag overhead used to be hardcoded
+	row := Row{WindowStartUTC: h.Format(time.RFC3339), NodeID: 1, UserID: 1, FactSource: "requested_ip", DestIP: "192.0.2.1"}
+	encoded, err := json.Marshal(row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The frame size is measured through the real Encrypt path:
+	// the nonce/tag overhead used to be hardcoded
 	// as 12+16, which silently breaks if the AEAD ever changes.
 	frame, err := Encrypt([32]byte{}, encoded)
 	if err != nil {
@@ -1057,7 +1085,7 @@ func TestRingEvictionResyncsByteAccountingBeforeCapacityCheck(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := HourStart(time.Now())
-	row := Row{WindowStartUTC: h.Format(time.RFC3339), NodeID: 1, UserID: 1, FactSource: "requested_ip", DestIP: "1.1.1.1"}
+	row := Row{WindowStartUTC: h.Format(time.RFC3339), NodeID: 1, UserID: 1, FactSource: "requested_ip", DestIP: "192.0.2.1"}
 	if err := r.Append(row); err != nil {
 		t.Fatal(err)
 	}
@@ -1111,10 +1139,10 @@ func TestRingEvictionResyncsByteAccountingBeforeCapacityCheck(t *testing.T) {
 	if err := r.Append(row); !errors.Is(err, ErrRingFull) {
 		t.Fatalf("Append error=%v want ErrRingFull after accounting resync", err)
 	}
-	// Dropped is 2 since NU-6 M-3451: the Evict above removed the
+	// Dropped is 2: the Evict above removed the
 	// first record under capacity pressure (counted as dropped),
 	// and this refused append is the second counted loss. The
-	// pre-NU-6 expectation of 1 predates eviction drop counting.
+	// earlier expectation of 1 predates eviction drop counting.
 	if got := r.Stats(); got.Bytes != actualBytes || got.Dropped != 2 {
 		t.Fatalf("ring stats after rejected append: %+v, want bytes=%d and dropped=2", got, actualBytes)
 	}
@@ -1306,7 +1334,10 @@ func regularDirectoryBytes(t *testing.T, dir string) int64 {
 }
 
 func TestEvidenceQualityMergesByMinimum(t *testing.T) {
-	r, _ := NewRing(t.TempDir(), 1, "token")
+	r, err := NewRing(t.TempDir(), 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
 	a := NewAggregator(r, 1, 1)
 	h := HourStart(time.Now())
 	obs := Observation{Window: h, UserID: 1, DestDomain: "quality.example", FactSource: "requested_domain", EvidenceQuality: 1}
@@ -1326,7 +1357,10 @@ func TestEvidenceQualityMergesByMinimum(t *testing.T) {
 }
 
 func TestAggregatorKeyIncludesAgentGeneration(t *testing.T) {
-	r, _ := NewRing(t.TempDir(), 1, "token")
+	r, err := NewRing(t.TempDir(), 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
 	a := NewAggregator(r, 1, 1)
 	h := HourStart(time.Now())
 	for _, generation := range []int{1, 2} {
@@ -1342,7 +1376,6 @@ func TestFreezePollOnceConcurrentCallReturnsImmediately(t *testing.T) {
 	release := make(chan struct{})
 	// The handler may be entered more than once across retries;
 	// close(entered) is once-guarded and the counter is atomic
-	// (NU-6 M-3561, same defect class as M-3552).
 	var enteredOnce sync.Once
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
@@ -1374,7 +1407,7 @@ func TestFreezeStopWaitsForInFlightUploadAndAck(t *testing.T) {
 	releaseUpload := make(chan struct{})
 	ackFinished := make(chan struct{})
 	// The upload/ack handlers can be re-entered by retries, so
-	// the signal closes are once-guarded (NU-6 M-3567/M-3568).
+	// the signal closes are once-guarded.
 	var enteredOnce, ackOnce sync.Once
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
 		switch rq.URL.Path {
@@ -1408,7 +1441,7 @@ func TestFreezeStopWaitsForInFlightUploadAndAck(t *testing.T) {
 		close(stopFinished)
 	}()
 	// Deterministic ordering instead of a wall-clock negative
-	// assertion (NU-6 M-3569): the upload handler is blocked on
+	// assertion: the upload handler is blocked on
 	// releaseUpload, which only this goroutine closes, so neither
 	// PollOnce nor Stop can complete before it is closed — any
 	// completion observed here is a real ordering violation, not
@@ -1461,7 +1494,10 @@ func TestFreezePollOnceAfterStopDoesNothing(t *testing.T) {
 }
 
 func TestFreezeStartEvictsRetentionWithoutWrites(t *testing.T) {
-	r, _ := NewRing(t.TempDir(), 1, "token")
+	r, err := NewRing(t.TempDir(), 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
 	old := HourStart(time.Now().Add(-Retention - time.Hour))
 	if err := r.Append(Row{WindowStartUTC: old.Format(time.RFC3339), UserID: 1, FactSource: "requested_ip"}); err != nil {
 		t.Fatal(err)
@@ -1500,8 +1536,8 @@ func TestFreezeEvictionStepEvictsRowsAddedAfterStart(t *testing.T) {
 	if err := r.Append(Row{WindowStartUTC: old.Format(time.RFC3339), UserID: 1, FactSource: "requested_ip"}); err != nil {
 		t.Fatal(err)
 	}
-	// The eviction step the ticker runs is invoked directly
-	// (NU-6 M-3570): the previous shape polled DiskBytes against
+	// The eviction step the ticker runs is invoked directly:
+	// the previous shape polled DiskBytes against
 	// a 1-second wall-clock deadline and flaked under load.
 	c.evictRetention()
 	if got := r.DiskBytes(); got != 0 {
@@ -1510,7 +1546,10 @@ func TestFreezeEvictionStepEvictsRowsAddedAfterStart(t *testing.T) {
 }
 
 func TestAggregatorBudgetCapFoldsStatsAndOverflow(t *testing.T) {
-	r, _ := NewRing(t.TempDir(), 1, "token")
+	r, err := NewRing(t.TempDir(), 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
 	a := NewAggregator(r, 1, 1)
 	h := HourStart(time.Now())
 	normalRowLimit := (MemoryBudget - overflowReserve - FlushWorkspaceReserve - rowMemoryCost) / rowMemoryCost
@@ -1690,7 +1729,7 @@ func TestAggregatorFoldedHashLogDeduplicatesAcrossFlush(t *testing.T) {
 	if err := a.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	// Since NU-6 M-3520/M-3523 a successful Flush CONSUMES the
+	// A successful Flush CONSUMES the
 	// spill log and accumulates its distinct count: the log used
 	// to be preserved forever, recounted on every Flush and
 	// growing to the folded-log cap. Dedup across flushes is now
@@ -1814,10 +1853,12 @@ func TestAggregatorFlushFailureRetriesOnlyUnappendedRows(t *testing.T) {
 	dir := t.TempDir()
 	h := HourStart(time.Now())
 	fillerName := fmt.Sprintf("%020d-%08d-%08d-%08d.bin", h.Unix(), 1, 1, time.Now().UnixNano())
-	row := Row{WindowStartUTC: h.Format(time.RFC3339), NodeID: 1, UserID: 1, FactSource: "requested_ip", DestIP: "1.1.1.1", Sessions: 1}
-	encoded, _ := json.Marshal(row)
-	// Measured through Encrypt, not a hardcoded 12+16 (NU-6
-	// M-3544, same defect class as M-3543).
+	row := Row{WindowStartUTC: h.Format(time.RFC3339), NodeID: 1, UserID: 1, FactSource: "requested_ip", DestIP: "192.0.2.1", Sessions: 1}
+	encoded, err := json.Marshal(row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Measured through Encrypt, not a hardcoded 12+16.
 	frame, err := Encrypt([32]byte{}, encoded)
 	if err != nil {
 		t.Fatal(err)
@@ -1841,8 +1882,8 @@ func TestAggregatorFlushFailureRetriesOnlyUnappendedRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := NewAggregator(r, 1, 1)
-	a.Record(Observation{Window: h, UserID: 1, FactSource: "requested_ip", DestIP: "1.1.1.1", Sessions: 1})
-	a.Record(Observation{Window: h, UserID: 1, FactSource: "requested_ip", DestIP: "2.2.2.2", Sessions: 1})
+	a.Record(Observation{Window: h, UserID: 1, FactSource: "requested_ip", DestIP: "192.0.2.1", Sessions: 1})
+	a.Record(Observation{Window: h, UserID: 1, FactSource: "requested_ip", DestIP: "192.0.2.2", Sessions: 1})
 	beforeFlush := a.memoryBytes
 	if err := a.Flush(); !errors.Is(err, ErrRingFull) {
 		t.Fatalf("first flush error=%v want ErrRingFull", err)
@@ -1867,13 +1908,16 @@ func TestAggregatorFlushFailureRetriesOnlyUnappendedRows(t *testing.T) {
 	for _, got := range rows {
 		counts[got.DestIP]++
 	}
-	if counts["1.1.1.1"] != 1 || counts["2.2.2.2"] != 1 {
+	if counts["192.0.2.1"] != 1 || counts["192.0.2.2"] != 1 {
 		t.Fatalf("retry duplicated or lost rows: %+v", counts)
 	}
 }
 
 func TestPinTTL(t *testing.T) {
-	r, _ := NewRing(t.TempDir(), 1, "token")
+	r, err := NewRing(t.TempDir(), 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
 	h := HourStart(time.Now())
 	if err := r.PinSlice("ttl", []int{1}, h, h.Add(time.Hour)); err != nil {
 		t.Fatal(err)
@@ -1933,9 +1977,12 @@ func TestCapacityBaselineReplay(t *testing.T) {
 		}
 	}
 	b := r.DiskBytes()
-	canonical, _ := CanonicalRows([]Row{{NodeID: 99, UserID: 1, DestDomain: "capacity.example", DestPort: 443, FactSource: "requested_domain", Sessions: 1, Established: 1, BytesUp: 100, BytesDown: 200, EvidenceQuality: 1, Category: ""}})
+	canonical, err := CanonicalRows([]Row{{NodeID: 99, UserID: 1, DestDomain: "capacity.example", DestPort: 443, FactSource: "requested_domain", Sessions: 1, Established: 1, BytesUp: 100, BytesDown: 200, EvidenceQuality: 1, Category: ""}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Logf("replay rows=%d disk_bytes=%d canonical_payload_bytes=%d encrypted_frame_baseline=%d", rows, b, len(canonical), b/int64(rows))
-	// Assertions (NU-6 M-3565): the replay used to be Logf-only,
+	// Assertions: the replay used to be Logf-only,
 	// so a frame-size or accounting regression passed silently.
 	// Every appended row has identical shape except the UserID
 	// digit count (i%64: 10 one-digit and 54 two-digit ids per
@@ -2011,7 +2058,7 @@ func TestBudgetABMeasurement(t *testing.T) {
 		}
 	})
 	t.Logf("A/B heap delta bytes disabled=%d enabled_idle=%d enabled_loaded=%d", disabled, idle, loaded)
-	// Assertions (NU-6 M-3566): the A/B measurement used to be
+	// Assertions: the A/B measurement used to be
 	// Logf-only. The loaded aggregator must account strictly more
 	// than the idle one and must stay inside the memory budget.
 	if got := loadedAgg.Stats().MemoryBytes; got > MemoryBudget {
