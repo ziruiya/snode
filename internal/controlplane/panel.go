@@ -218,7 +218,17 @@ func (p *PanelControlPlane) newPushClient(metricsFn func() map[string]interface{
 }
 
 func TranslateWSEvent(event panel.WSEvent, kcfg config.KernelConfig) (Event, error) {
-	translated := Event{Session: event.Session, StateRevision: event.StateRevision, BaseRevision: event.BaseRevision, Type: EventType(event.Type), DeltaAction: event.DeltaAction, DeviceUsers: event.DeviceUsers}
+	translated := Event{Session: event.Session, StateRevision: event.StateRevision, BaseRevision: event.BaseRevision, Type: EventType(event.Type), DeltaAction: event.DeltaAction}
+	if event.DeviceUsers != nil {
+		// F-N-05-19: deep-copy the device map. Handing the WS layer's map
+		// through by reference lets later reuse/mutation of that map
+		// rewrite an already-delivered event's device data.
+		cloned := make(map[int][]string, len(event.DeviceUsers))
+		for id, devices := range event.DeviceUsers {
+			cloned[id] = append([]string(nil), devices...)
+		}
+		translated.DeviceUsers = cloned
+	}
 	if event.Config != nil {
 		var err error
 		translated.Config, err = model.NodeSpecFromPanelValidated(event.Config, kcfg)

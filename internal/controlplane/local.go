@@ -12,6 +12,10 @@ type LocalControlPlane struct {
 	cfg *config.Config
 }
 
+// NewLocalControlPlane wraps cfg for standalone mode. A nil cfg is
+// accepted here (other constructors in this package also defer
+// validation), but Initial rejects it with an error instead of
+// panicking on a nil dereference (F-N-05-08).
 func NewLocalControlPlane(cfg *config.Config) *LocalControlPlane { return &LocalControlPlane{cfg: cfg} }
 func (l *LocalControlPlane) SupportsPolling() bool               { return false }
 func (l *LocalControlPlane) SupportsDiscovery() bool             { return false }
@@ -19,6 +23,9 @@ func (l *LocalControlPlane) SupportsReporting() bool             { return false 
 func (l *LocalControlPlane) SupportsDeviceReports() bool         { return false }
 
 func (l *LocalControlPlane) Initial(ctx context.Context, _ func() map[string]interface{}, _ chan<- Event, _ chan<- StatusChange) (Bootstrap, error) {
+	if l == nil || l.cfg == nil {
+		return Bootstrap{}, fmt.Errorf("local control plane: config is nil")
+	}
 	select {
 	case <-ctx.Done():
 		return Bootstrap{}, ctx.Err()

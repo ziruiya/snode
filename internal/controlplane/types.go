@@ -55,7 +55,11 @@ func FullPoll(ctx context.Context) context.Context {
 
 // IsFullPoll reports whether reconciliation requires an unconditional snapshot.
 func IsFullPoll(ctx context.Context) bool {
-	return ctx.Value(fullPollKey{}) != nil
+	if ctx == nil {
+		return false
+	}
+	v, ok := ctx.Value(fullPollKey{}).(bool)
+	return ok && v
 }
 
 type Snapshot struct {

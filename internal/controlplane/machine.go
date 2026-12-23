@@ -45,10 +45,17 @@ func (p *MachinePanelControlPlane) SupportsDiscovery() bool     { return false }
 func (p *MachinePanelControlPlane) SupportsReporting() bool     { return true }
 func (p *MachinePanelControlPlane) SupportsDeviceReports() bool { return p.push != nil }
 
+// Initial fetches the per-node REST snapshot. The metricsFn and events
+// parameters are intentionally unused (F-N-05-11): in machine mode the
+// orchestrator owns the shared WS connection, metrics and event fan-out,
+// so there is nothing per-node to wire them to. They are part of the
+// Source interface signature; statuses is the one channel Initial does
+// consume, via registerFn. Do not read the blank parameters as a missing
+// metrics/event hookup.
 func (p *MachinePanelControlPlane) Initial(
 	ctx context.Context,
-	metricsFn func() map[string]interface{},
-	events chan<- Event,
+	_ func() map[string]interface{},
+	_ chan<- Event,
 	statuses chan<- StatusChange,
 ) (Bootstrap, error) {
 	// In machine mode the orchestrator handles the shared WS handshake, but each
@@ -137,9 +144,15 @@ func (p *MachinePanelControlPlane) Report(payload ReportPayload) error {
 	)
 }
 
-func (p *MachinePanelControlPlane) ReportDevices(push PushClient, devices map[int][]string) {
-	if push != nil {
-		push.SendDeviceReport(devices)
+// ReportDevices sends through the mux-owned push client (p.push), the
+// same field SupportsDeviceReports reports on (F-N-05-12). The caller-
+// supplied push argument is deliberately ignored: gating on one client
+// while sending on another made the declared capability and the actual
+// send path disagree (declared unsupported yet sending, or declared
+// supported yet silently dropping when the argument was nil).
+func (p *MachinePanelControlPlane) ReportDevices(_ PushClient, devices map[int][]string) {
+	if p.push != nil {
+		p.push.SendDeviceReport(devices)
 	}
 }
 

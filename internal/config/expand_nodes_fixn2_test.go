@@ -48,7 +48,7 @@ func TestExpandNodesKernelOverrideWithoutConfigDirIsolates(t *testing.T) {
 		t.Errorf("node 1 override LogLevel lost, got %q", nodes[0].Kernel.LogLevel)
 	}
 	// Cert dir must follow the isolated kernel dir, not the shared base.
-	if want := filepath.Join("/var/lib/xn", "node-1", "certs"); nodes[0].Cert.CertDir != "" && nodes[0].Cert.CertDir != want {
+	if want := filepath.Join("/var/lib/xn", "node-1", "certs"); nodes[0].Cert.CertDir != want {
 		t.Errorf("node 1 CertDir = %q, want %q", nodes[0].Cert.CertDir, want)
 	}
 }

@@ -2,6 +2,7 @@ package controlplane
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -58,17 +59,50 @@ func TestTranslateWSEventRejectsInvalidCustomOutbounds(t *testing.T) {
 	}
 }
 
+// panelTestTokenOK enforces the credential the panel client is expected
+// to send: GET requests carry it as the "token" query parameter
+// (panel.Client.authQuery), POST requests with no payload carry it as a
+// "token" field in the JSON auth body (panel.Client.injectAuth).
+// F-N-05-20: without this check the handlers answered any request, so a
+// client regression that dropped or garbled the token stayed invisible.
+func panelTestTokenOK(r *http.Request) bool {
+	if r.URL.Query().Get("token") == "token" {
+		return true
+	}
+	if r.Body != nil {
+		var body struct {
+			Token string `json:"token"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err == nil && body.Token == "token" {
+			return true
+		}
+	}
+	return false
+}
+
 func newPanelTestServer(configBody string) *httptest.Server {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v2/server/handshake", func(w http.ResponseWriter, r *http.Request) {
+		if !panelTestTokenOK(r) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"websocket":{"enabled":false},"settings":{"push_interval":60,"pull_interval":60}}`))
 	})
 	mux.HandleFunc("/api/v1/server/UniProxy/config", func(w http.ResponseWriter, r *http.Request) {
+		if !panelTestTokenOK(r) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(configBody))
 	})
 	mux.HandleFunc("/api/v1/server/UniProxy/user", func(w http.ResponseWriter, r *http.Request) {
+		if !panelTestTokenOK(r) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"users":[{"id":1,"uuid":"11111111-1111-1111-1111-111111111111"}]}`))
 	})

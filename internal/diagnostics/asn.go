@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/netip"
 	"os"
 	"time"
@@ -253,6 +254,37 @@ func (s *shape) observe(now time.Time, n uint64, upload bool) {
 	}
 }
 
+// mulSatInt, mulSat64 and addSat64 are saturating arithmetic helpers for
+// classify (F-N-05-23). The shape heuristics multiply and add counters
+// that classify's own comment says may be exercised directly with
+// arbitrary values; plain int/uint64 arithmetic wraps on overflow and
+// can make the p2p/gaming comparisons evaluate on wrapped (tiny)
+// numbers. Saturation keeps an overflowing product/sum at the maximum,
+// which preserves the intended ordering for every plausible input.
+func mulSatInt(v, k int) int {
+	if v > 0 && v > math.MaxInt/k {
+		return math.MaxInt
+	}
+	if v < 0 && v < math.MinInt/k {
+		return math.MinInt
+	}
+	return v * k
+}
+
+func mulSat64(v, k uint64) uint64 {
+	if v > math.MaxUint64/k {
+		return math.MaxUint64
+	}
+	return v * k
+}
+
+func addSat64(a, b uint64) uint64 {
+	if a > math.MaxUint64-b {
+		return math.MaxUint64
+	}
+	return a + b
+}
+
 func classify(target category, s shape, duration time.Duration, segments, udp, total int) category {
 	// Count invariants are guaranteed by the collector, but classify is
 	// also exercised directly: impossible counts (negative, or more UDP
@@ -263,9 +295,9 @@ func classify(target category, s shape, duration time.Duration, segments, udp, t
 		return meta
 	case plausible && target == streaming && duration >= 30*time.Second && s.down > 0 && s.up <= s.down/4:
 		return streaming
-	case plausible && s.udp && segments >= 16 && udp*4 >= total*3 && s.in >= 4 && s.out >= 4 && s.small*4 >= s.packets*3:
+	case plausible && s.udp && segments >= 16 && mulSatInt(udp, 4) >= mulSatInt(total, 3) && s.in >= 4 && s.out >= 4 && mulSat64(s.small, 4) >= mulSat64(s.packets, 3):
 		return p2pShape
-	case plausible && s.udp && duration >= 30*time.Second && s.up+s.down <= 64<<10 && s.regular >= 3 && s.regular*4 >= s.gaps*3:
+	case plausible && s.udp && duration >= 30*time.Second && addSat64(s.up, s.down) <= 64<<10 && s.regular >= 3 && mulSat64(s.regular, 4) >= mulSat64(s.gaps, 3):
 		return gaming
 	case target != unclassified:
 		return other

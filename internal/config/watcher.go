@@ -2,6 +2,7 @@ package config
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -30,6 +31,9 @@ type Watcher struct {
 // WatchConfig watches path; invalid reloads are logged and ignored.
 // Stop via Stop() or cancel ctx.
 func WatchConfig(ctx context.Context, path string, onChange func(*Config)) (*Watcher, error) {
+	if onChange == nil {
+		return nil, fmt.Errorf("config watcher: onChange callback must not be nil")
+	}
 	absPath, err := filepath.Abs(path)
 	if err != nil {
 		return nil, err
@@ -62,6 +66,9 @@ func WatchConfig(ctx context.Context, path string, onChange func(*Config)) (*Wat
 
 // WatchConfigRoot publishes normalized instances after validating their layout.
 func WatchConfigRoot(ctx context.Context, path string, onChange func([]*Config)) (*Watcher, error) {
+	if onChange == nil {
+		return nil, fmt.Errorf("config watcher: onChange callback must not be nil")
+	}
 	absPath, err := filepath.Abs(path)
 	if err != nil {
 		return nil, err
@@ -92,11 +99,38 @@ func WatchConfigRoot(ctx context.Context, path string, onChange func([]*Config))
 }
 
 func (w *Watcher) loop(ctx context.Context) {
+	// F-N-05-07: debounce by generation, not timer.Reset. Reset on an
+	// already-fired AfterFunc timer races with its callback and can
+	// schedule one extra reload for the same change. Here every event
+	// bumps seq and arms a fresh timer; a firing timer reloads only if
+	// its generation is still the latest, so one quiet period produces
+	// exactly one reload.
+	var timerMu sync.Mutex
 	var timer *time.Timer
-	defer func() {
+	var seq uint64
+	schedule := func() {
+		timerMu.Lock()
+		defer timerMu.Unlock()
+		seq++
+		my := seq
 		if timer != nil {
 			timer.Stop()
 		}
+		timer = time.AfterFunc(w.debounce, func() {
+			timerMu.Lock()
+			latest := my == seq
+			timerMu.Unlock()
+			if latest {
+				w.reload()
+			}
+		})
+	}
+	defer func() {
+		timerMu.Lock()
+		if timer != nil {
+			timer.Stop()
+		}
+		timerMu.Unlock()
 		w.watcher.Close()
 	}()
 
@@ -118,11 +152,7 @@ func (w *Watcher) loop(ctx context.Context) {
 				continue
 			}
 
-			if timer == nil {
-				timer = time.AfterFunc(w.debounce, w.reload)
-			} else {
-				timer.Reset(w.debounce)
-			}
+			schedule()
 
 		case err, ok := <-w.watcher.Errors:
 			if !ok {

@@ -106,6 +106,30 @@ type StandaloneUser struct {
 	DeviceLimit int    `yaml:"device_limit,omitempty"`
 }
 
+// standaloneUUIDKey canonicalises UUID-shaped values case-insensitively:
+// the same UUID written in upper and lower case is one credential, not
+// two users (F-N-05-05). Non-UUID values (e.g. shadowsocks passwords,
+// where case is significant) keep their exact string as the dedup key.
+func standaloneUUIDKey(s string) string {
+	if len(s) == 36 && s[8] == '-' && s[13] == '-' && s[18] == '-' && s[23] == '-' {
+		isHex := true
+		for i := 0; i < len(s); i++ {
+			if i == 8 || i == 13 || i == 18 || i == 23 {
+				continue
+			}
+			c := s[i]
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+				isHex = false
+				break
+			}
+		}
+		if isHex {
+			return strings.ToLower(s)
+		}
+	}
+	return s
+}
+
 func (c *Config) IsStandalone() bool {
 	return c.Standalone != nil && c.Standalone.Enabled
 }
@@ -178,14 +202,21 @@ func (c *Config) validateStandalone() error {
 		if protocolRequiresUUID(node.Protocol) && !isValidUUIDFormat(user.UUID) {
 			return fmt.Errorf("standalone.users[%d].uuid must be a valid UUID for protocol %q", i, node.Protocol)
 		}
+		if user.SpeedLimit < 0 {
+			return fmt.Errorf("standalone.users[%d].speed_limit must not be negative", i)
+		}
+		if user.DeviceLimit < 0 {
+			return fmt.Errorf("standalone.users[%d].device_limit must not be negative", i)
+		}
 		if _, exists := ids[user.ID]; exists {
 			return fmt.Errorf("standalone.users[%d].id duplicates %d", i, user.ID)
 		}
-		if _, exists := uuids[user.UUID]; exists {
+		key := standaloneUUIDKey(user.UUID)
+		if _, exists := uuids[key]; exists {
 			return fmt.Errorf("standalone.users[%d].uuid duplicates %q", i, user.UUID)
 		}
 		ids[user.ID] = struct{}{}
-		uuids[user.UUID] = struct{}{}
+		uuids[key] = struct{}{}
 	}
 
 	return nil
