@@ -107,6 +107,70 @@ func TestHLLR1BFinalAcceptanceMatrix(t *testing.T) {
 	}
 }
 
+// TestHLLR1BFinalAcceptanceMatrixShort is the -short companion of
+// TestHLLR1BFinalAcceptanceMatrix (F-N-10-01): the full matrix
+// (~7.6e8 adds) stays gated to full test mode, but this scaled matrix
+// uses the same seed, the same cardinality ladder and the same
+// pass-rate thresholds (95% for small cardinalities, 99% for large,
+// exact for cardinality <= 1, mean signed error within +/-0.5) at a
+// reduced trial count, and runs in every mode, so -short runs keep
+// HLL acceptance coverage instead of skipping it entirely. The run
+// is deterministic (fixed seed), so the scaled thresholds are exact
+// for this trial count, not a statistical gamble.
+func TestHLLR1BFinalAcceptanceMatrixShort(t *testing.T) {
+	const (
+		seed   int64 = 0x6c6f67322d696630
+		trials       = 200
+	)
+	rng := rand.New(rand.NewSource(seed))
+	for _, cardinality := range []int{0, 1, 10, 20, 50, 200, 500, 800, 1000, 1100, 1280, 1500, 1800, 2000, 2200, 2400, 2560, 2800, 3000, 5000, 10000} {
+		successes := 0
+		smallSignedErrors := 0.0
+		for trial := 0; trial < trials; trial++ {
+			offset, step := rng.Uint64(), rng.Uint64()|1
+			h := &HyperLogLog{}
+			for i := 0; i < cardinality; i++ {
+				var key [8]byte
+				binary.LittleEndian.PutUint64(key[:], offset+uint64(i)*step)
+				h.Add(key[:])
+			}
+			got := h.Estimate()
+			if cardinality < 200 {
+				difference := int(got) - cardinality
+				smallSignedErrors += float64(difference)
+				if (cardinality <= 1 && difference == 0) ||
+					(cardinality > 1 && absInt(difference) <= 2) {
+					successes++
+				}
+				continue
+			}
+			signed := (float64(got) - float64(cardinality)) / float64(cardinality)
+			if math.Abs(signed) <= 0.12 {
+				successes++
+			}
+		}
+		if cardinality < 200 {
+			minimumPasses := trials * 95 / 100
+			if cardinality <= 1 {
+				minimumPasses = trials
+			}
+			if successes < minimumPasses {
+				t.Errorf("A-05 short p=10 small_cardinality=%d: %d/%d pass, need at least %d",
+					cardinality, successes, trials, minimumPasses)
+			}
+			if cardinality > 1 && math.Abs(smallSignedErrors/trials) > 0.5 {
+				t.Errorf("A-05 short p=10 small_cardinality=%d: mean signed error %.6f exceeds +/-0.5",
+					cardinality, smallSignedErrors/trials)
+			}
+			continue
+		}
+		if successes < trials*99/100 {
+			t.Errorf("A-05 short p=10 cardinality=%d: %d/%d trials within 12%%; need at least %d",
+				cardinality, successes, trials, trials*99/100)
+		}
+	}
+}
+
 func absInt(v int) int {
 	if v < 0 {
 		return -v

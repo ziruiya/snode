@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -293,13 +294,41 @@ func TestPERS_T11LateCompletionOwnershipAndNoSecondOwner(t *testing.T) {
 	ch := &Channel{forensicPersistSignal: make(chan forensicPersistRequest, 1),
 		ownerExited: make(chan struct{})}
 	ch.forensicExitBudget = 20 * time.Millisecond
-	ch.startForensicOwner()
+	if !ch.startForensicOwner() {
+		t.Fatal("first startForensicOwner was refused")
+	}
 	ch.ownerMu.Lock()
 	ch.ownerExitResult = ExitOwnerUnjoined
 	ch.ownerMu.Unlock()
-	ch.startForensicOwner()
-	if ch.ownerStarted != true {
+	// F-N-10-14: the no-second-owner invariant is asserted on the
+	// second call's own return value and on the recorded exit result,
+	// not only on the ownerStarted flag: a second owner start must be
+	// refused outright and must not disturb the first owner's
+	// (late, unjoined) exit result.
+	if ch.startForensicOwner() {
+		t.Fatal("second startForensicOwner was not refused: a second owner was started")
+	}
+	if !ch.ownerRunning() {
 		t.Fatal("late completion introduced a second owner")
+	}
+	ch.ownerMu.Lock()
+	result := ch.ownerExitResult
+	ch.ownerMu.Unlock()
+	if result != ExitOwnerUnjoined {
+		t.Fatalf("second start changed the exit result: got %q, want %q", result, ExitOwnerUnjoined)
+	}
+	select {
+	case <-ch.ownerExited:
+		t.Fatal("owner exited while its persist signal channel is still open")
+	default:
+	}
+	// Exactly one owner goroutine exists: closing the persist signal
+	// must end it, observed through the single ownerExited channel.
+	close(ch.forensicPersistSignal)
+	select {
+	case <-ch.ownerExited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("owner goroutine did not exit after the persist signal closed")
 	}
 }
 
@@ -461,11 +490,71 @@ func TestLIFE_L6DegradationResetAtNewWindow(t *testing.T) {
 }
 
 func TestLIFE_L2ShutdownConcurrentSessionAndRollover(t *testing.T) {
-	ch := &Channel{subsystemState: SubsystemActive}
+	// F-N-10-12: the name promises a concurrent session lifecycle and
+	// a window rollover alongside shutdown; both are now exercised
+	// for real instead of only timing Run's return after an immediate
+	// cancel. Sessions are opened from concurrent goroutines while
+	// Run is live, the window is rolled over by backdating its start
+	// past a full windowSize so the next Run tick seals and resets
+	// it, live sessions must survive the rollover (RD-05), and only
+	// then is shutdown timed.
+	ch := &Channel{subsystemState: SubsystemActive, queue: newReportQueue(),
+		forensicQueue: newReportQueue()}
 	c := NewCollector(ch, nil, 1)
+	c.SetGeneration(nil)
+	sealed := make(chan struct{}, 1)
+	c.afterWindowSeal = func() {
+		select {
+		case sealed <- struct{}{}:
+		default:
+		}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { c.Run(ctx); close(done) }()
+	const sessionCount = 4
+	opened := make(chan *Session, sessionCount)
+	var wg sync.WaitGroup
+	for i := 0; i < sessionCount; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			if s := c.Open(10+id, rd2A2Source, rd2A2Target, false, 443); s != nil {
+				opened <- s
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(opened)
+	sessions := make([]*Session, 0, sessionCount)
+	for s := range opened {
+		sessions = append(sessions, s)
+	}
+	if len(sessions) != sessionCount {
+		t.Fatalf("concurrent opens produced %d sessions, want %d", len(sessions), sessionCount)
+	}
+	c.mu.Lock()
+	backdated := c.start.Add(-windowSize - time.Second)
+	c.start = backdated
+	c.mu.Unlock()
+	select {
+	case <-sealed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not roll the window over after its start was backdated")
+	}
+	c.mu.Lock()
+	rolledStart := c.start
+	activeAfterRollover := len(c.active)
+	c.mu.Unlock()
+	if !rolledStart.Equal(backdated.Add(windowSize)) {
+		t.Fatalf("window start after rollover = %s, want %s", rolledStart, backdated.Add(windowSize))
+	}
+	if activeAfterRollover != sessionCount {
+		t.Fatalf("rollover dropped live sessions: %d active, want %d", activeAfterRollover, sessionCount)
+	}
+	for _, s := range sessions {
+		s.CloseWithReason(ReasonEstablished)
+	}
 	cancel()
 	select {
 	case <-done:
@@ -602,8 +691,42 @@ func TestLIFE_L8StoppedLateCallDoesNotChangeM1(t *testing.T) {
 }
 
 func TestLIFE_L9StateLogRedactedAndNonBlocking(t *testing.T) {
-	ch := &Channel{subsystemState: SubsystemActive, stateLog: make(chan string, 1)}
+	// F-N-10-13: both halves of the name are now exercised.
+	// Redaction: the channel carries credential/endpoint/state-path
+	// sentinels; the emitted line must be exactly the state name and
+	// contain none of them. Non-blocking: with the capacity-1 log
+	// full, a further call must return promptly and drop its line
+	// instead of blocking the caller.
+	ch := &Channel{subsystemState: SubsystemActive, stateLog: make(chan string, 1),
+		token: "sentinel-token-9f3c", endpoint: "https://sentinel-endpoint.invalid",
+		state: "/sentinel/state-path"}
 	ch.logSubsystemState()
+	got := <-ch.stateLog
+	if got != "state=ACTIVE" {
+		t.Fatalf("log=%q", got)
+	}
+	for _, sentinel := range []string{ch.token, ch.endpoint, ch.state} {
+		if strings.Contains(got, sentinel) {
+			t.Fatalf("state log leaked %q: %q", sentinel, got)
+		}
+	}
+	ch.logSubsystemState()
+	if len(ch.stateLog) != 1 {
+		t.Fatalf("state log holds %d lines, want the single filled slot", len(ch.stateLog))
+	}
+	returned := make(chan struct{})
+	go func() {
+		ch.logSubsystemState()
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("logSubsystemState blocked on a full state log")
+	}
+	if len(ch.stateLog) != 1 {
+		t.Fatalf("blocked-path call queued a line: %d lines, want 1 (drop, not queue)", len(ch.stateLog))
+	}
 	if got := <-ch.stateLog; got != "state=ACTIVE" {
 		t.Fatalf("log=%q", got)
 	}

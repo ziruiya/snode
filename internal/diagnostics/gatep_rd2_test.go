@@ -184,6 +184,16 @@ func TestRD2GatePTailWindowExact(t *testing.T) {
 	t.Logf("Gate-P tail smoke %+v", gatePRun(t, true, 4*time.Second, time.Second))
 }
 
+// FROZEN (F-N-10-05): TestRD2GateP600s is an operator-run 600-second
+// measurement harness, not a default-suite assertion test, and stays
+// env-gated (RD2_GATEP=on|off) by design. The default suite already
+// exercises the identical gatePRun path - budget, loss, rate and
+// tail-accounting assertions included - on every linux run via
+// TestRD2GatePTailWindowExact (4-second smoke). Forcing a 600-second
+// measurement into every default run would more than double the
+// diagnostics package's already ~300s runtime for no additional
+// assertion coverage. Do not ungate this test without replacing the
+// smoke coverage and re-baselining the package time budget.
 func TestRD2GateP600s(t *testing.T) {
 	mode := os.Getenv("RD2_GATEP")
 	if mode == "" {
