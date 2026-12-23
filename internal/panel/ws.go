@@ -99,7 +99,7 @@ type WSClientConfig struct {
 	MachineID        int
 }
 
-// WSClient connects to the panel's Workerman WS server using native WebSocket.
+// WSClient connects to the panel's WebSocket server using native WebSocket.
 // Authentication is done via query parameters (token + node_id) during the
 // WebSocket handshake — no separate auth step needed.
 var nextWSSession atomic.Uint64
@@ -122,6 +122,17 @@ type WSClient struct {
 	session         chan wsMessage // non-nil only for a live session
 	deviceSnapshots map[int]json.RawMessage
 	deviceWake      chan struct{}
+
+	// F-N-24-38/44: identity and freshness state bound by the
+	// auth.success frame of the current connection.
+	authMu        sync.Mutex
+	authNodeIDs   map[int]bool // nil until auth.success validates
+	authBound     bool         // binding enforced in machine mode only (see authorizedNode)
+	lastRevision  map[string]uint64
+	lastTimestamp map[string]int64
+
+	connMu     sync.Mutex
+	activeConn *websocket.Conn
 }
 
 // validateWSURL enforces TLS for the panel WebSocket URL (F-N-24-33).
@@ -262,16 +273,20 @@ func (w *WSClient) Session() uint64 {
 	return w.sessionID
 }
 
-func (w *WSClient) enqueue(msg wsMessage) {
+// enqueue reports whether the message was queued (F-N-24-46): a full
+// write channel or a missing session is a visible drop, not a silent one.
+func (w *WSClient) enqueue(msg wsMessage) bool {
 	w.sessionMu.Lock()
 	defer w.sessionMu.Unlock()
 	if w.session == nil {
-		return
+		return false
 	}
 	select {
 	case w.session <- msg:
+		return true
 	default:
 		nlog.Core().Warn("ws write channel full, skipping message")
+		return false
 	}
 }
 
@@ -365,6 +380,8 @@ func (w *WSClient) connect(ctx context.Context) error {
 func (w *WSClient) serveConnection(ctx context.Context, conn *websocket.Conn, readTimeout time.Duration) error {
 	defer w.notifyStatus(false)
 	defer conn.Close()
+	w.setActiveConn(conn)
+	defer w.setActiveConn(nil)
 	stopCancel := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stopCancel()
 	if err := conn.SetReadDeadline(time.Now().Add(w.cfg.HandshakeTimeout)); err != nil {
@@ -499,6 +516,71 @@ func (w *WSClient) serveConnection(ctx context.Context, conn *websocket.Conn, re
 	}
 }
 
+func (w *WSClient) setAuthNodeIDs(ids map[int]bool) {
+	w.authMu.Lock()
+	defer w.authMu.Unlock()
+	w.authNodeIDs = ids
+	w.authBound = w.cfg.MachineID > 0
+	w.lastRevision = make(map[string]uint64)
+	w.lastTimestamp = make(map[string]int64)
+}
+
+// authorizedNode reports whether nodeID belongs to the identity the
+// auth.success frame authenticated (F-N-24-38). The binding is
+// enforced in machine mode, where one connection serves many nodes
+// and the auth.success node_ids set is the routing authority: an
+// event addressed outside that set is panel cross-talk. In
+// single-node mode the payload node_id is a routing tag consumed by
+// the service layer (the pinned NODE-010 fixture delivers a
+// node_id=7 payload on a node-1 connection), so it is not bound here.
+// Before authentication (or in direct-call tests) everything passes.
+func (w *WSClient) authorizedNode(nodeID int) bool {
+	w.authMu.Lock()
+	defer w.authMu.Unlock()
+	if !w.authBound || w.authNodeIDs == nil {
+		return true
+	}
+	return w.authNodeIDs[nodeID]
+}
+
+// acceptFreshness drops replayed/stale data events (F-N-24-44): a
+// state revision older than the last accepted one for the same event
+// type, or a payload timestamp older than the last accepted one, is
+// rejected. Equal values are accepted (idempotent redelivery).
+func (w *WSClient) acceptFreshness(eventType string, stateRevision *uint64, payloadTimestamp int64) bool {
+	w.authMu.Lock()
+	defer w.authMu.Unlock()
+	if w.lastRevision == nil {
+		w.lastRevision = make(map[string]uint64)
+		w.lastTimestamp = make(map[string]int64)
+	}
+	if stateRevision != nil {
+		if last, ok := w.lastRevision[eventType]; ok && *stateRevision < last {
+			return false
+		}
+		w.lastRevision[eventType] = *stateRevision
+	}
+	if payloadTimestamp > 0 {
+		if last, ok := w.lastTimestamp[eventType]; ok && payloadTimestamp < last {
+			return false
+		}
+		w.lastTimestamp[eventType] = payloadTimestamp
+	}
+	return true
+}
+
+func (w *WSClient) setActiveConn(conn *websocket.Conn) {
+	w.connMu.Lock()
+	defer w.connMu.Unlock()
+	w.activeConn = conn
+}
+
+func (w *WSClient) getActiveConn() *websocket.Conn {
+	w.connMu.Lock()
+	defer w.connMu.Unlock()
+	return w.activeConn
+}
+
 func (w *WSClient) validateAuthSuccess(msg wsMessage) error {
 	if msg.Event != "auth.success" {
 		if msg.Event == "error" {
@@ -512,7 +594,11 @@ func (w *WSClient) validateAuthSuccess(msg wsMessage) error {
 		return fmt.Errorf("invalid websocket auth.success data")
 	}
 
-	decodeNumber := func(raw json.RawMessage) (float64, error) {
+	// F-N-24-39: identity fields must be strict JSON integers.
+	// Comparing via float64 let negative/fractional values through
+	// in the machine branch and loses precision for large ids; a
+	// fractional or exponent form is not a node identity.
+	decodeInt := func(raw json.RawMessage) (int64, error) {
 		var value any
 		decoder := json.NewDecoder(bytes.NewReader(raw))
 		decoder.UseNumber()
@@ -523,19 +609,19 @@ func (w *WSClient) validateAuthSuccess(msg wsMessage) error {
 		if !ok {
 			return 0, fmt.Errorf("not a JSON number")
 		}
-		return number.Float64()
+		return strconv.ParseInt(number.String(), 10, 64)
 	}
-	readNumber := func(field string) (float64, error) {
+	readInt := func(field string) (int64, error) {
 		raw, ok := data[field]
 		if !ok {
 			return 0, fmt.Errorf("missing %s", field)
 		}
-		return decodeNumber(raw)
+		return decodeInt(raw)
 	}
 
 	if w.cfg.MachineID > 0 {
-		machineID, err := readNumber("machine_id")
-		if err != nil || machineID != float64(w.cfg.MachineID) {
+		machineID, err := readInt("machine_id")
+		if err != nil || machineID != int64(w.cfg.MachineID) {
 			return fmt.Errorf("invalid websocket auth.success machine_id")
 		}
 		rawNodeIDs, ok := data["node_ids"]
@@ -547,18 +633,23 @@ func (w *WSClient) validateAuthSuccess(msg wsMessage) error {
 		if err := json.Unmarshal(rawNodeIDs, &nodeIDs); err != nil {
 			return fmt.Errorf("invalid websocket auth.success node_ids")
 		}
+		set := make(map[int]bool, len(nodeIDs))
 		for _, rawNodeID := range nodeIDs {
-			if _, err := decodeNumber(rawNodeID); err != nil {
+			id, err := decodeInt(rawNodeID)
+			if err != nil || id <= 0 {
 				return fmt.Errorf("invalid websocket auth.success node_ids")
 			}
+			set[int(id)] = true
 		}
+		w.setAuthNodeIDs(set)
 		return nil
 	}
 
-	nodeID, err := readNumber("node_id")
-	if err != nil || nodeID <= 0 || nodeID != float64(w.nodeID) {
+	nodeID, err := readInt("node_id")
+	if err != nil || nodeID <= 0 || nodeID != int64(w.nodeID) {
 		return fmt.Errorf("invalid websocket auth.success node_id")
 	}
+	w.setAuthNodeIDs(map[int]bool{int(nodeID): true})
 	return nil
 }
 
@@ -577,6 +668,16 @@ func (w *WSClient) handleMessage(msg wsMessage) {
 
 	case "auth.success":
 		nlog.Core().Debug("ws auth confirmed")
+
+	case "error":
+		// F-N-24-43: a panel error frame after authentication (auth
+		// expiry, protocol error) must drop the connection so Run
+		// reconnects, instead of idling until the read deadline
+		// while the status surface still reports connected.
+		nlog.Core().Warn("ws panel error event, closing connection to force reconnect")
+		if conn := w.getActiveConn(); conn != nil {
+			conn.Close()
+		}
 
 	case WSEventSyncConfig:
 		w.handleDataEvent(msg)
@@ -602,6 +703,9 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 	var event WSEvent
 	event.Type = msg.Event
 	event.Session = w.sessionID
+	// F-N-24-47: the payload Timestamp fields are decoded and used —
+	// they feed the freshness check below (F-N-24-44).
+	var payloadTimestamp int64
 	if msg.Event == WSEventSyncConfig || msg.Event == WSEventSyncUsers || msg.Event == WSEventSyncUserDelta {
 		var revision struct {
 			StateRevision *uint64 `json:"state_revision"`
@@ -640,6 +744,7 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 			return
 		}
 		event.Config = &p.Config
+		payloadTimestamp = p.Timestamp
 		if p.NodeID > 0 {
 			event.NodeID = p.NodeID
 		} else if p.Config.NodeID > 0 {
@@ -675,6 +780,7 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 		}
 		event.Users = p.Users
 		event.NodeID = p.NodeID
+		payloadTimestamp = p.Timestamp
 
 	case WSEventSyncUserDelta:
 		nlog.Core().Debug("ws sync user delta event received")
@@ -703,6 +809,7 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 		event.DeltaAction = p.Action
 		event.DeltaUsers = p.Users
 		event.NodeID = p.NodeID
+		payloadTimestamp = p.Timestamp
 
 	case WSEventSyncDevices:
 		nlog.Core().Debug("ws sync devices event received")
@@ -731,17 +838,47 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 		}
 		event.DeviceUsers = p.Users
 		event.NodeID = p.NodeID
+		payloadTimestamp = p.Timestamp
 
 	case WSEventSyncNodes:
 		nlog.Core().Info("ws sync nodes event received (machine node list changed)")
+		// F-N-24-37: same NODE-010 presence rule as sync.users — an
+		// explicit "nodes": [] is a valid empty snapshot; a missing
+		// or null nodes field is malformed and must not be delivered
+		// as an empty list (the service would tear down all nodes).
+		var probe map[string]json.RawMessage
+		if err := json.Unmarshal(msg.Data, &probe); err != nil {
+			nlog.Core().Warn("ws: cannot decode nodes payload", "error", err)
+			return
+		}
+		rawNodes, present := probe["nodes"]
+		if !present || string(rawNodes) == "null" {
+			nlog.Core().Warn("ws: nodes payload missing nodes field")
+			return
+		}
 		var p syncNodesPayload
 		if err := decodeData(msg.Data, &p); err != nil {
 			nlog.Core().Warn("ws: cannot decode nodes payload", "error", err)
 			return
 		}
+		if p.Nodes == nil {
+			p.Nodes = []MachineNode{}
+		}
 		event.Nodes = p.Nodes
 	}
 
+	// F-N-24-38: data events are bound to the authenticated identity;
+	// a payload addressed to a node this connection did not
+	// authenticate for is panel cross-talk and is dropped.
+	if event.NodeID > 0 && !w.authorizedNode(event.NodeID) {
+		nlog.Core().Warn("ws: data event for unauthenticated node, dropping", "event", msg.Event, "node_id", event.NodeID)
+		return
+	}
+	// F-N-24-44: replayed or stale revisions/timestamps are dropped.
+	if !w.acceptFreshness(msg.Event, event.StateRevision, payloadTimestamp) {
+		nlog.Core().Warn("ws: stale or replayed data event, dropping", "event", msg.Event)
+		return
+	}
 	// F-N-24-34: onEvent may be nil (unlike onStatus/onPing it had no
 	// guard); the first data event then panicked the connection
 	// goroutine. Drop the event with a warning instead.
@@ -760,18 +897,23 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 }
 
 // SendDeviceReport sends local device snapshot to panel via WS.
-func (w *WSClient) SendDeviceReport(devices map[int][]string) {
-	w.SendDeviceReportForNode(0, devices)
+// The result reports whether a live session exists to deliver it
+// (F-N-24-42); snapshots are still stored while offline and replayed
+// on reconnect, but the caller can now see the not-yet-delivered state.
+func (w *WSClient) SendDeviceReport(devices map[int][]string) bool {
+	return w.SendDeviceReportForNode(0, devices)
 }
 
 // SendDeviceReportForNode sends a device report tagged with a specific node_id.
 // nodeID == 0 omits the field (legacy single-node mode).
-func (w *WSClient) SendDeviceReportForNode(nodeID int, devices map[int][]string) {
-	w.SendDeviceReportForSession(nodeID, devices, 0)
+func (w *WSClient) SendDeviceReportForNode(nodeID int, devices map[int][]string) bool {
+	return w.SendDeviceReportForSession(nodeID, devices, 0)
 }
 
 // SendDeviceReportForSession queues a snapshot only for the connection sampled by the caller.
-func (w *WSClient) SendDeviceReportForSession(nodeID int, devices map[int][]string, session uint64) {
+// It returns false when an explicit session no longer matches, or when
+// no live session exists (snapshot stored for reconnect replay only).
+func (w *WSClient) SendDeviceReportForSession(nodeID int, devices map[int][]string, session uint64) bool {
 	if devices == nil {
 		devices = map[int][]string{}
 	}
@@ -786,17 +928,18 @@ func (w *WSClient) SendDeviceReportForSession(nodeID int, devices map[int][]stri
 	}
 	data, err := json.Marshal(payload)
 	if err != nil {
-		return
+		return false
 	}
 	w.sessionMu.Lock()
 	defer w.sessionMu.Unlock()
 	if session != 0 && (w.session == nil || w.sessionID != session) {
-		return
+		return false
 	}
 	if !bytes.Equal(w.deviceSnapshots[nodeID], data) {
 		w.deviceSnapshots[nodeID] = data
 		w.wakeDevicesLocked()
 	}
+	return w.session != nil
 }
 
 func (w *WSClient) ForgetDeviceReportForNode(nodeID int) {
@@ -837,26 +980,39 @@ func (w *WSClient) writeDeviceSnapshots(sent map[int]json.RawMessage, write func
 }
 
 // SendNodeStatus sends a node.status event with the given node_id (machine mode).
-func (w *WSClient) SendNodeStatus(nodeID int, stats map[string]interface{}) {
+// F-N-24-41: the caller's map is never mutated (the node_id tag goes
+// into a copy), a marshal failure is reported instead of silently
+// sending an empty event, and the result reports whether the event
+// was actually queued (F-N-24-46).
+func (w *WSClient) SendNodeStatus(nodeID int, stats map[string]interface{}) bool {
 	if !w.IsConnected() || stats == nil {
-		return
+		return false
+	}
+	cp := make(map[string]interface{}, len(stats)+1)
+	for k, v := range stats {
+		cp[k] = v
 	}
 	if nodeID > 0 {
-		stats["node_id"] = nodeID
+		cp["node_id"] = nodeID
 	}
-	data, _ := json.Marshal(stats)
+	data, err := json.Marshal(cp)
+	if err != nil {
+		nlog.Core().Warn("ws: cannot marshal node status, dropping", "error", err)
+		return false
+	}
 	msg := wsMessage{
 		Event:     "node.status",
 		Data:      data,
 		Timestamp: time.Now().Unix(),
 	}
-	w.enqueue(msg)
+	return w.enqueue(msg)
 }
 
-// SendRaw sends a raw message to the panel via WebSocket.
-func (w *WSClient) SendRaw(event string, data json.RawMessage) {
+// SendRaw sends a raw message to the panel via WebSocket and reports
+// whether it was queued (F-N-24-46).
+func (w *WSClient) SendRaw(event string, data json.RawMessage) bool {
 	if !w.IsConnected() {
-		return
+		return false
 	}
 
 	msg := wsMessage{
@@ -865,5 +1021,5 @@ func (w *WSClient) SendRaw(event string, data json.RawMessage) {
 		Timestamp: time.Now().Unix(),
 	}
 
-	w.enqueue(msg)
+	return w.enqueue(msg)
 }

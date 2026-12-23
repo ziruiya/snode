@@ -3,6 +3,8 @@ package panel
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -21,7 +23,34 @@ func (s *StringOrArray) UnmarshalJSON(data []byte) error {
 		*s = StringOrArray(strings.Join(arr, "\n"))
 		return nil
 	}
-	return fmt.Errorf("StringOrArray: expected string or []string, got %s", string(data))
+	// F-N-24-28: never echo the raw input into the error — panel data
+	// may contain newlines/control characters (log injection) or
+	// secrets. Report only the JSON kind and size.
+	return fmt.Errorf("StringOrArray: expected string or []string, got JSON %s value (%d bytes)", jsonKindName(data), len(data))
+}
+
+// jsonKindName names the JSON value kind of raw input without
+// including any of its bytes.
+func jsonKindName(data []byte) string {
+	for _, b := range data {
+		switch b {
+		case ' ', '\t', '\n', '\r':
+			continue
+		case '{':
+			return "object"
+		case '[':
+			return "array"
+		case '"':
+			return "string"
+		case 't', 'f':
+			return "bool"
+		case 'n':
+			return "null"
+		default:
+			return "number"
+		}
+	}
+	return "empty"
 }
 
 // HandshakeResponse is the response from POST /api/v2/server/handshake
@@ -102,9 +131,13 @@ type NodeConfig struct {
 	CustomRouteRules []CustomRouteRule `json:"custom_route_rules,omitempty"`
 
 	// Certificate settings (panel extension)
+	// Precedence (F-N-24-30): when CertConfig is non-nil it is the sole
+	// certificate source and the deprecated AutoTLS/Domain fields are
+	// ignored; AutoTLS/Domain apply only when CertConfig is absent.
+	// The service layer implements exactly this order.
 	CertConfig *CertConfig `json:"cert_config,omitempty"`
-	AutoTLS    bool        `json:"auto_tls,omitempty"` // Deprecated: use CertConfig
-	Domain     string      `json:"domain,omitempty"`   // Deprecated: use CertConfig
+	AutoTLS    bool        `json:"auto_tls,omitempty"` // Deprecated: use CertConfig; ignored when CertConfig is set
+	Domain     string      `json:"domain,omitempty"`   // Deprecated: use CertConfig; ignored when CertConfig is set
 
 	// Shadowsocks
 	Cipher    string `json:"cipher,omitempty"`
@@ -153,9 +186,22 @@ func (nc *NodeConfig) GetProxyProtocol() bool {
 		return true
 	}
 	if nc.NetworkSettings != nil {
-		if v, ok := nc.NetworkSettings["acceptProxyProtocol"]; ok {
-			if b, ok := v.(bool); ok {
+		// F-N-24-29: the panel may encode the flag as a bool, a string
+		// ("true"/"false") or a number (1/0) depending on the settings
+		// pipeline; accept all three instead of silently reading
+		// non-bool encodings as false.
+		switch v := nc.NetworkSettings["acceptProxyProtocol"].(type) {
+		case bool:
+			return v
+		case string:
+			if b, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
 				return b
+			}
+		case float64:
+			return v != 0
+		case json.Number:
+			if f, err := v.Float64(); err == nil {
+				return f != 0
 			}
 		}
 	}
@@ -209,6 +255,46 @@ func (c *CertConfig) UnmarshalJSON(data []byte) error {
 	}
 	return nil
 }
+
+// redactedMarker renders a secret field as a presence marker only.
+func redactedMarker(s string) string {
+	if s == "" {
+		return ""
+	}
+	return "[redacted]"
+}
+
+// String renders NodeConfig without any secret material (F-N-24-27):
+// ServerKey, ObfsPassword and the nested CertConfig secrets never
+// appear, so %v/%+v logging of a config cannot leak credentials.
+func (nc NodeConfig) String() string {
+	return fmt.Sprintf("NodeConfig{protocol:%q listen:%s:%d network:%q tls:%d server_key:%s obfs_password:%s cert_config:%s}",
+		nc.Protocol, nc.ListenIP, nc.ServerPort, nc.Network, nc.TLS,
+		redactedMarker(nc.ServerKey), redactedMarker(nc.ObfsPassword), nc.CertConfig)
+}
+
+// GoString mirrors String for %#v formatting.
+func (nc NodeConfig) GoString() string { return nc.String() }
+
+// String renders CertConfig without secret values (F-N-24-27): DNSEnv
+// values (provider API keys) and KeyContent/CertContent appear only as
+// presence markers; DNSEnv key names are not secret and are listed.
+func (c *CertConfig) String() string {
+	if c == nil {
+		return "CertConfig{nil}"
+	}
+	keys := make([]string, 0, len(c.DNSEnv))
+	for k := range c.DNSEnv {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return fmt.Sprintf("CertConfig{mode:%q domain:%q provider:%q dns_env_keys:%v cert_content:%s key_content:%s}",
+		c.CertMode, c.Domain, c.DNSProvider, keys,
+		redactedMarker(c.CertContent), redactedMarker(c.KeyContent))
+}
+
+// GoString mirrors String for %#v formatting.
+func (c *CertConfig) GoString() string { return c.String() }
 
 // OutboundConfig defines a custom outbound for kernel
 type OutboundConfig struct {

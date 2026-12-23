@@ -31,7 +31,7 @@ func TestBatch1AETagsWaitForSnapshotCommit(t *testing.T) {
 	var wantConfig, wantUsers string
 	failUsers := true
 	client.httpClient.Transport = batch1aRoundTrip(func(r *http.Request) (*http.Response, error) {
-		want, tag, body, status := wantConfig, "c1", `{"protocol":"socks"}`, http.StatusOK
+		want, tag, body, status := wantConfig, "c1", `{"protocol":"socks","server_port":1080}`, http.StatusOK
 		if strings.HasSuffix(r.URL.Path, "/user") {
 			want, tag, body = wantUsers, "u1", `{"users":[]}`
 			if failUsers {

@@ -159,7 +159,7 @@ func (c *Client) HandshakeContext(ctx context.Context) (*HandshakeResponse, erro
 	}
 
 	var hs HandshakeResponse
-	if err := decodeLimitedBody(resp.Body, &hs); err != nil {
+	if err := decodeStrictJSONLimited(resp.Body, &hs, maxPanelResponseBytes); err != nil {
 		return nil, fmt.Errorf("decode handshake: %w", err)
 	}
 	return &hs, nil
@@ -197,6 +197,9 @@ func (c *Client) ReportContext(ctx context.Context, traffic map[int][2]int64, al
 	// SB-TA-001/002/004: batch envelope. Panels that predate the
 	// protocol ignore this field and dedup the traffic map by content
 	// hash exactly as before.
+	if batch != nil && batch.BatchID == "" && len(traffic) > 0 {
+		return fmt.Errorf("report: traffic batch envelope has empty batch_id")
+	}
 	if batch != nil && len(traffic) > 0 {
 		payload["traffic_batch"] = map[string]interface{}{
 			"batch_id":       batch.BatchID,
@@ -277,9 +280,11 @@ func decodeWeakRaw(input map[string]interface{}, output interface{}) error {
 					arr, _ := v.([]interface{})
 					var strs []string
 					for _, x := range arr {
-						if s, ok := x.(string); ok {
-							strs = append(strs, s)
+						s, ok := x.(string)
+						if !ok {
+							return nil, fmt.Errorf("StringOrArray: non-string element of type %T in array input", x)
 						}
+						strs = append(strs, s)
 					}
 					return StringOrArray(strings.Join(strs, "\n")), nil
 				}
@@ -357,7 +362,7 @@ func (c *Client) fetchConfig(ctx context.Context, full bool, stage ...*string) (
 	}
 
 	var body json.RawMessage
-	if err := decodeLimitedBody(resp.Body, &body); err != nil {
+	if err := decodeStrictJSONLimited(resp.Body, &body, maxPanelResponseBytes); err != nil {
 		return nil, fmt.Errorf("decode raw config: %w", err)
 	}
 
@@ -378,14 +383,11 @@ func (c *Client) fetchConfig(ctx context.Context, full bool, stage ...*string) (
 		return nil, fmt.Errorf("weak decode config: invalid field types (%T)", err)
 	}
 
-	// Basic validation
-	if cfg.Protocol == "" {
-		return nil, fmt.Errorf("invalid config: missing protocol")
+	if err := validateNodeConfig(&cfg); err != nil {
+		return nil, err
 	}
 
-	if len(stage) > 0 {
-		*stage[0] = resp.Header.Get("ETag")
-	}
+	setStageETag(stage, resp.Header.Get("ETag"))
 	cfg.StateRevision = revision.StateRevision
 	return &cfg, nil
 }
@@ -434,16 +436,14 @@ func (c *Client) fetchUsers(ctx context.Context, full bool, revision **uint64, s
 	}
 
 	var usersResp UsersResponse
-	if err := decodeLimitedBody(resp.Body, &usersResp); err != nil {
+	if err := decodeStrictJSONLimited(resp.Body, &usersResp, maxPanelResponseBytes); err != nil {
 		return nil, fmt.Errorf("decode: %w", err)
 	}
 
 	if usersResp.Users == nil {
 		return nil, fmt.Errorf("missing users array")
 	}
-	if len(stage) > 0 {
-		*stage[0] = resp.Header.Get("ETag")
-	}
+	setStageETag(stage, resp.Header.Get("ETag"))
 	if revision != nil {
 		*revision = usersResp.StateRevision
 	}
@@ -464,6 +464,15 @@ func (c *Client) PushTraffic(data map[int][2]int64) error {
 
 // PushAlive submits online user IPs
 func (c *Client) PushAlive(data map[int][]string) error {
+	if data == nil {
+		// F-N-24-12 (nil half): a nil map means the caller has no
+		// snapshot at all; sending it with alive_complete=true would
+		// falsely declare everyone offline. A non-nil empty map is a
+		// deliberate complete snapshot ("nobody online") and is sent,
+		// mirroring ReportContext's nil-vs-empty distinction and the
+		// behaviour pinned by TestAliveCompleteRESTPayloads.
+		return nil
+	}
 	payload := make(map[string]interface{}, len(data)+1)
 	payload["alive_complete"] = true
 	for uid, ips := range data {
@@ -516,7 +525,7 @@ func (c *Client) GetMachineNodes() (*MachineNodesResponse, error) {
 	}
 
 	var out MachineNodesResponse
-	if err := decodeLimitedBody(resp.Body, &out); err != nil {
+	if err := decodeStrictJSONLimited(resp.Body, &out, maxPanelResponseBytes); err != nil {
 		return nil, fmt.Errorf("decode machine nodes: %w", err)
 	}
 	return &out, nil
@@ -597,7 +606,9 @@ func (c *Client) postJSONContext(ctx context.Context, path string, payload map[s
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("status %d (%s)", resp.StatusCode, http.StatusText(resp.StatusCode))
 	}
-	c.apiSuccess.Add(1)
+	// F-N-24-04: success is counted once, by doRequestContext, for
+	// every 2xx-3xx response (including 304). Counting again here
+	// double-counted every successful POST.
 	return nil
 }
 
@@ -668,11 +679,81 @@ func withoutRequestURL(err error) error {
 	return err
 }
 
-// drainAndClose reads any remaining bytes (up to 512B) and closes the body.
+// drainAndClose reads any remaining bytes (up to 64KB) and closes the body.
 // This allows the HTTP transport to reuse the underlying TCP connection.
+// F-N-24-09: the previous 512B cap left larger error/leftover bodies
+// undrained, defeating the connection-reuse purpose on the polling path.
 func drainAndClose(body io.ReadCloser) {
-	io.CopyN(io.Discard, body, 512)
+	io.CopyN(io.Discard, body, 64<<10)
 	body.Close()
+}
+
+// decodeStrictJSON decodes exactly one JSON value from r and rejects any
+// trailing data after it (F-N-24-11): a truncated or spliced panel
+// response must not be silently accepted as a valid document.
+func decodeStrictJSON(r io.Reader, out interface{}) error {
+	dec := json.NewDecoder(r)
+	if err := dec.Decode(out); err != nil {
+		return err
+	}
+	return ensureJSONEOF(dec)
+}
+
+// decodeStrictJSONLimited is decodeStrictJSON with a hard size cap
+// (F-N-24-22): the body is rejected once it exceeds limit bytes.
+func decodeStrictJSONLimited(r io.Reader, out interface{}, limit int64) error {
+	raw, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(raw)) > limit {
+		return fmt.Errorf("response body exceeds %d bytes", limit)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := dec.Decode(out); err != nil {
+		return err
+	}
+	return ensureJSONEOF(dec)
+}
+
+func ensureJSONEOF(dec *json.Decoder) error {
+	var extra interface{}
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return fmt.Errorf("trailing data after JSON value")
+		}
+		return err
+	}
+	return nil
+}
+
+// setStageETag writes the staged validator only when the caller passed a
+// non-nil stage pointer (F-N-24-07): a nil *string in the variadic must
+// not panic the fetch path.
+func setStageETag(stage []*string, etag string) {
+	if len(stage) > 0 && stage[0] != nil {
+		*stage[0] = etag
+	}
+}
+
+// validateNodeConfig rejects structurally impossible node configs at the
+// fetch boundary (F-N-24-08) instead of letting them explode at kernel
+// start: port must be bindable, a non-empty listen IP must parse, and
+// the tls mode flag must be in its known range (0=off, 1=tls, 2=reality).
+func validateNodeConfig(cfg *NodeConfig) error {
+	if cfg.Protocol == "" {
+		return fmt.Errorf("invalid config: missing protocol")
+	}
+	if cfg.ServerPort < 1 || cfg.ServerPort > 65535 {
+		return fmt.Errorf("invalid config: server_port %d out of range", cfg.ServerPort)
+	}
+	if cfg.ListenIP != "" && net.ParseIP(cfg.ListenIP) == nil {
+		return fmt.Errorf("invalid config: listen_ip %q is not a valid IP address", cfg.ListenIP)
+	}
+	if cfg.TLS < 0 || cfg.TLS > 2 {
+		return fmt.Errorf("invalid config: tls %d out of range", cfg.TLS)
+	}
+	return nil
 }
 
 // APIMetrics holds aggregated API call statistics.

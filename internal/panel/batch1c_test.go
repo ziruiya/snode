@@ -78,7 +78,7 @@ func TestRESTAndWSDecodeExactRevisions(t *testing.T) {
 	const current = uint64(9007199254740993)
 	server, client := newTestServer(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == clientConfigTestPath {
-			fmt.Fprintf(w, `{"protocol":"vless","state_revision":%d}`, current)
+			fmt.Fprintf(w, `{"protocol":"vless","server_port":443,"state_revision":%d}`, current)
 		} else {
 			fmt.Fprintf(w, `{"users":[],"state_revision":%d}`, current+1)
 		}

@@ -34,11 +34,13 @@ func TestGetConfig_Success(t *testing.T) {
 			t.Errorf("missing node_id in query")
 		}
 		w.Header().Set("ETag", `"etag-1"`)
-		json.NewEncoder(w).Encode(NodeConfig{
+		if err := json.NewEncoder(w).Encode(NodeConfig{
 			Protocol:   "shadowsocks",
 			ServerPort: 111,
 			Cipher:     "aes-128-gcm",
-		})
+		}); err != nil {
+			t.Errorf("encode config response: %v", err)
+		}
 	})
 	defer ts.Close()
 
@@ -63,7 +65,9 @@ func TestGetConfig_NotModified(t *testing.T) {
 		callCount++
 		if callCount == 1 {
 			w.Header().Set("ETag", `"etag-1"`)
-			json.NewEncoder(w).Encode(NodeConfig{Protocol: "shadowsocks"})
+			if err := json.NewEncoder(w).Encode(NodeConfig{Protocol: "shadowsocks", ServerPort: 443}); err != nil {
+				t.Errorf("encode config response: %v", err)
+			}
 			return
 		}
 		if r.Header.Get("If-None-Match") != `"etag-1"` {
@@ -110,12 +114,14 @@ func TestGetUsers_Success(t *testing.T) {
 			t.Errorf("unexpected path: %s", r.URL.Path)
 		}
 		w.Header().Set("ETag", `"users-etag-1"`)
-		json.NewEncoder(w).Encode(UsersResponse{
+		if err := json.NewEncoder(w).Encode(UsersResponse{
 			Users: []User{
 				{ID: 1, UUID: "uuid-1", SpeedLimit: 3, DeviceLimit: 2},
 				{ID: 2, UUID: "uuid-2", SpeedLimit: 0, DeviceLimit: 0},
 			},
-		})
+		}); err != nil {
+			t.Errorf("encode users response: %v", err)
+		}
 	})
 	defer ts.Close()
 
@@ -137,7 +143,9 @@ func TestGetUsers_NotModified(t *testing.T) {
 		callCount++
 		if callCount == 1 {
 			w.Header().Set("ETag", `"u-etag"`)
-			json.NewEncoder(w).Encode(UsersResponse{Users: []User{{ID: 1, UUID: "u1"}}})
+			if err := json.NewEncoder(w).Encode(UsersResponse{Users: []User{{ID: 1, UUID: "u1"}}}); err != nil {
+				t.Errorf("encode users response: %v", err)
+			}
 			return
 		}
 		w.WriteHeader(http.StatusNotModified)
@@ -168,7 +176,9 @@ func TestPushTraffic_Success(t *testing.T) {
 		if r.URL.Path != "/api/v1/server/UniProxy/push" {
 			t.Errorf("unexpected path: %s", r.URL.Path)
 		}
-		json.NewDecoder(r.Body).Decode(&received)
+		if err := json.NewDecoder(r.Body).Decode(&received); err != nil {
+			t.Errorf("decode push request: %v", err)
+		}
 		w.WriteHeader(http.StatusOK)
 	})
 	defer ts.Close()
@@ -211,7 +221,9 @@ func TestPushAlive_Success(t *testing.T) {
 		if r.URL.Path != "/api/v1/server/UniProxy/alive" {
 			t.Errorf("unexpected path: %s", r.URL.Path)
 		}
-		json.NewDecoder(r.Body).Decode(&received)
+		if err := json.NewDecoder(r.Body).Decode(&received); err != nil {
+			t.Errorf("decode alive request: %v", err)
+		}
 		w.WriteHeader(http.StatusOK)
 	})
 	defer ts.Close()
@@ -225,6 +237,19 @@ func TestPushAlive_Success(t *testing.T) {
 	if received == nil {
 		t.Fatal("server received nil")
 	}
+	if received["alive_complete"] != true {
+		t.Errorf("alive_complete: got %v, want true", received["alive_complete"])
+	}
+	ips, ok := received["1"].([]interface{})
+	if !ok || len(ips) != 2 || ips[0] != "1.2.3.4" || ips[1] != "5.6.7.8" {
+		t.Errorf("alive IPs for user 1: got %v", received["1"])
+	}
+	if received["token"] != "test-token" {
+		t.Errorf("token: got %v", received["token"])
+	}
+	if received["node_id"] != float64(1) {
+		t.Errorf("node_id: got %v", received["node_id"])
+	}
 }
 
 func TestPushStatus_Success(t *testing.T) {
@@ -233,7 +258,9 @@ func TestPushStatus_Success(t *testing.T) {
 		if r.URL.Path != "/api/v1/server/UniProxy/status" {
 			t.Errorf("unexpected path: %s", r.URL.Path)
 		}
-		json.NewDecoder(r.Body).Decode(&received)
+		if err := json.NewDecoder(r.Body).Decode(&received); err != nil {
+			t.Errorf("decode status request: %v", err)
+		}
 		w.WriteHeader(http.StatusOK)
 	})
 	defer ts.Close()
@@ -242,8 +269,12 @@ func TestPushStatus_Success(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PushStatus: %v", err)
 	}
-	if received["cpu"].(float64) != 50.0 {
-		t.Errorf("cpu: got %v", received["cpu"])
+	cpu, ok := received["cpu"].(float64)
+	if !ok {
+		t.Fatalf("cpu field missing or not a number: %v", received["cpu"])
+	}
+	if cpu != 50.0 {
+		t.Errorf("cpu: got %v", cpu)
 	}
 }
 
@@ -253,22 +284,41 @@ func TestResetETags(t *testing.T) {
 		callCount++
 		if callCount == 1 {
 			w.Header().Set("ETag", `"e1"`)
-			json.NewEncoder(w).Encode(NodeConfig{Protocol: "ss"})
+			if err := json.NewEncoder(w).Encode(NodeConfig{Protocol: "ss", ServerPort: 443}); err != nil {
+				t.Errorf("encode config response: %v", err)
+			}
 			return
 		}
 		// After reset, should NOT send If-None-Match
 		if r.Header.Get("If-None-Match") != "" {
 			t.Errorf("expected no If-None-Match after reset, got %q", r.Header.Get("If-None-Match"))
 		}
-		json.NewEncoder(w).Encode(NodeConfig{Protocol: "ss"})
+		if err := json.NewEncoder(w).Encode(NodeConfig{Protocol: "ss", ServerPort: 443}); err != nil {
+			t.Errorf("encode config response: %v", err)
+		}
 	})
 	defer ts.Close()
 
 	var tag string
-	client.GetConfig(&tag)
+	cfg, err := client.GetConfig(&tag)
+	if err != nil || cfg == nil {
+		t.Fatalf("first GetConfig: cfg=%v err=%v", cfg, err)
+	}
+	if tag != `"e1"` {
+		t.Fatalf("staged etag: got %q, want %q", tag, `"e1"`)
+	}
+	if cfg.Protocol != "ss" || cfg.ServerPort != 443 {
+		t.Fatalf("first config: got %+v", cfg)
+	}
 	client.CommitETags(&tag, nil)
 	client.ResetETags()
-	client.GetConfig()
+	cfg, err = client.GetConfig()
+	if err != nil || cfg == nil {
+		t.Fatalf("GetConfig after reset: cfg=%v err=%v", cfg, err)
+	}
+	if cfg.Protocol != "ss" {
+		t.Errorf("config after reset: protocol got %q", cfg.Protocol)
+	}
 }
 
 func TestPushTraffic_ServerError(t *testing.T) {
@@ -290,7 +340,9 @@ func TestClient_NodeTypeInQuery(t *testing.T) {
 		if r.URL.Query().Get("node_type") != "vmess" {
 			t.Errorf("node_type: got %q, want vmess", r.URL.Query().Get("node_type"))
 		}
-		json.NewEncoder(w).Encode(NodeConfig{Protocol: "vmess"})
+		if err := json.NewEncoder(w).Encode(NodeConfig{Protocol: "vmess", ServerPort: 443}); err != nil {
+			t.Errorf("encode config response: %v", err)
+		}
 	}))
 	defer ts.Close()
 
@@ -300,7 +352,13 @@ func TestClient_NodeTypeInQuery(t *testing.T) {
 		NodeID:   1,
 		NodeType: "vmess",
 	})
-	client.GetConfig()
+	cfg, err := client.GetConfig()
+	if err != nil {
+		t.Fatalf("GetConfig: %v", err)
+	}
+	if cfg == nil || cfg.Protocol != "vmess" || cfg.ServerPort != 443 {
+		t.Fatalf("config: got %+v", cfg)
+	}
 }
 
 func TestStringOrArrayDecodeHook(t *testing.T) {

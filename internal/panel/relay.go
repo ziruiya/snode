@@ -12,11 +12,11 @@ import (
 
 // SB-RELAY-01 agent channel (relay.config.v1).
 //
-// The panel side implements this in its RelayAgentController under
+// The panel side implements this under
 // POST /api/v2/server/machine/relay/{config,ack,traffic}, authenticated
 // with the same machine_id + token pair as the other machine endpoints.
-// Field names mirror App\Services\Relay\RelayConfigService /
-// RelayTrafficService verbatim — do not rename.
+// Field names mirror the panel-side relay service contract verbatim —
+// do not rename.
 
 // RelayRule is one rule entry inside a relay.config.v1 document.
 type RelayRule struct {
@@ -66,8 +66,10 @@ type RelayConfigResponse struct {
 }
 
 // RelayTrafficBatch is one immutable traffic batch. The panel derives
-// batch_id = "{machine_id}:{rule_id}:{boot_id}:{seq}" and books each id
-// exactly once, so a resent batch must keep its boot_id and seq.
+// batch_id = "{machine_id}:{rule_code}:{boot_id}:{seq}" from this
+// struct's RuleCode, BootID and Seq fields (there is no rule_id field)
+// and books each id exactly once, so a resent batch must keep its
+// boot_id and seq.
 type RelayTrafficBatch struct {
 	RuleCode    string `json:"rule_code"`
 	BootID      string `json:"boot_id"`
@@ -89,7 +91,7 @@ type RelayRejectedBatch struct {
 	Reason   string `json:"reason"` // unknown_rule | invalid_batch
 }
 
-// RelayTrafficResult mirrors RelayTrafficService::ingest's return.
+// RelayTrafficResult mirrors the panel relay traffic ingest return value.
 type RelayTrafficResult struct {
 	Accepted        int                  `json:"accepted"`
 	Duplicates      int                  `json:"duplicates"`
@@ -109,7 +111,7 @@ func (c *Client) FetchRelayConfigContext(ctx context.Context) (*RelayConfigRespo
 		return nil, fmt.Errorf("relay config status %d (%s)", resp.StatusCode, http.StatusText(resp.StatusCode))
 	}
 	var out RelayConfigResponse
-	if err := decodeLimitedBody(resp.Body, &out); err != nil {
+	if err := decodeStrictJSONLimited(resp.Body, &out, maxPanelResponseBytes); err != nil {
 		return nil, fmt.Errorf("decode relay config: %w", err)
 	}
 	if err := c.validateRelayConfigResponse(&out); err != nil {
@@ -217,10 +219,16 @@ func (c *Client) PostRelayAckContext(ctx context.Context, version int, hash stri
 }
 
 // PostRelayTraffic submits traffic batches (max 500 per call, enforced
-// panel-side) and returns the ingest counters.
+// locally and panel-side) and returns the ingest counters. Callers
+// with larger queues chunk before calling (the relay manager sends
+// 500-batch chunks); an oversized single call is rejected locally
+// instead of bouncing off the panel as a whole-batch refusal.
 func (c *Client) PostRelayTrafficContext(ctx context.Context, batches []RelayTrafficBatch) (*RelayTrafficResult, error) {
 	if len(batches) == 0 {
 		return &RelayTrafficResult{}, nil
+	}
+	if len(batches) > 500 {
+		return nil, fmt.Errorf("relay traffic: %d batches exceeds the per-call limit of 500", len(batches))
 	}
 	payload := map[string]interface{}{"batches": batches}
 	c.injectAuth(payload)
@@ -244,16 +252,19 @@ func (c *Client) PostRelayTrafficContext(ctx context.Context, batches []RelayTra
 	if err != nil {
 		return nil, fmt.Errorf("read relay traffic result: %w", err)
 	}
-	// F-N-24-20: an HTTP 200 envelope can still carry status=error; the
-	// old code never looked at Status and returned zero counters as if
-	// the batch had been booked, so callers dropped traffic that the
-	// panel had in fact refused.
-	var probe map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &probe); err != nil {
+	// F-N-24-26 (bare-form coverage): the bare result object must be
+	// detected by shape, not by envelope decode failure — a bare
+	// {"accepted":...} document unmarshals into the envelope struct
+	// without error (unknown fields are ignored) and previously
+	// returned all-zero counters. Enveloped responses are then
+	// checked for status=error (F-N-24-20, below).
+	var shape map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &shape); err != nil {
 		return nil, fmt.Errorf("decode relay traffic result: %w", err)
 	}
-	if _, enveloped := probe["status"]; !enveloped {
-		// Tolerate a bare result object without the envelope.
+	_, hasStatus := shape["status"]
+	_, hasData := shape["data"]
+	if !hasStatus && !hasData {
 		var bare RelayTrafficResult
 		if err := json.Unmarshal(raw, &bare); err != nil {
 			return nil, fmt.Errorf("decode relay traffic result: %w", err)
@@ -263,6 +274,9 @@ func (c *Client) PostRelayTrafficContext(ctx context.Context, batches []RelayTra
 	if err := json.Unmarshal(raw, &envelope); err != nil {
 		return nil, fmt.Errorf("decode relay traffic result: %w", err)
 	}
+	// F-N-24-20: an HTTP 200 envelope can still carry status=error;
+	// returning zero counters as if the batch had been booked would
+	// make callers drop traffic the panel in fact refused.
 	if envelope.Status != "success" {
 		return nil, fmt.Errorf("relay traffic rejected by panel: status %q", envelope.Status)
 	}
