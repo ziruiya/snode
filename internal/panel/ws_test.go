@@ -18,7 +18,7 @@ import (
 // delivers the provided events and handles pongs until the client disconnects.
 func fakeWSServer(t *testing.T, events []wsMessage) *httptest.Server {
 	t.Helper()
-	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	upgrader := websocket.Upgrader{} // default CheckOrigin: same-origin only; never widen in test scaffolding
 
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Validate auth: token in the X-Machine-Token header (never in
@@ -62,6 +62,42 @@ func fakeWSServer(t *testing.T, events []wsMessage) *httptest.Server {
 	}))
 }
 
+func mustMarshalWS(t *testing.T, v any) json.RawMessage {
+	t.Helper()
+	data, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal test payload: %v", err)
+	}
+	return data
+}
+
+// eventCollector turns the callback into a channel so tests wait for
+// deliveries event-driven instead of polling a slice on a wall clock.
+type eventCollector struct {
+	ch chan WSEvent
+}
+
+func newEventCollector() *eventCollector { return &eventCollector{ch: make(chan WSEvent, 16)} }
+
+func (c *eventCollector) onEvent(event WSEvent) { c.ch <- event }
+
+// waitN receives exactly n events, failing only on the hang guard.
+func (c *eventCollector) waitN(t *testing.T, n int) []WSEvent {
+	t.Helper()
+	out := make([]WSEvent, 0, n)
+	timer := time.NewTimer(15 * time.Second)
+	defer timer.Stop()
+	for len(out) < n {
+		select {
+		case ev := <-c.ch:
+			out = append(out, ev)
+		case <-timer.C:
+			t.Fatalf("timed out waiting for %d events, got %d", n, len(out))
+		}
+	}
+	return out
+}
+
 func TestWSClient_ConnectAndReceiveDataEvents(t *testing.T) {
 	configPayload := syncConfigPayload{
 		Config:    NodeConfig{Protocol: "vless", ServerPort: 443},
@@ -72,8 +108,8 @@ func TestWSClient_ConnectAndReceiveDataEvents(t *testing.T) {
 		Timestamp: 1235,
 	}
 
-	configData, _ := json.Marshal(configPayload)
-	usersData, _ := json.Marshal(usersPayload)
+	configData := mustMarshalWS(t, configPayload)
+	usersData := mustMarshalWS(t, usersPayload)
 
 	events := []wsMessage{
 		{Event: WSEventSyncConfig, Data: configData},
@@ -84,42 +120,15 @@ func TestWSClient_ConnectAndReceiveDataEvents(t *testing.T) {
 
 	host := strings.TrimPrefix(server.URL, "http://")
 
-	var mu sync.Mutex
-	var received []WSEvent
+	collector := newEventCollector()
+	ws := NewWSClient("ws://"+host, "test-token", 1, WSClientConfig{}, collector.onEvent, nil, func() map[string]interface{} { return nil })
 
-	ws := NewWSClient("ws://"+host, "test-token", 1, WSClientConfig{}, func(event WSEvent) {
-		mu.Lock()
-		received = append(received, event)
-		mu.Unlock()
-	}, nil, func() map[string]interface{} { return nil })
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
 	go ws.Run(ctx)
 
-	// Wait for events
-	deadline := time.After(1500 * time.Millisecond)
-	for {
-		mu.Lock()
-		n := len(received)
-		mu.Unlock()
-		if n >= 2 {
-			break
-		}
-		select {
-		case <-deadline:
-			t.Fatalf("timed out waiting for events, got %d", n)
-		case <-time.After(50 * time.Millisecond):
-		}
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-
-	if len(received) != 2 {
-		t.Fatalf("expected 2 events, got %d", len(received))
-	}
+	received := collector.waitN(t, 2)
 
 	// Verify config event
 	if received[0].Type != WSEventSyncConfig {
@@ -152,10 +161,11 @@ func TestWSClient_ConnectAndReceiveDataEvents(t *testing.T) {
 }
 
 func TestWSClient_ReconnectOnDisconnect(t *testing.T) {
-	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	upgrader := websocket.Upgrader{}
 
 	var mu sync.Mutex
 	connectCount := 0
+	connectSeen := make(chan int, 8)
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgrader.Upgrade(w, r, nil)
@@ -167,6 +177,7 @@ func TestWSClient_ReconnectOnDisconnect(t *testing.T) {
 		connectCount++
 		count := connectCount
 		mu.Unlock()
+		connectSeen <- count
 
 		// Send auth.success
 		conn.WriteJSON(wsMessage{Event: "auth.success", Data: json.RawMessage(`{"node_id":1}`)})
@@ -190,45 +201,71 @@ func TestWSClient_ReconnectOnDisconnect(t *testing.T) {
 	host := strings.TrimPrefix(server.URL, "http://")
 	ws := NewWSClient("ws://"+host, "reconnect-token", 1, WSClientConfig{}, func(WSEvent) {}, nil, func() map[string]interface{} { return nil })
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
 	go ws.Run(ctx)
 
-	// Wait for reconnection
-	deadline := time.After(4 * time.Second)
+	// Wait event-driven for the second connection (hang guard only).
+	timer := time.NewTimer(15 * time.Second)
+	defer timer.Stop()
 	for {
-		mu.Lock()
-		n := connectCount
-		mu.Unlock()
-		if n >= 2 {
-			break
-		}
 		select {
-		case <-deadline:
+		case count := <-connectSeen:
+			if count >= 2 {
+				goto reconnected
+			}
+		case <-timer.C:
 			mu.Lock()
 			t.Fatalf("expected at least 2 connections, got %d", connectCount)
 			mu.Unlock()
-		case <-time.After(100 * time.Millisecond):
 		}
 	}
-
-	if !ws.IsConnected() {
-		t.Error("expected IsConnected() = true after reconnect")
+reconnected:
+	// The server signals the upgrade before the client has processed
+	// auth.success; wait for the connected state itself (state wait
+	// with a hang guard, not a timing assertion).
+	deadline := time.Now().Add(15 * time.Second)
+	for !ws.IsConnected() {
+		if time.Now().After(deadline) {
+			t.Fatal("expected IsConnected() = true after reconnect")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
 func TestWSClient_FallbackWhenNoServer(t *testing.T) {
-	ws := NewWSClient("ws://127.0.0.1:19999", "fallback-token", 1, WSClientConfig{}, func(WSEvent) {}, nil, func() map[string]interface{} { return nil })
+	// Deterministic "no usable server": every handshake attempt is
+	// rejected, and each attempt is signalled on a channel. Once two
+	// attempts have provably happened, the client has had its chance
+	// to connect and must still report not connected — no sleep-based
+	// negative assertion.
+	attempts := make(chan struct{}, 8)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts <- struct{}{}
+		http.Error(w, "no websocket here", http.StatusInternalServerError)
+	}))
+	defer server.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	host := strings.TrimPrefix(server.URL, "http://")
+	ws := NewWSClient("ws://"+host, "fallback-token", 1, WSClientConfig{}, func(WSEvent) {}, nil, func() map[string]interface{} { return nil })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
 	go ws.Run(ctx)
 
-	time.Sleep(500 * time.Millisecond)
+	timer := time.NewTimer(15 * time.Second)
+	defer timer.Stop()
+	for i := 0; i < 2; i++ {
+		select {
+		case <-attempts:
+		case <-timer.C:
+			t.Fatalf("client made only %d connection attempts", i)
+		}
+	}
 	if ws.IsConnected() {
-		t.Error("expected IsConnected() = false when no server")
+		t.Error("expected IsConnected() = false when every handshake is rejected")
 	}
 }
 
@@ -238,7 +275,7 @@ func TestWSClient_UserDeltaEvent(t *testing.T) {
 		Users:     []User{{ID: 42, UUID: "delta-uuid"}},
 		Timestamp: 1236,
 	}
-	deltaData, _ := json.Marshal(deltaPayload)
+	deltaData := mustMarshalWS(t, deltaPayload)
 
 	events := []wsMessage{
 		{Event: WSEventSyncUserDelta, Data: deltaData},
@@ -248,37 +285,15 @@ func TestWSClient_UserDeltaEvent(t *testing.T) {
 
 	host := strings.TrimPrefix(server.URL, "http://")
 
-	var mu sync.Mutex
-	var received []WSEvent
+	collector := newEventCollector()
+	ws := NewWSClient("ws://"+host, "delta-token", 1, WSClientConfig{}, collector.onEvent, nil, func() map[string]interface{} { return nil })
 
-	ws := NewWSClient("ws://"+host, "delta-token", 1, WSClientConfig{}, func(event WSEvent) {
-		mu.Lock()
-		received = append(received, event)
-		mu.Unlock()
-	}, nil, func() map[string]interface{} { return nil })
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
 	go ws.Run(ctx)
 
-	deadline := time.After(1500 * time.Millisecond)
-	for {
-		mu.Lock()
-		n := len(received)
-		mu.Unlock()
-		if n >= 1 {
-			break
-		}
-		select {
-		case <-deadline:
-			t.Fatal("timed out waiting for delta event")
-		case <-time.After(50 * time.Millisecond):
-		}
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
+	received := collector.waitN(t, 1)
 
 	if received[0].Type != WSEventSyncUserDelta {
 		t.Errorf("event.Type = %q, want %q", received[0].Type, WSEventSyncUserDelta)

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -76,7 +77,6 @@ func TestWSReconnectSendsFreshDeviceSnapshot(t *testing.T) {
 		if conn.WriteJSON(wsMessage{Event: "auth.success", Data: json.RawMessage(`{"machine_id":1,"node_ids":[5]}`)}) != nil {
 			return
 		}
-		conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 		var frame wsMessage
 		if conn.ReadJSON(&frame) == nil {
 			select {
@@ -88,20 +88,43 @@ func TestWSReconnectSendsFreshDeviceSnapshot(t *testing.T) {
 	server := &httptest.Server{Listener: listener, Config: &http.Server{Handler: handler}}
 	server.Start()
 	defer server.Close()
-	var client *WSClient
-	var sessions int
-	client = NewWSClient("ws"+strings.TrimPrefix(server.URL, "http"), "test-token", 0,
+	// The status callback runs on the client's own goroutines and can
+	// fire before the constructor's return value is assigned anywhere,
+	// so it must neither capture the client variable directly (a nil
+	// dereference / data race) nor mutate a bare counter. It goes
+	// through a holder published before Run starts and a mutex.
+	type clientHolder struct {
+		mu       sync.Mutex
+		client   *WSClient
+		sessions int
+	}
+	holder := &clientHolder{}
+	client := NewWSClient("ws"+strings.TrimPrefix(server.URL, "http"), "test-token", 0,
 		WSClientConfig{MachineID: 1, BackoffInitial: time.Millisecond, BackoffMax: time.Millisecond}, nil, func(status WSStatusChange) {
-			if status.Connected {
-				sessions++
-				devices := map[int][]string{2: {"192.0.2.2"}}
-				if sessions > 1 {
-					devices = map[int][]string{2: {"192.0.2.2"}, 3: {"192.0.2.3"}}
-				}
-				client.SendDeviceReportForNode(5, devices)
+			if !status.Connected {
+				return
 			}
+			holder.mu.Lock()
+			holder.sessions++
+			sessions := holder.sessions
+			c := holder.client
+			holder.mu.Unlock()
+			if c == nil {
+				return
+			}
+			devices := map[int][]string{2: {"192.0.2.2"}}
+			if sessions > 1 {
+				devices = map[int][]string{2: {"192.0.2.2"}, 3: {"192.0.2.3"}}
+			}
+			c.SendDeviceReportForNode(5, devices)
 		}, nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	holder.mu.Lock()
+	holder.client = client
+	holder.mu.Unlock()
+	// The context is only a hang guard for the channel waits below,
+	// not a timing assertion: frames arrive event-driven or the test
+	// fails on the guard, never on a load-sensitive wall clock.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	done := make(chan struct{})
 	go func() { defer close(done); client.Run(ctx) }()
 	defer func() { cancel(); <-done }()

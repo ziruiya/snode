@@ -1,6 +1,10 @@
 package relay
 
-import "github.com/ziruiya/xboard-node/internal/health"
+import (
+	"sort"
+
+	"github.com/ziruiya/xboard-node/internal/health"
+)
 
 // HealthSnapshot exposes the effective per-rule targets for the
 // SB-AUTOHEAL H0 leg_check reporter. Read-only; it never mutates relay
@@ -19,6 +23,9 @@ func (m *Manager) HealthSnapshot() []health.LegTarget {
 			ExpectedPort: rt.spec.TargetPort,
 		})
 	}
+	// Map iteration order is random; consumers compare snapshots
+	// positionally, so emit a deterministic order.
+	sort.Slice(out, func(i, j int) bool { return out[i].RuleCode < out[j].RuleCode })
 	return out
 }
 

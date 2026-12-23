@@ -1,5 +1,11 @@
 package relay
 
+// Fixture dependency (explicit, do not let it drift silently):
+// batch2bRelayPanel embeds batch5Panel, the shared fixture defined
+// in relay_batch5_test.go. Its FetchRelayConfig/PostRelayAck
+// semantics are part of this file's handoff premises; a semantic
+// change to batch5Panel must be reviewed against this file as well.
+
 import (
 	"context"
 	"errors"
@@ -32,6 +38,7 @@ func (p *batch2bRelayPanel) PostRelayTrafficContext(ctx context.Context, batches
 	return &panel.RelayTrafficResult{Accepted: len(batches)}, nil
 }
 
+// All waits in this test are channel-driven; the 30s timers are hang guards only, not timing assertions.
 func TestBatch2BRelayHandoffCancelsOldWriterAndPreservesNextGeneration(t *testing.T) {
 	dir := t.TempDir()
 	seed := NewManager(nil, 1, dir)
@@ -55,7 +62,7 @@ func TestBatch2BRelayHandoffCancelsOldWriterAndPreservesNextGeneration(t *testin
 		if !reflect.DeepEqual(sent, []panel.RelayTrafficBatch{initial}) {
 			t.Fatalf("recovered relay batch changed: %v", sent)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("periodic reporter did not send recovered batch")
 	}
 
@@ -73,12 +80,12 @@ func TestBatch2BRelayHandoffCancelsOldWriterAndPreservesNextGeneration(t *testin
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("request ended with %v", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("old relay request did not observe shutdown cancellation")
 	}
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("old generation did not finish shutdown")
 	}
 	release, err := next.acquireStateGeneration()

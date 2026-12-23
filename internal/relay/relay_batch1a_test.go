@@ -1,5 +1,12 @@
 package relay
 
+// Fixture dependency (explicit, do not let it drift silently): this
+// file builds on the shared batch5 fixtures defined in
+// relay_batch5_test.go — batch5Panel, batch5Manager,
+// batch5ForwardingFlow, batch5Echo and batch5ReadUntilClosed. Their
+// semantics are part of these tests' premises; a semantic change to
+// a fixture must be reviewed against this file as well.
+
 import (
 	"context"
 	"encoding/json"
@@ -36,17 +43,40 @@ func TestBatch1AOrdinaryRelayRemovalCutsFlowAndPersistsBeforeACK(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() { defer close(done); m.syncOnce(context.Background()) }()
+	// Event-driven "still draining" proof instead of a fixed 100ms
+	// window: wait until the removal has provably closed the runtime
+	// (it appears as a zombie) and assert syncOnce has not completed
+	// at that moment — the drain is what blocks it, for as long as
+	// the connection stays open.
+	drainDeadline := time.Now().Add(15 * time.Second)
+	for {
+		m.mu.Lock()
+		zombies := len(m.zombies["removed"])
+		m.mu.Unlock()
+		if zombies > 0 {
+			break
+		}
+		select {
+		case <-done:
+			t.Fatal("rule removal completed before the connection drained")
+		default:
+		}
+		if time.Now().After(drainDeadline) {
+			t.Fatal("rule removal never reached the drain stage")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	select {
 	case <-done:
 		t.Fatal("rule removal completed before the connection drained")
-	case <-time.After(100 * time.Millisecond):
+	default:
 	}
 	if err := batch5ReadUntilClosed(conn, 2500*time.Millisecond); err != nil {
 		t.Fatal(err)
 	}
 	select {
 	case <-done:
-	case <-time.After(3 * time.Second):
+	case <-time.After(30 * time.Second): // hang guard, not a timing assertion
 		t.Fatal("rule removal did not commit after the deadline")
 	}
 	if len(client.acks) != 1 || !client.acks[0].applied {

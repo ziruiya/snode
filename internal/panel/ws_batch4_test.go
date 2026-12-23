@@ -13,8 +13,17 @@ import (
 	"time"
 )
 
+func mustMarshalUsers(t *testing.T, v any) json.RawMessage {
+	t.Helper()
+	data, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal test payload: %v", err)
+	}
+	return data
+}
+
 func TestWSClient_EmptyUsersSnapshotIsDelivered(t *testing.T) {
-	usersData, _ := json.Marshal(map[string]any{
+	usersData := mustMarshalUsers(t, map[string]any{
 		"users":     []User{},
 		"node_id":   7,
 		"timestamp": 2000,
@@ -70,33 +79,51 @@ func TestWSClient_EmptyUsersSnapshotIsDelivered(t *testing.T) {
 }
 
 func TestWSClient_MissingUsersFieldIsDropped(t *testing.T) {
-	usersData, _ := json.Marshal(map[string]any{
+	badData := mustMarshalUsers(t, map[string]any{
 		"node_id":   7,
 		"timestamp": 2000,
 	})
-	events := []wsMessage{{Event: WSEventSyncUsers, Data: usersData}}
+	// The sentinel carries a distinctive user so the first delivered
+	// event can be told apart from a wrongly delivered bad frame
+	// deterministically (a shared node_id / empty users could not).
+	goodData := mustMarshalUsers(t, map[string]any{
+		"users":     []User{{ID: 99, UUID: "sentinel-user"}},
+		"node_id":   7,
+		"timestamp": 2001,
+	})
+	// The malformed frame is followed on the same connection by a
+	// valid sentinel frame. Frames are handled in order, so delivery
+	// of the sentinel proves the malformed frame was already
+	// processed — no sleep-based "probably processed by now" guess.
+	events := []wsMessage{
+		{Event: WSEventSyncUsers, Data: badData},
+		{Event: WSEventSyncUsers, Data: goodData},
+	}
 	server := fakeWSServer(t, events)
 	defer server.Close()
 
 	host := strings.TrimPrefix(server.URL, "http://")
 
-	var mu sync.Mutex
-	var received []WSEvent
+	delivered := make(chan WSEvent, 4)
 	ws := NewWSClient("ws://"+host, "test-token", 1, WSClientConfig{}, func(event WSEvent) {
-		mu.Lock()
-		received = append(received, event)
-		mu.Unlock()
+		delivered <- event
 	}, nil, func() map[string]interface{} { return nil })
 
-	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	go ws.Run(ctx)
 
-	// Give the client ample time to (not) deliver the malformed event.
-	time.Sleep(900 * time.Millisecond)
-	mu.Lock()
-	defer mu.Unlock()
-	if len(received) != 0 {
-		t.Fatalf("payload without a users field produced %d events, want 0", len(received))
+	select {
+	case ev := <-delivered:
+		if ev.NodeID != 7 || len(ev.Users) != 1 || ev.Users[0].ID != 99 {
+			t.Fatalf("first delivered event = %+v, want the valid sentinel (user 99)", ev)
+		}
+	case <-ctx.Done():
+		t.Fatal("valid sentinel event was not delivered")
+	}
+	select {
+	case ev := <-delivered:
+		t.Fatalf("payload without a users field produced an extra event: %+v", ev)
+	default:
 	}
 }

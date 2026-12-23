@@ -2,8 +2,10 @@ package relay
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"github.com/go-gost/core/handler"
 	"github.com/go-gost/core/service"
@@ -72,18 +74,38 @@ func (h *trackedHandler) Handle(ctx context.Context, conn net.Conn, opts ...hand
 	return h.Handler.Handle(ctx, conn, opts...)
 }
 
+var trackedFactorySeq atomic.Uint64
+
 func parseTrackedService(cfg *xconfig.ServiceConfig, flows *runtimeFlows) (service.Service, error) {
 	// A factory scoped to this parse preserves Gost's parser, listener
 	// limiters and stats wrappers. The constructed handler owns the tracker.
-	name := cfg.Name + "-tracked"
+	//
+	// The factory name is unique per parse: the registry is process
+	// global, so two managers (or two generations) parsing a service
+	// with the same name concurrently would otherwise collide on
+	// Register and fail the second parse outright.
+	name := fmt.Sprintf("%s-tracked-%d", cfg.Name, trackedFactorySeq.Add(1))
 	factory := func(opts ...handler.Option) handler.Handler {
 		h := local.NewHandler(opts...)
-		return &trackedHandler{Handler: h, Forwarder: h.(handler.Forwarder), flows: flows}
+		fwd, ok := h.(handler.Forwarder)
+		if !ok {
+			// The local handler no longer implements Forwarder:
+			// degrade to the untracked handler instead of panicking
+			// inside service parsing, where no recover exists on the
+			// buildRule path and the panic would kill the process.
+			return h
+		}
+		return &trackedHandler{Handler: h, Forwarder: fwd, flows: flows}
 	}
 	if err := registry.HandlerRegistry().Register(name, factory); err != nil {
 		return nil, err
 	}
 	defer registry.HandlerRegistry().Unregister(name)
+	// Restore the caller's config on every exit path: leaving the
+	// one-shot factory name behind would make a retry with the same
+	// cfg parse against a factory that has already been unregistered.
+	originalType := cfg.Handler.Type
 	cfg.Handler.Type = name
+	defer func() { cfg.Handler.Type = originalType }()
 	return serviceparser.ParseService(cfg)
 }

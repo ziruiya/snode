@@ -1,6 +1,7 @@
-// Package relay implements the SB-RELAY-01 agent side: gost v3 is
-// embedded as a library (no separate process, no hand-rolled forwarder)
-// and driven by the panel's relay.config.v1 documents.
+// Package relay implements the agent side of the relay feature:
+// gost v3 is embedded as a library (no separate process, no
+// hand-rolled forwarder) and driven by the panel's relay config
+// documents.
 //
 // Sync model (design v0.2): the panel publishes whole documents at
 // monotonically increasing versions (Outbox). This manager polls the
@@ -20,6 +21,7 @@ package relay
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -76,6 +78,7 @@ const (
 var (
 	gostInitOnce             sync.Once
 	relayComponentGeneration atomic.Int64
+	bootEntropySeq           atomic.Uint64
 )
 
 // counters is one rule's folded traffic totals.
@@ -239,10 +242,23 @@ type Manager struct {
 // in production).
 func NewManager(client *panel.Client, machineID int, stateDir string) *Manager {
 	if stateDir == "" {
+		// The shared temp dir is world-writable territory: another
+		// local principal could pre-create or interfere with the
+		// state file and its generation lock. Production must pass a
+		// private state dir; make the misconfiguration loud.
+		nlog.Core().Warn("relay state dir empty, falling back to shared temp dir", "dir", os.TempDir())
 		stateDir = os.TempDir()
 	}
-	var rb [8]byte
-	_, _ = rand.Read(rb[:])
+	var rb [16]byte
+	if _, err := rand.Read(rb[:]); err != nil {
+		// Never degrade to a constant boot id: batches are keyed by
+		// boot_id+seq, so a repeated id would make the panel drop
+		// this process's traffic as duplicates. Fall back to
+		// time/pid entropy and log the degraded random source.
+		nlog.Core().Warn("relay boot id random source failed, using fallback entropy", "error", err)
+		seed := sha256.Sum256([]byte(fmt.Sprintf("%d/%d/%d", time.Now().UnixNano(), os.Getpid(), bootEntropySeq.Add(1))))
+		copy(rb[:], seed[:])
+	}
 	return &Manager{
 		client:         client,
 		interfaceAddrs: net.InterfaceAddrs,
@@ -289,7 +305,13 @@ func (m *Manager) RunWithGeneration(ctx context.Context) {
 	m.running = make(map[string]*ruleRuntime)
 	stopped := m.zombieRuntimesLocked()
 	m.mu.Unlock()
-	m.waitDrain(ctx, stopped)
+	// ctx is already cancelled here (that is why syncLoop returned):
+	// waitDrain derives each runtime's deadline from ctx, so passing
+	// the cancelled context would force immediate termination and
+	// make DrainTimeoutSec a dead letter on the shutdown path. The
+	// drain deadlines are computed from each runtime's close time,
+	// so a fresh parent context restores the documented semantics.
+	m.waitDrain(context.Background(), stopped)
 	// The cancelled context prevents network sends. The last counters are
 	// saved synchronously, under the same state lease as periodic reporting.
 	m.flushTrafficContext(ctx)
@@ -339,7 +361,11 @@ func (m *Manager) syncOnce(ctx context.Context) {
 		return
 	}
 	if resp.Config == nil || resp.Version == 0 || resp.Hash == nil {
-		return // nothing published for this machine yet
+		// Distinguish "nothing published yet" from a malformed panel
+		// response: without this log a bad publish format would stop
+		// updates forever with no trace.
+		nlog.Core().Warn("relay config response incomplete, ignoring", "has_config", resp.Config != nil, "version", resp.Version, "has_hash", resp.Hash != nil)
+		return
 	}
 	doc := resp.Config
 	hash := *resp.Hash
@@ -420,7 +446,7 @@ func (m *Manager) ackLocked(version int, hash string, applied bool, errText stri
 // apply brings the running ruleset to the document's state. The lock is
 // released during the drain wait so traffic accounting keeps flowing.
 //
-// GPT review R04 (apply atomicity): the previous implementation closed
+// Apply atomicity: the previous implementation closed
 // every changed rule BEFORE starting any replacement, so a single start
 // failure (port conflict, FD stop line) took the old, working rules
 // down with it — and the FD check itself sat inside the start phase,
@@ -436,7 +462,7 @@ func (m *Manager) ackLocked(version int, hash string, applied bool, errText stri
 //  3. removed rules close last, so a mid-apply failure never removes
 //     service the document still wants gone only on success.
 //
-// GPT round 2, B02 (whole-document atomicity): R04's phases were atomic
+// Whole-document atomicity: the earlier phases were atomic
 // per RULE, not per DOCUMENT — a multi-rule apply that failed halfway
 // left the rules it had already switched running their NEW specs: a
 // mixed ruleset that is neither the old document nor the new one. The
@@ -446,7 +472,7 @@ func (m *Manager) ackLocked(version int, hash string, applied bool, errText stri
 //	   (sockets bound, bind conflicts proven out) but NOT serving and
 //	   NOT registered, without closing anything it will replace; any
 //	   failure tears down all staged runtimes and the confirmed
-//	   ruleset is untouched (NODE-007: staged runtimes forward
+//	   ruleset is untouched (staged runtimes forward
 //	   nothing; serving starts only at the commit point below);
 //	B. overlapping swaps (which cannot be staged — the new runtime
 //	   cannot bind until the old one closes) run one by one, each
@@ -642,7 +668,11 @@ func (m *Manager) apply(ctx context.Context, doc *panel.RelayDocument, ackHash .
 			}
 		}
 		for _, sw := range doneOverlap {
-			if err := m.running[sw.spec.RuleCode].serveError(); err != nil {
+			rt, ok := m.running[sw.spec.RuleCode]
+			if !ok || rt == nil {
+				return fmt.Errorf("rule %s: runtime missing at commit serve check", sw.spec.RuleCode)
+			}
+			if err := rt.serveError(); err != nil {
 				return err
 			}
 		}
@@ -732,11 +762,23 @@ func isWildcardIP(ip string) bool {
 // socketsOverlap reports whether two specs for the same rule would bind
 // any common (transport, ip, port) socket — the condition under which
 // make-before-break is impossible.
+// listenIPsEqual compares listen addresses semantically: different
+// spellings of the same IP (::1 vs 0:0:0:0:0:0:0:1, IPv4-mapped IPv6
+// forms) must compare equal, or make-before-break staging would try
+// to bind an already-bound socket and only fail at bind time.
+func listenIPsEqual(a, b string) bool {
+	if a == b {
+		return true
+	}
+	pa, pb := net.ParseIP(a), net.ParseIP(b)
+	return pa != nil && pb != nil && pa.Equal(pb)
+}
+
 func socketsOverlap(a, b panel.RelayRule) bool {
 	if a.ListenPort != b.ListenPort {
 		return false
 	}
-	if a.ListenIP != b.ListenIP && !isWildcardIP(a.ListenIP) && !isWildcardIP(b.ListenIP) {
+	if !listenIPsEqual(a.ListenIP, b.ListenIP) && !isWildcardIP(a.ListenIP) && !isWildcardIP(b.ListenIP) {
 		return false
 	}
 	ta, tb := specTransports(a), specTransports(b)
@@ -752,13 +794,19 @@ func socketsOverlap(a, b panel.RelayRule) bool {
 // services (R04: hoisted out of the start path so it runs before any
 // existing service is closed).
 func checkFDAdmission() error {
-	if ratio, err := fdUsage(); err == nil {
-		if ratio >= fdStopRatio {
-			return fmt.Errorf("fd usage %.0f%% >= %.0f%% stop line, refusing new relay services", ratio*100, fdStopRatio*100)
-		}
-		if ratio >= fdWarnRatio {
-			nlog.Core().Warn("relay fd usage high", "usage", fmt.Sprintf("%.0f%%", ratio*100))
-		}
+	ratio, err := fdUsage()
+	if err != nil {
+		// Fail closed: an unreadable /proc silently disabled this
+		// gate before, letting new services start with no FD headroom
+		// check at all.
+		nlog.Core().Warn("relay fd usage unavailable, refusing new relay services", "error", err)
+		return fmt.Errorf("fd usage unavailable, refusing new relay services: %w", err)
+	}
+	if ratio >= fdStopRatio {
+		return fmt.Errorf("fd usage %.0f%% >= %.0f%% stop line, refusing new relay services", ratio*100, fdStopRatio*100)
+	}
+	if ratio >= fdWarnRatio {
+		nlog.Core().Warn("relay fd usage high", "usage", fmt.Sprintf("%.0f%%", ratio*100))
 	}
 	return nil
 }
@@ -845,12 +893,19 @@ func unregisterComponents(rt *ruleRuntime) {
 // ensureGostInit performs gost runtime initialization once per process.
 // loader.Load replaces process-global registries, so a per-manager once
 // would let another Manager close components already in use.
-func (m *Manager) ensureGostInit() {
+var gostInitErr error
+
+func (m *Manager) ensureGostInit() error {
 	gostInitOnce.Do(func() {
 		if err := loader.Load(&xconfig.Config{Log: &xconfig.LogConfig{Level: "error"}}); err != nil {
-			nlog.Core().Warn("relay gost init failed", "error", err)
+			// Record the failure: building rules on a half-initialised
+			// global registry only defers the failure to a less
+			// diagnosable place.
+			gostInitErr = err
+			nlog.Core().Error("relay gost init failed", "error", err)
 		}
 	})
+	return gostInitErr
 }
 
 // buildRuntimeLocked builds one rule's gost services through the
@@ -860,11 +915,11 @@ func (m *Manager) ensureGostInit() {
 // manager and never registered in the global service registry:
 // loader.Load's group replacement closes every previously registered
 // service, which would kill unrelated rules on any change (found in
-// the HK2 pilot, 2026-11-25).
+// the first field deployment).
 //
 // gost binds its sockets at parse time, so a built runtime already
 // proves its listen sockets are free — but it forwards nothing until
-// serveRuntimeLocked runs its accept loops. NODE-007: apply() stages
+// serveRuntimeLocked runs its accept loops. apply() stages
 // new runtimes in this built-but-silent state and only serves them at
 // the commit point, so an apply that later fails never exposed an
 // uncommitted ruleset to traffic.
@@ -873,7 +928,9 @@ func (m *Manager) ensureGostInit() {
 // (services closed, components unregistered) before the error returns.
 // Caller holds m.mu.
 func (m *Manager) buildRuntimeLocked(spec panel.RelayRule, pinnedIP ...string) (*ruleRuntime, error) {
-	m.ensureGostInit()
+	if err := m.ensureGostInit(); err != nil {
+		return nil, fmt.Errorf("gost init: %w", err)
+	}
 	gen := relayComponentGeneration.Add(1)
 	targetIP := spec.TargetHost
 	if len(pinnedIP) != 0 {
@@ -1135,7 +1192,18 @@ func (m *Manager) serveRule(rt *ruleRuntime, ref *svcRef) {
 func (m *Manager) noteSuspect(rt *ruleRuntime, errText string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	rt.restarts = append(rt.restarts, m.now())
+	// crashBackoffExceeded only reads the last 10 minutes; prune
+	// older entries so a long-lived runtime's slice cannot grow
+	// without bound.
+	now := m.now()
+	cutoff := now.Add(-10 * time.Minute)
+	kept := rt.restarts[:0]
+	for _, t := range rt.restarts {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	rt.restarts = append(kept, now)
 	if m.appliedVersion <= 0 || m.suspectNoted || rt.closed.Load() ||
 		m.running[rt.spec.RuleCode] != rt || rt.version != m.appliedVersion {
 		return
