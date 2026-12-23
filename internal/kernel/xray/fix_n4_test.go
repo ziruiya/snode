@@ -35,7 +35,6 @@ func TestFixN4DispatcherConcurrentMapAccess(t *testing.T) {
 	ld.UpdateLimits(
 		map[string]int{limited: 1, unlimited: 2},
 		map[string]int{limited: 3},
-		nil,
 	)
 
 	const workers = 8
@@ -48,11 +47,11 @@ func TestFixN4DispatcherConcurrentMapAccess(t *testing.T) {
 			for i := 0; i < iters; i++ {
 				ip := fmt.Sprintf("10.0.%d.%d", w, i%5)
 				// Existing-IP fast path (the old nil-map increment site).
-				ld.checkDeviceLimit(limited, "1.1.1.1", true)
+				ld.checkDeviceLimit(limited, "1.1.1.1")
 				// New-IP / over-limit paths.
-				ld.checkDeviceLimit(limited, ip, true)
+				ld.checkDeviceLimit(limited, ip)
 				// Unlimited fast path.
-				ld.checkDeviceLimit(unlimited, ip, true)
+				ld.checkDeviceLimit(unlimited, ip)
 				// Close path: deletes per-email map entries when the
 				// last connection for an IP goes away.
 				ld.delConn(limited, "1.1.1.1")
@@ -66,11 +65,50 @@ func TestFixN4DispatcherConcurrentMapAccess(t *testing.T) {
 	}
 	wg.Wait()
 
+	// F-N-17-22: the old oracle was only "no panic + one admission
+	// succeeds afterwards", which a lost or negative refcount passes
+	// silently. Assert the conservation invariants directly, by two
+	// independent counts: (a) a raw scan of both tables finds no
+	// non-positive refcount anywhere (delConn deletes at <= 0, checks
+	// only create positive entries — a negative or zero entry proves
+	// a lost/extra release), and (b) GetConnectionState's alive-IP
+	// total equals the raw scan's distinct-IP total.
+	rawIPs := 0
+	ld.mu.RLock()
+	for email, ips := range ld.limitedIPs {
+		for ip, n := range ips {
+			if n <= 0 {
+				t.Errorf("limitedIPs[%s][%s] = %d, want > 0 (refcount conservation violated)", email, ip, n)
+			}
+			rawIPs++
+		}
+	}
+	ld.mu.RUnlock()
+	ld.unlimitedIPs.Range(func(_, value interface{}) bool {
+		ic := value.(*ipCounter)
+		ic.ips.Range(func(k, v interface{}) bool {
+			if n := v.(interface{ Load() int64 }).Load(); n <= 0 {
+				t.Errorf("unlimited counter for %v = %d, want > 0", k, n)
+			}
+			rawIPs++
+			return true
+		})
+		return true
+	})
+	alive, _ := ld.GetConnectionState()
+	stateIPs := 0
+	for _, set := range alive {
+		stateIPs += len(set)
+	}
+	if stateIPs != rawIPs {
+		t.Errorf("alive-IP totals diverge: GetConnectionState=%d, raw table scan=%d", stateIPs, rawIPs)
+	}
+
 	// Dispatcher must still be functional and consistent afterwards.
-	if ld.checkDeviceLimit(limited, "9.9.9.9", true) {
+	if ld.checkDeviceLimit(limited, "9.9.9.9") {
 		t.Fatal("limited user first connection after concurrent run should be allowed")
 	}
-	alive, _ := ld.GetConnectionState()
+	alive, _ = ld.GetConnectionState()
 	if len(alive[1]) == 0 {
 		t.Fatal("expected the post-run connection to appear in GetConnectionState")
 	}
@@ -82,7 +120,7 @@ func TestFixN4DispatcherExistingIPIncrementAfterLastConnClose(t *testing.T) {
 	// map) while another goroutine re-checks the same existing IP.
 	ld := newTestDispatcher()
 	email := userEmail(1)
-	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 2}, nil)
+	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 2})
 
 	var wg sync.WaitGroup
 	for g := 0; g < 4; g++ {
@@ -90,12 +128,48 @@ func TestFixN4DispatcherExistingIPIncrementAfterLastConnClose(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := 0; i < 500; i++ {
-				ld.checkDeviceLimit(email, "1.1.1.1", true)
+				ld.checkDeviceLimit(email, "1.1.1.1")
 				ld.delConn(email, "1.1.1.1")
 			}
 		}()
 	}
 	wg.Wait()
+
+	// F-N-17-23: the old version ended here with no assertions at all —
+	// any wrong result short of a panic passed. The interleaving is in
+	// fact deterministic in aggregate: every checkDeviceLimit on the
+	// same existing IP increments exactly once, every delConn
+	// decrements exactly once, and a delConn can never observe a zero
+	// count while its own paired increment is outstanding — so after
+	// the wait the per-email entry must be gone entirely (not merely
+	// "not panicking"), and conn bookkeeping must be untouched.
+	ld.mu.RLock()
+	_, stillThere := ld.limitedIPs[email]
+	ld.mu.RUnlock()
+	if stillThere {
+		t.Fatalf("limitedIPs[%s] survived paired check/delConn hammer: refcounts do not conserve", email)
+	}
+	if _, ok := ld.unlimitedIPs.Load(email); ok {
+		t.Fatal("limited user must not appear in unlimitedIPs after the hammer")
+	}
+	// And the dispatcher still admits a fresh connection, leaving
+	// exactly one refcount that a single delConn fully releases.
+	if ld.checkDeviceLimit(email, "1.1.1.1") {
+		t.Fatal("fresh connection after hammer should be allowed")
+	}
+	ld.mu.RLock()
+	got := ld.limitedIPs[email]["1.1.1.1"]
+	ld.mu.RUnlock()
+	if got != 1 {
+		t.Fatalf("refcount after one fresh check = %d, want exactly 1", got)
+	}
+	ld.delConn(email, "1.1.1.1")
+	ld.mu.RLock()
+	_, stillThere = ld.limitedIPs[email]
+	ld.mu.RUnlock()
+	if stillThere {
+		t.Fatal("single delConn must fully release the single refcount")
+	}
 }
 
 // selectiveFailUserManager is a UserManager whose RemoveUser fails

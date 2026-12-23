@@ -17,9 +17,13 @@ var testKernelCfg = config.KernelConfig{
 	LogLevel: "warn",
 }
 
+// F-N-17-02: fixture UUIDs are synthetic, obviously-fake values
+// (nil-UUID pattern with a sequence suffix). In this system a UUID is
+// a user credential, so fixtures must never carry real-looking random
+// UUIDs that cannot be proven fictional.
 var testUsersPanel = []panel.User{
-	{ID: 1, UUID: "279d4f89-3a2c-488d-a67c-2d39a72acdde"},
-	{ID: 5, UUID: "4d5965c8-a60c-452a-a943-af83ec0bb0db"},
+	{ID: 1, UUID: "00000000-0000-4000-8000-000000000001"},
+	{ID: 5, UUID: "00000000-0000-4000-8000-000000000005"},
 }
 
 var testUsers = model.UserSpecsFromPanel(testUsersPanel)
@@ -211,10 +215,18 @@ func TestBuildConfig_VMess_Users(t *testing.T) {
 		ServerPort: 10086,
 	}
 	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
-	data, _ := json.Marshal(cfg)
+	// F-N-17-01: marshal/unmarshal errors are asserted, not discarded —
+	// a swallowed error used to surface later as a type-assertion panic
+	// that masked the real failure point.
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("json.Marshal(buildConfig): %v", err)
+	}
 
 	var parsed map[string]interface{}
-	json.Unmarshal(data, &parsed)
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		t.Fatalf("json.Unmarshal(buildConfig): %v", err)
+	}
 
 	inbounds := parsed["inbounds"].([]interface{})
 	ib := inbounds[0].(map[string]interface{})
@@ -234,7 +246,7 @@ func TestBuildConfig_VMess_Users(t *testing.T) {
 	if c1["email"] != "user@1" {
 		t.Errorf("expected email user@1, got %v", c1["email"])
 	}
-	if c1["id"] != "279d4f89-3a2c-488d-a67c-2d39a72acdde" {
+	if c1["id"] != "00000000-0000-4000-8000-000000000001" {
 		t.Errorf("unexpected UUID: %v", c1["id"])
 	}
 }
@@ -251,10 +263,18 @@ func TestBuildConfig_VLESS_Flow(t *testing.T) {
 		},
 	}
 	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
-	data, _ := json.Marshal(cfg)
+	// F-N-17-01: marshal/unmarshal errors are asserted, not discarded —
+	// a swallowed error used to surface later as a type-assertion panic
+	// that masked the real failure point.
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("json.Marshal(buildConfig): %v", err)
+	}
 
 	var parsed map[string]interface{}
-	json.Unmarshal(data, &parsed)
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		t.Fatalf("json.Unmarshal(buildConfig): %v", err)
+	}
 
 	inbounds := parsed["inbounds"].([]interface{})
 	ib := inbounds[0].(map[string]interface{})
@@ -437,10 +457,18 @@ func TestBuildConfig_StatsEnabled(t *testing.T) {
 		ServerPort: 10086,
 	}
 	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
-	data, _ := json.Marshal(cfg)
+	// F-N-17-01: marshal/unmarshal errors are asserted, not discarded —
+	// a swallowed error used to surface later as a type-assertion panic
+	// that masked the real failure point.
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("json.Marshal(buildConfig): %v", err)
+	}
 
 	var parsed map[string]interface{}
-	json.Unmarshal(data, &parsed)
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		t.Fatalf("json.Unmarshal(buildConfig): %v", err)
+	}
 
 	// Verify stats is enabled
 	if _, ok := parsed["stats"]; !ok {
@@ -467,10 +495,18 @@ func TestBuildConfig_Shadowsocks_MultiUserTraditional(t *testing.T) {
 		Cipher:     "aes-128-gcm",
 	}
 	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
-	data, _ := json.Marshal(cfg)
+	// F-N-17-01: marshal/unmarshal errors are asserted, not discarded —
+	// a swallowed error used to surface later as a type-assertion panic
+	// that masked the real failure point.
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("json.Marshal(buildConfig): %v", err)
+	}
 
 	var parsed map[string]interface{}
-	json.Unmarshal(data, &parsed)
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		t.Fatalf("json.Unmarshal(buildConfig): %v", err)
+	}
 
 	inbounds := parsed["inbounds"].([]interface{})
 	ib := inbounds[0].(map[string]interface{})
@@ -500,10 +536,18 @@ func TestBuildConfig_Shadowsocks_MultiUser(t *testing.T) {
 		ServerKey:  "server-key",
 	}
 	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
-	data, _ := json.Marshal(cfg)
+	// F-N-17-01: marshal/unmarshal errors are asserted, not discarded —
+	// a swallowed error used to surface later as a type-assertion panic
+	// that masked the real failure point.
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("json.Marshal(buildConfig): %v", err)
+	}
 
 	var parsed map[string]interface{}
-	json.Unmarshal(data, &parsed)
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		t.Fatalf("json.Unmarshal(buildConfig): %v", err)
+	}
 
 	inbounds := parsed["inbounds"].([]interface{})
 	ib := inbounds[0].(map[string]interface{})
@@ -524,10 +568,18 @@ func TestBuildConfig_SocksStats(t *testing.T) {
 		ServerPort: 1080,
 	}
 	cfg := buildConfig(testKernelCfg, testNodeSpec(&nc), testUsers, kernel.TLSCert{})
-	data, _ := json.Marshal(cfg)
+	// F-N-17-01: marshal/unmarshal errors are asserted, not discarded —
+	// a swallowed error used to surface later as a type-assertion panic
+	// that masked the real failure point.
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("json.Marshal(buildConfig): %v", err)
+	}
 
 	var parsed map[string]interface{}
-	json.Unmarshal(data, &parsed)
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		t.Fatalf("json.Unmarshal(buildConfig): %v", err)
+	}
 
 	inbounds := parsed["inbounds"].([]interface{})
 	ib := inbounds[0].(map[string]interface{})

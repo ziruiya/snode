@@ -1,12 +1,13 @@
 package xray
 
 import (
+	"io"
 	"sync/atomic"
 	"testing"
 
-	"github.com/ziruiya/xboard-node/internal/model"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/transport"
+	"github.com/ziruiya/xboard-node/internal/model"
 )
 
 func newTestDispatcher() *LimitDispatcher {
@@ -17,7 +18,10 @@ func newTestDispatcher() *LimitDispatcher {
 
 type nopReader struct{}
 
-func (nopReader) ReadMultiBuffer() (buf.MultiBuffer, error) { return nil, nil }
+// F-N-17-20: a Reader with no data must return an error (io.EOF);
+// the old (nil, nil) return violated the buf.Reader contract and
+// would busy-loop any real read path that used this placeholder.
+func (nopReader) ReadMultiBuffer() (buf.MultiBuffer, error) { return nil, io.EOF }
 
 func TestLimitDispatcher_DeviceLimitCheck(t *testing.T) {
 	ld := newTestDispatcher()
@@ -29,38 +33,34 @@ func TestLimitDispatcher_DeviceLimitCheck(t *testing.T) {
 
 	emailToUID := make(map[string]int)
 	deviceLimits := make(map[string]int)
-	speedLimits := make(map[string]int)
 	for _, u := range users {
 		email := userEmail(u.ID)
 		emailToUID[email] = u.ID
 		if u.DeviceLimit > 0 {
 			deviceLimits[email] = u.DeviceLimit
 		}
-		if u.SpeedLimit > 0 {
-			speedLimits[email] = u.SpeedLimit
-		}
 	}
-	ld.UpdateLimits(emailToUID, deviceLimits, speedLimits)
+	ld.UpdateLimits(emailToUID, deviceLimits)
 
 	email1 := userEmail(1)
 
 	// First IP should be allowed
-	if ld.checkDeviceLimit(email1, "1.1.1.1", true) {
+	if ld.checkDeviceLimit(email1, "1.1.1.1") {
 		t.Error("first IP should be allowed")
 	}
 
 	// Second IP should be allowed (limit=2)
-	if ld.checkDeviceLimit(email1, "2.2.2.2", true) {
+	if ld.checkDeviceLimit(email1, "2.2.2.2") {
 		t.Error("second IP should be allowed")
 	}
 
 	// Third unique IP should be rejected
-	if !ld.checkDeviceLimit(email1, "3.3.3.3", true) {
+	if !ld.checkDeviceLimit(email1, "3.3.3.3") {
 		t.Error("third IP should be rejected (limit=2)")
 	}
 
 	// Same IP as first should be allowed (already connected)
-	if ld.checkDeviceLimit(email1, "1.1.1.1", true) {
+	if ld.checkDeviceLimit(email1, "1.1.1.1") {
 		t.Error("same IP should always be allowed")
 	}
 
@@ -68,7 +68,7 @@ func TestLimitDispatcher_DeviceLimitCheck(t *testing.T) {
 	email2 := userEmail(2)
 	for i := 0; i < 10; i++ {
 		ip := "10.0.0." + string(rune('0'+i))
-		if ld.checkDeviceLimit(email2, ip, true) {
+		if ld.checkDeviceLimit(email2, ip) {
 			t.Errorf("user with no device limit should always be allowed (ip=%s)", ip)
 		}
 	}
@@ -79,14 +79,14 @@ func TestLimitDispatcher_DelConn(t *testing.T) {
 
 	email := userEmail(1)
 	deviceLimits := map[string]int{email: 2}
-	ld.UpdateLimits(map[string]int{email: 1}, deviceLimits, nil)
+	ld.UpdateLimits(map[string]int{email: 1}, deviceLimits)
 
 	// Add 2 IPs
-	ld.checkDeviceLimit(email, "1.1.1.1", true)
-	ld.checkDeviceLimit(email, "2.2.2.2", true)
+	ld.checkDeviceLimit(email, "1.1.1.1")
+	ld.checkDeviceLimit(email, "2.2.2.2")
 
 	// Third should be rejected
-	if !ld.checkDeviceLimit(email, "3.3.3.3", true) {
+	if !ld.checkDeviceLimit(email, "3.3.3.3") {
 		t.Error("third IP should be rejected")
 	}
 
@@ -94,7 +94,7 @@ func TestLimitDispatcher_DelConn(t *testing.T) {
 	ld.delConn(email, "1.1.1.1")
 
 	// Now third IP should be allowed
-	if ld.checkDeviceLimit(email, "3.3.3.3", true) {
+	if ld.checkDeviceLimit(email, "3.3.3.3") {
 		t.Error("after deleting one IP, new IP should be allowed")
 	}
 }
@@ -104,7 +104,7 @@ func TestLimitDispatcher_GetConnectionState(t *testing.T) {
 
 	email1 := userEmail(1)
 	email2 := userEmail(2)
-	ld.UpdateLimits(map[string]int{email1: 1, email2: 2}, nil, nil)
+	ld.UpdateLimits(map[string]int{email1: 1, email2: 2}, nil)
 
 	ic1 := &ipCounter{}
 	r1 := &atomic.Int64{}
@@ -163,12 +163,12 @@ func TestLimitDispatcher_UnlimitedUserFastPath(t *testing.T) {
 
 	email := userEmail(1)
 	// No device limit set for this user
-	ld.UpdateLimits(map[string]int{email: 1}, nil, nil)
+	ld.UpdateLimits(map[string]int{email: 1}, nil)
 
 	// Should use fast path (sync.Map), no lock needed
 	for i := 0; i < 100; i++ {
 		ip := "10.0.0." + string(rune('0'+i%10))
-		if ld.checkDeviceLimit(email, ip, true) {
+		if ld.checkDeviceLimit(email, ip) {
 			t.Errorf("unlimited user should always be allowed (ip=%s)", ip)
 		}
 	}
@@ -185,17 +185,16 @@ func TestLimitDispatcher_UnlimitedUserFastPath(t *testing.T) {
 	}
 }
 
-
 func TestLimitDispatcher_TrackLinkPreservesReader(t *testing.T) {
 	ld := newTestDispatcher()
 	email := userEmail(1)
-	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 1}, nil)
+	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 1})
 
 	origReader := nopReader{}
 	origWriter := &closeTrackingWriter{Writer: buf.Discard, onClose: func() {}}
 	link := &transport.Link{Reader: origReader, Writer: origWriter}
 
-	ld.trackLink(link, email, "1.1.1.1", true)
+	ld.trackLink(link, email, "1.1.1.1")
 
 	if link.Reader != origReader {
 		t.Fatal("trackLink must not replace link.Reader")
@@ -208,13 +207,13 @@ func TestLimitDispatcher_TrackLinkPreservesReader(t *testing.T) {
 func TestLimitDispatcher_CloseTrackingWriterReleasesConn(t *testing.T) {
 	ld := newTestDispatcher()
 	email := userEmail(1)
-	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 1}, nil)
-	if ld.checkDeviceLimit(email, "1.1.1.1", true) {
+	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 1})
+	if ld.checkDeviceLimit(email, "1.1.1.1") {
 		t.Fatal("first connection should be allowed")
 	}
 
 	link := &transport.Link{Reader: nopReader{}, Writer: buf.Discard}
-	ld.trackLink(link, email, "1.1.1.1", true)
+	ld.trackLink(link, email, "1.1.1.1")
 
 	if got := ld.connCount.Load(); got != 1 {
 		t.Fatalf("expected connCount=1 after tracking, got %d", got)
@@ -229,7 +228,7 @@ func TestLimitDispatcher_CloseTrackingWriterReleasesConn(t *testing.T) {
 	if got := ld.connCount.Load(); got != 0 {
 		t.Fatalf("expected connCount=0 after close, got %d", got)
 	}
-	if ld.checkDeviceLimit(email, "2.2.2.2", true) {
+	if ld.checkDeviceLimit(email, "2.2.2.2") {
 		t.Fatal("device slot should be released after writer close")
 	}
 }

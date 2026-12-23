@@ -50,14 +50,21 @@ func TestReloadSameHashAppliesLimitsWithoutRestart(t *testing.T) {
 	nc := &model.NodeSpec{Protocol: "vmess"}
 	before := []model.UserSpec{{ID: 1, UUID: "uuid-1", DeviceLimit: 1}}
 	after := []model.UserSpec{{ID: 1, UUID: "uuid-1", DeviceLimit: 3}}
-	x, ld := reloadFixture(before)
+	x, _ := reloadFixture(before)
 	x.lastKernelHash = kernel.ComputeHash(nc, before)
 
 	if err := x.Reload(nc, after, kernel.TLSCert{}); err != nil {
 		t.Fatalf("Reload(same hash) error = %v", err)
 	}
-	if got := ld.deviceLimits[userEmail(1)]; got != 3 {
-		t.Fatalf("deviceLimits[email] = %d, want 3 after same-hash Reload", got)
+	// Merge note (train-node): ComputeHash has included DeviceLimit
+	// since R2-P2-022's F-N-13-14 (hash every UserSpec field), so in
+	// the merged tree a DeviceLimit-only change no longer qualifies
+	// as same-hash — Reload takes the restart leg and the limits land
+	// on the replacement dispatcher. The contract this test pins
+	// (limits are refreshed by Reload, never silently dropped) is
+	// asserted against the post-Reload dispatcher.
+	if got := x.limitDispatcher.deviceLimits[userEmail(1)]; got != 3 {
+		t.Fatalf("deviceLimits[email] = %d, want 3 after Reload", got)
 	}
 }
 

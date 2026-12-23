@@ -41,9 +41,9 @@ func inboundCtx(email, addr string) context.Context {
 func TestR2P2026IdentifyNilSourceAddress(t *testing.T) {
 	ld := newTestDispatcher()
 	email := userEmail(1)
-	ld.UpdateLimits(map[string]int{email: 1}, nil, nil)
+	ld.UpdateLimits(map[string]int{email: 1}, nil)
 
-	gotEmail, gotIP, _, err := ld.identifyAndCheck(inboundCtx(email, ""), net.Destination{Network: net.Network_TCP})
+	gotEmail, gotIP, err := ld.identifyAndCheck(inboundCtx(email, ""), net.Destination{Network: net.Network_TCP})
 	if err != nil {
 		t.Fatalf("identifyAndCheck err = %v", err)
 	}
@@ -60,9 +60,9 @@ func TestR2P2026IdentifyNilSourceAddress(t *testing.T) {
 func TestR2P2026IdentifyDomainSourceAddress(t *testing.T) {
 	ld := newTestDispatcher()
 	email := userEmail(1)
-	ld.UpdateLimits(map[string]int{email: 1}, nil, nil)
+	ld.UpdateLimits(map[string]int{email: 1}, nil)
 
-	_, gotIP, _, err := ld.identifyAndCheck(inboundCtx(email, "example.com"), net.Destination{Network: net.Network_TCP})
+	_, gotIP, err := ld.identifyAndCheck(inboundCtx(email, "example.com"), net.Destination{Network: net.Network_TCP})
 	if err != nil {
 		t.Fatalf("identifyAndCheck err = %v", err)
 	}
@@ -104,15 +104,15 @@ func TestR2P2026DispatchLinkErrorRollbackExactlyOnce(t *testing.T) {
 	ld := newTestDispatcher()
 	email := userEmail(1)
 	const ip = "9.9.9.9"
-	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 5}, nil)
+	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 5})
 	ld.innerDisp = &fakeInnerDispatcher{dispatchLinkErr: errors.New("inner failed")}
 
 	// Connection A: established and tracked for the same IP.
-	if ld.checkDeviceLimit(email, ip, true) {
+	if ld.checkDeviceLimit(email, ip) {
 		t.Fatal("connection A should be admitted")
 	}
 	linkA := &transport.Link{Reader: nopReader{}, Writer: buf.Discard}
-	ld.trackLink(linkA, email, ip, true)
+	ld.trackLink(linkA, email, ip)
 
 	// Connection B via DispatchLink: inner fails after tracking.
 	linkB := &transport.Link{Reader: nopReader{}, Writer: buf.Discard}
@@ -149,14 +149,14 @@ func TestR2P2026ContextCancelReleasesConn(t *testing.T) {
 	ld := newTestDispatcher()
 	email := userEmail(1)
 	const ip = "8.8.8.8"
-	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 5}, nil)
-	if ld.checkDeviceLimit(email, ip, true) {
+	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 5})
+	if ld.checkDeviceLimit(email, ip) {
 		t.Fatal("connection should be admitted")
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	link := &transport.Link{Reader: nopReader{}, Writer: buf.Discard}
-	ld.trackLinkContext(ctx, link, email, ip, true)
+	ld.trackLinkContext(ctx, link, email, ip)
 	if got := ld.connCount.Load(); got != 1 {
 		t.Fatalf("connCount = %d, want 1", got)
 	}
@@ -188,16 +188,16 @@ func TestR2P2026ContextCancelReleasesConn(t *testing.T) {
 func TestR2P2026MigrationPreservesAndDebits(t *testing.T) {
 	ld := newTestDispatcher()
 	email := userEmail(1)
-	ld.UpdateLimits(map[string]int{email: 1}, nil, nil)
-	ld.checkDeviceLimit(email, "1.1.1.1", true)
-	ld.checkDeviceLimit(email, "2.2.2.2", true)
+	ld.UpdateLimits(map[string]int{email: 1}, nil)
+	ld.checkDeviceLimit(email, "1.1.1.1")
+	ld.checkDeviceLimit(email, "2.2.2.2")
 
-	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 2}, nil)
-	if !ld.checkDeviceLimit(email, "3.3.3.3", true) {
+	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 2})
+	if !ld.checkDeviceLimit(email, "3.3.3.3") {
 		t.Fatal("third IP should be rejected after migration to limit=2")
 	}
 	ld.delConn(email, "1.1.1.1")
-	if ld.checkDeviceLimit(email, "3.3.3.3", true) {
+	if ld.checkDeviceLimit(email, "3.3.3.3") {
 		t.Fatal("third IP should be admitted after a migrated entry is released")
 	}
 	if _, ok := ld.unlimitedIPs.Load(email); ok {
@@ -211,7 +211,7 @@ func TestR2P2026MigrationPreservesAndDebits(t *testing.T) {
 func TestR2P2026MigrationConcurrentConservation(t *testing.T) {
 	ld := newTestDispatcher()
 	email := userEmail(1)
-	ld.UpdateLimits(map[string]int{email: 1}, nil, nil)
+	ld.UpdateLimits(map[string]int{email: 1}, nil)
 
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
@@ -226,7 +226,7 @@ func TestR2P2026MigrationConcurrentConservation(t *testing.T) {
 					return
 				default:
 				}
-				if !ld.checkDeviceLimit(email, ip, true) {
+				if !ld.checkDeviceLimit(email, ip) {
 					ld.delConn(email, ip)
 				}
 			}
@@ -234,9 +234,9 @@ func TestR2P2026MigrationConcurrentConservation(t *testing.T) {
 	}
 	for i := 0; i < 200; i++ {
 		if i%2 == 0 {
-			ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 10}, nil)
+			ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 10})
 		} else {
-			ld.UpdateLimits(map[string]int{email: 1}, nil, nil)
+			ld.UpdateLimits(map[string]int{email: 1}, nil)
 		}
 	}
 	close(stop)
@@ -254,17 +254,17 @@ func TestR2P2026ResetConnsNewGenerationSurvives(t *testing.T) {
 	ld := newTestDispatcher()
 	email := userEmail(1)
 	const ip = "7.7.7.7"
-	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 5}, nil)
+	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 5})
 
-	ld.checkDeviceLimit(email, ip, true)
+	ld.checkDeviceLimit(email, ip)
 	linkOld := &transport.Link{Reader: nopReader{}, Writer: buf.Discard}
-	ld.trackLink(linkOld, email, ip, true)
+	ld.trackLink(linkOld, email, ip)
 
 	ld.ResetConns()
 
-	ld.checkDeviceLimit(email, ip, true)
+	ld.checkDeviceLimit(email, ip)
 	linkNew := &transport.Link{Reader: nopReader{}, Writer: buf.Discard}
-	ld.trackLink(linkNew, email, ip, true)
+	ld.trackLink(linkNew, email, ip)
 	if got := ld.connCount.Load(); got != 1 {
 		t.Fatalf("connCount = %d, want 1 (new generation only)", got)
 	}
@@ -292,7 +292,7 @@ func TestR2P2026ResetConnsNewGenerationSurvives(t *testing.T) {
 func TestR2P2026ResetConnsConcurrentNeverNegative(t *testing.T) {
 	ld := newTestDispatcher()
 	email := userEmail(1)
-	ld.UpdateLimits(map[string]int{email: 1}, nil, nil)
+	ld.UpdateLimits(map[string]int{email: 1}, nil)
 
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
@@ -300,9 +300,9 @@ func TestR2P2026ResetConnsConcurrentNeverNegative(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := 0; j < 100; j++ {
-				ld.checkDeviceLimit(email, "5.5.5.5", true)
+				ld.checkDeviceLimit(email, "5.5.5.5")
 				link := &transport.Link{Reader: nopReader{}, Writer: buf.Discard}
-				ld.trackLink(link, email, "5.5.5.5", true)
+				ld.trackLink(link, email, "5.5.5.5")
 				if cw, ok := link.Writer.(*closeTrackingWriter); ok {
 					_ = cw.Close()
 				}

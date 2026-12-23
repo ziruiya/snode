@@ -992,7 +992,7 @@ func (x *Xray) updateDispatcherLimits(users []model.UserSpec) {
 		}
 	}
 
-	ld.UpdateLimits(emailToUID, deviceLimits, nil)
+	ld.UpdateLimits(emailToUID, deviceLimits)
 }
 
 // xrayCreationMu serialises xrayCore.New() + globalLimitDispatcher capture

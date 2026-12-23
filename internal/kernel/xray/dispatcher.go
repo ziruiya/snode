@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"net/netip"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -74,10 +75,11 @@ func limitDispatcherFactory(ctx context.Context, config interface{}) (interface{
 // LimitDispatcher wraps xray's DefaultDispatcher to enforce per-user
 // admission checks before a request is dispatched into xray-core.
 //
-// It intentionally does NOT mutate transport.Link.Reader/Writer. Xray's
-// mux/XUDP close path requires the original concrete *pipe.Reader to remain
-// intact, so the dispatcher is limited to gate-keeping and safe connection
-// lifecycle bookkeeping.
+// It wraps transport.Link.Writer with a close-tracking writer so
+// connection release follows the writer lifecycle. It intentionally
+// does NOT mutate transport.Link.Reader: xray's mux/XUDP close path
+// requires the original concrete *pipe.Reader to remain intact (the
+// mux client type-asserts it), so the Reader is left as-is.
 type LimitDispatcher struct {
 	inner     interface{}        // original DefaultDispatcher (Feature + Dispatcher)
 	innerDisp routing.Dispatcher // same object, typed as Dispatcher
@@ -120,6 +122,16 @@ func (ic *ipCounter) add(ip string) {
 	defer ic.mu.Unlock()
 	rv, _ := ic.ips.LoadOrStore(ip, &atomic.Int64{})
 	rv.(*atomic.Int64).Add(1)
+}
+
+// addN increments the refcount for ip by n (UpdateLimits migration
+// merge, F-N-17-09): the counts of a migrated limited entry are added
+// into the existing unlimited counter, never overwritten.
+func (ic *ipCounter) addN(ip string, n int) {
+	ic.mu.Lock()
+	defer ic.mu.Unlock()
+	rv, _ := ic.ips.LoadOrStore(ip, &atomic.Int64{})
+	rv.(*atomic.Int64).Add(int64(n))
 }
 
 // remove decrements the refcount for ip, deleting the entry at zero.
@@ -170,7 +182,7 @@ func (ic *ipCounter) aliveIPs() map[string]bool {
 // ─── routing.Dispatcher ──────────────────────────────────────────────────────
 
 func (d *LimitDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*transport.Link, error) {
-	email, sourceIP, isTCP, err := d.identifyAndCheck(ctx, dest)
+	email, sourceIP, err := d.identifyAndCheck(ctx, dest)
 	if err != nil {
 		return nil, err
 	}
@@ -184,20 +196,20 @@ func (d *LimitDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*
 	}
 
 	if email != "" {
-		d.trackLinkContext(ctx, link, email, sourceIP, isTCP)
+		d.trackLinkContext(ctx, link, email, sourceIP)
 	}
 	return link, nil
 }
 
 func (d *LimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination, link *transport.Link) error {
-	email, sourceIP, isTCP, err := d.identifyAndCheck(ctx, dest)
+	email, sourceIP, err := d.identifyAndCheck(ctx, dest)
 	if err != nil {
 		return err
 	}
 
 	var release *connRelease
 	if email != "" {
-		release = d.trackLinkContext(ctx, link, email, sourceIP, isTCP)
+		release = d.trackLinkContext(ctx, link, email, sourceIP)
 	}
 	if err := d.innerDisp.DispatchLink(ctx, dest, link); err != nil {
 		// F-N-14-53 / F-N-17-06: identifyAndCheck/trackLink already
@@ -216,12 +228,14 @@ func (d *LimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination
 }
 
 // identifyAndCheck extracts user identity from the session context, enforces
-// device limits, and returns the user's email, source IP, and TCP flag.
+// device limits, and returns the user's email and source IP. TCP and UDP
+// sessions count identically (F-N-14-65), so no protocol flag is threaded
+// through the limit chain (F-N-17-15).
 // Returns a non-nil error only when the connection should be rejected.
-func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destination) (email, sourceIP string, isTCP bool, err error) {
+func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destination) (email, sourceIP string, err error) {
 	si := session.InboundFromContext(ctx)
 	if si == nil || si.User == nil || len(si.User.Email) == 0 {
-		return "", "", false, nil
+		return "", "", nil
 	}
 	email = si.User.Email
 	// F-N-17-05: si.Source.Address is an interface and may be nil for
@@ -230,7 +244,7 @@ func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destina
 	// pass through untracked rather than crash or pollute the device
 	// tables with an empty IP.
 	if si.Source.Address == nil {
-		return "", "", false, nil
+		return "", "", nil
 	}
 	// NB: this fork's domainAddress.IP() panics rather than returning
 	// nil, so the family must be checked before calling IP().
@@ -239,13 +253,13 @@ func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destina
 	} else {
 		sourceIP = si.Source.Address.String()
 	}
-	isTCP = dest.Network == net.Network_TCP
-
-	if d.checkDeviceLimit(email, sourceIP, isTCP) {
+	if d.checkDeviceLimit(email, sourceIP) {
 		nlog.Core().Debug("xray: device limit exceeded", "email", email, "ip", sourceIP)
-		return "", "", false, errors.New("device limit exceeded for " + email)
+		// F-N-17-18: the propagated error must not embed the user
+		// identifier; the email stays in the local debug log above.
+		return "", "", errors.New("device limit exceeded")
 	}
-	return email, sourceIP, isTCP, nil
+	return email, sourceIP, nil
 }
 
 // trackLink records connection lifecycle without mutating xray-core owned
@@ -268,11 +282,11 @@ func (r *connRelease) release() {
 	})
 }
 
-func (d *LimitDispatcher) trackLink(link *transport.Link, email, sourceIP string, isTCP bool) *connRelease {
-	return d.trackLinkContext(context.Background(), link, email, sourceIP, isTCP)
+func (d *LimitDispatcher) trackLink(link *transport.Link, email, sourceIP string) *connRelease {
+	return d.trackLinkContext(context.Background(), link, email, sourceIP)
 }
 
-func (d *LimitDispatcher) trackLinkContext(ctx context.Context, link *transport.Link, email, sourceIP string, isTCP bool) *connRelease {
+func (d *LimitDispatcher) trackLinkContext(ctx context.Context, link *transport.Link, email, sourceIP string) *connRelease {
 	// F-N-17-10: the increment and the generation read are coupled
 	// under RLock so ResetConns (write lock) cannot zero the counter
 	// between them or capture a stale generation for a new connection.
@@ -341,6 +355,10 @@ func (d *LimitDispatcher) Start() error {
 }
 
 func (d *LimitDispatcher) Close() error {
+	// F-N-17-13: a closed dispatcher must not stay reachable through
+	// the global pointer the kernel reads; clear it if it is us. (The
+	// factory's Store on creation is the matching write side.)
+	globalLimitDispatcher.CompareAndSwap(d, nil)
 	if c, ok := d.inner.(interface{ Close() error }); ok {
 		return c.Close()
 	}
@@ -349,7 +367,7 @@ func (d *LimitDispatcher) Close() error {
 
 // ─── Limit management (called by Xray kernel) ──────────────────────────────
 
-func (d *LimitDispatcher) UpdateLimits(emailToUID map[string]int, deviceLimits, _ map[string]int) {
+func (d *LimitDispatcher) UpdateLimits(emailToUID map[string]int, deviceLimits map[string]int) {
 	// Copy caller-owned maps: retaining the caller's references would let
 	// later caller-side mutation race with dispatcher reads under mu
 	// (FIX-N4, F-N-14-61/89 family).
@@ -378,13 +396,15 @@ func (d *LimitDispatcher) UpdateLimits(emailToUID map[string]int, deviceLimits, 
 		if _, wasLimited := oldLimits[email]; !wasLimited {
 			continue
 		}
-		ic := &ipCounter{}
+		// F-N-17-09: merge into any existing unlimited counter
+		// per-IP instead of Storing a fresh counter over it — the
+		// overwrite silently dropped live refcounts admitted on
+		// the unlimited path in the same window.
+		v, _ := d.unlimitedIPs.LoadOrStore(email, &ipCounter{})
+		ic := v.(*ipCounter)
 		for ip, n := range ips {
-			cnt := &atomic.Int64{}
-			cnt.Store(int64(n))
-			ic.ips.Store(ip, cnt)
+			ic.addN(ip, n)
 		}
-		d.unlimitedIPs.Store(email, ic)
 		delete(d.limitedIPs, email)
 	}
 	// F-N-17-08: this pass stays under the same write lock. It used to
@@ -465,8 +485,8 @@ func (d *LimitDispatcher) GetConnectionState() (aliveIPs map[int]map[string]bool
 
 	// Collect IPs from limited users (under RLock snapshot).
 	for email, ipsMap := range limitedIPs {
-		uid := emailToUID[email]
-		if uid == 0 {
+		uid, ok := emailToUID[email]
+		if !ok {
 			continue
 		}
 		ipSet := make(map[string]bool, len(ipsMap))
@@ -485,8 +505,8 @@ func (d *LimitDispatcher) GetConnectionState() (aliveIPs map[int]map[string]bool
 	defer d.mu.RUnlock()
 	d.unlimitedIPs.Range(func(key, value interface{}) bool {
 		email := key.(string)
-		uid := emailToUID[email]
-		if uid == 0 {
+		uid, ok := emailToUID[email]
+		if !ok {
 			return true
 		}
 		ic := value.(*ipCounter)
@@ -525,7 +545,7 @@ func (d *LimitDispatcher) GetConnectionState() (aliveIPs map[int]map[string]bool
 // stale limit / stale device count. The whole check-and-increment for
 // limited users now runs under a single write lock, with the limit
 // re-read under that lock. Admission semantics are unchanged.
-func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string, isTCP bool) bool {
+func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string) bool {
 	// F-N-17-08/10: the unlimited increment runs under RLock so it is
 	// atomic against UpdateLimits migration and ResetConns, which
 	// hold the write lock. RLock is shared, so unlimited admissions
@@ -575,13 +595,16 @@ func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string, isTCP bool) b
 		return false
 	}
 
-	// Over limit — deterministic: allow lowest IPs lexicographically.
+	// Over limit — deterministic: allow lowest IPs in numeric
+	// order (F-N-17-16: lexicographic order permanently privileged
+	// low-string IPs — "10.…" always beat "2.…" — regardless of
+	// arrival order).
 	ipList := make([]string, 0, len(ips)+1)
 	for ip := range ips {
 		ipList = append(ipList, ip)
 	}
 	ipList = append(ipList, sourceIP)
-	sort.Strings(ipList)
+	sort.Slice(ipList, func(i, j int) bool { return ipLess(ipList[i], ipList[j]) })
 
 	for i := 0; i < limit && i < len(ipList); i++ {
 		if ipList[i] == sourceIP {
@@ -592,6 +615,17 @@ func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string, isTCP bool) b
 	}
 	d.mu.Unlock()
 	return true
+}
+
+// ipLess orders IPs numerically (netip.Compare), falling back to
+// string order when either side does not parse (F-N-17-16).
+func ipLess(a, b string) bool {
+	ai, errA := netip.ParseAddr(a)
+	bi, errB := netip.ParseAddr(b)
+	if errA == nil && errB == nil {
+		return ai.Compare(bi) < 0
+	}
+	return a < b
 }
 
 // delConn decrements the IP refcount when a connection closes.
@@ -615,13 +649,13 @@ func (d *LimitDispatcher) delConn(email, sourceIP string) {
 func (d *LimitDispatcher) delConnLocked(email, sourceIP string) {
 	if v, ok := d.unlimitedIPs.Load(email); ok {
 		ic := v.(*ipCounter)
-		if ic.remove(sourceIP) {
-			return
-		}
-		// F-N-14-69: the email has an unlimited entry but this IP is
-		// not in it — the connection may live in limitedIPs (the two
-		// tables can coexist across an UpdateLimits transition).
-		// Previously this returned unconditionally and leaked the
+		ic.remove(sourceIP)
+		// F-N-17-11 (with F-N-14-69): no early return after the
+		// unlimited debit — the same IP may also hold a limitedIPs
+		// entry belonging to a different connection across an
+		// UpdateLimits transition (the tables can coexist), and
+		// both tables must be debited. Previously a successful
+		// unlimited remove returned unconditionally and leaked the
 		// limited entry forever.
 	}
 	if ips, ok := d.limitedIPs[email]; ok {

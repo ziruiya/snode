@@ -1,7 +1,12 @@
 package xray
 
 import (
+	"context"
 	"testing"
+
+	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/session"
 
 	"github.com/ziruiya/xboard-node/internal/config"
 	"github.com/ziruiya/xboard-node/internal/kernel"
@@ -10,19 +15,31 @@ import (
 )
 
 // F-N-14-65 regression: UDP sessions count toward the device limit.
+// F-N-17-24: this previously called checkDeviceLimit directly with an
+// isTCP=false argument the implementation never read, so the real
+// identifyAndCheck path (session context in, destination network
+// considered) was untested. It now drives identifyAndCheck with a UDP
+// destination and a session inbound, i.e. the production entry point.
 func TestLimitDispatcher_UDPCountsTowardDeviceLimit(t *testing.T) {
 	ld := newTestDispatcher()
 	email := userEmail(1)
-	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 1}, nil)
-	if ld.checkDeviceLimit(email, "1.1.1.1", false) {
-		t.Fatal("first UDP IP should be allowed")
+	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 1})
+	dest := net.UDPDestination(net.ParseAddress("8.8.8.8"), 53)
+	ctxFrom := func(ip string) context.Context {
+		return session.ContextWithInbound(context.Background(), &session.Inbound{
+			Source: net.TCPDestination(net.ParseAddress(ip), 12345),
+			User:   &protocol.MemoryUser{Email: email},
+		})
 	}
-	if !ld.checkDeviceLimit(email, "2.2.2.2", false) {
+	if _, _, err := ld.identifyAndCheck(ctxFrom("1.1.1.1"), dest); err != nil {
+		t.Fatalf("first UDP IP should be allowed, got %v", err)
+	}
+	if _, _, err := ld.identifyAndCheck(ctxFrom("2.2.2.2"), dest); err == nil {
 		t.Fatal("second UDP IP should be rejected at limit 1")
 	}
 	ld.delConn(email, "1.1.1.1")
-	if ld.checkDeviceLimit(email, "2.2.2.2", false) {
-		t.Fatal("after delConn the second UDP IP should be allowed")
+	if _, _, err := ld.identifyAndCheck(ctxFrom("2.2.2.2"), dest); err != nil {
+		t.Fatalf("after delConn the second UDP IP should be allowed, got %v", err)
 	}
 }
 
@@ -31,17 +48,17 @@ func TestLimitDispatcher_UDPCountsTowardDeviceLimit(t *testing.T) {
 func TestLimitDispatcher_UpdateLimitsMigratesLiveConns(t *testing.T) {
 	ld := newTestDispatcher()
 	email := userEmail(1)
-	ld.UpdateLimits(map[string]int{email: 1}, nil, nil)
-	if ld.checkDeviceLimit(email, "1.1.1.1", true) {
+	ld.UpdateLimits(map[string]int{email: 1}, nil)
+	if ld.checkDeviceLimit(email, "1.1.1.1") {
 		t.Fatal("unlimited conn should be allowed")
 	}
-	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 1}, nil)
-	if !ld.checkDeviceLimit(email, "2.2.2.2", true) {
+	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 1})
+	if !ld.checkDeviceLimit(email, "2.2.2.2") {
 		t.Fatal("migrated live conn must count against the new limit of 1")
 	}
 	// Losing the limit migrates back.
-	ld.UpdateLimits(map[string]int{email: 1}, nil, nil)
-	if ld.checkDeviceLimit(email, "2.2.2.2", true) {
+	ld.UpdateLimits(map[string]int{email: 1}, nil)
+	if ld.checkDeviceLimit(email, "2.2.2.2") {
 		t.Fatal("unlimited again: should be allowed")
 	}
 }

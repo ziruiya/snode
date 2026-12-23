@@ -3,9 +3,9 @@ package xray
 import (
 	"testing"
 
+	featurebandwidth "github.com/xtls/xray-core/features/bandwidth"
 	"github.com/ziruiya/xboard-node/internal/limiter"
 	"github.com/ziruiya/xboard-node/internal/model"
-	featurebandwidth "github.com/xtls/xray-core/features/bandwidth"
 	"golang.org/x/time/rate"
 )
 
@@ -27,7 +27,15 @@ func TestStableHandle_DispatcherCaptureFollowsGovernance(t *testing.T) {
 	setUsers := func(users []model.UserSpec) {
 		l.UpdateUsers(users)
 		st.UpdateBuckets()
-		// Mirror Xray.updateBandwidthLimits with the stable func.
+		// F-N-17-27: this mirrors exactly ONE line of the real
+		// Xray.updateBandwidthLimits (xray.go, stableFn branch):
+		// bm.SetUserLimiter(email, stableFn(u.UUID)). The real
+		// function needs a running core instance (it pulls the
+		// bandwidth feature from it), so it cannot be driven from
+		// this unit test; the mirror surface is confined to that
+		// single registration call, and everything asserted below —
+		// pointer stability and Limit() following governance — runs
+		// against the real limiter, tracker and bandwidth manager.
 		bm.SetUserLimiter(email, st.StableLimiter("u-7"))
 	}
 

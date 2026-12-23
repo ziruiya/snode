@@ -19,7 +19,29 @@ import (
 
 // fix2N1IPMatches mirrors Xray field-rule evaluation for the ip/port
 // shapes these tests emit: every field present must match (AND).
+//
+// F-N-17-21: the mirror intentionally models ONLY the ip/port field
+// shapes. The old version silently ignored any other field a rule
+// carried (domain, network, source, user, inboundTag, ...), so if
+// buildRouting started emitting such fields the mirror would keep
+// returning green verdicts about semantics it never evaluated. The
+// evaluator now panics on any unmodelled field, turning silent drift
+// into a loud test failure that forces the mirror to be extended.
+var fix2N1ModelledFields = map[string]bool{
+	"type": true, "ip": true, "port": true, "outboundTag": true,
+}
+
+func fix2N1AssertModelled(rule M) {
+	for k := range rule {
+		if !fix2N1ModelledFields[k] {
+			panic("fix2N1IPMatches: rule carries unmodelled field " + k +
+				" — extend the test evaluator before trusting its verdict (F-N-17-21)")
+		}
+	}
+}
+
 func fix2N1IPMatches(rule M, ip string, port int) bool {
+	fix2N1AssertModelled(rule)
 	if _, hasDomain := rule["domain"]; hasDomain {
 		return false // an IP flow carries no domain here
 	}
