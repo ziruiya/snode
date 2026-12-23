@@ -6,6 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
+	"os/exec"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -22,11 +25,32 @@ var (
 	rd2A2Target = netip.MustParseAddr("203.0.113.7")
 )
 
-func rd2A2Activity(c *Collector, now time.Time, id int, reason CloseReason) {
-	// open can return nil (collector disabled or budget exhausted);
-	// dereferencing it would panic and hide the real setup failure.
-	if s := c.open(now, id, rd2A2Source, rd2A2Target, false, 443); s != nil {
-		s.closeReason(now, reason)
+// rd2A2Activity opens and closes one session for user id. It reports
+// whether the session was actually created: open returns nil when the
+// collector is disabled or the user id is invalid, and silently
+// swallowing that here (F-N-11-03) hid setup failures behind later
+// aggregate count assertions with no attribution to the failing call.
+// Callers whose setup requires the session must use rd2A2ActivityMust
+// so a failed creation fails the test at the call site, naming the user.
+func rd2A2Activity(c *Collector, now time.Time, id int, reason CloseReason) bool {
+	s := c.open(now, id, rd2A2Source, rd2A2Target, false, 443)
+	if s == nil {
+		return false
+	}
+	s.closeReason(now, reason)
+	return true
+}
+
+// rd2A2ActivityMust is rd2A2Activity for call sites where the session
+// must be created for the test setup to mean anything (saturation fill,
+// sketch acquisition, recovery): a nil session fails immediately with
+// the user id and close reason instead of surfacing later as an
+// unexplained aggregate mismatch.
+func rd2A2ActivityMust(t *testing.T, c *Collector, now time.Time, id int, reason CloseReason) {
+	t.Helper()
+	if !rd2A2Activity(c, now, id, reason) {
+		t.Fatalf("rd2A2: session creation failed for user %d (close reason %d): "+
+			"collector returned a nil session (disabled or invalid user); setup cannot proceed", id, reason)
 	}
 }
 
@@ -50,21 +74,24 @@ func rd2A2Exhaust(t *testing.T, class forensicBudgetClass) func() {
 
 func rd2A2FillSaturatedWindow(t *testing.T, c *Collector, now time.Time) {
 	t.Helper()
-	rd2A2Activity(c, now, rd2A2SketchUser, ReasonEstablished)
+	rd2A2ActivityMust(t, c, now, rd2A2SketchUser, ReasonEstablished)
 	user, ok := c.forensicUsers.Get(rd2A2SketchUser)
 	if !ok || !user.ip4Observed || !user.portObserved || len(user.top.counters) == 0 {
 		t.Fatal("window did not acquire a real sketch before saturation")
 	}
 	release := rd2A2Exhaust(t, forensicSessionClass)
 	for id := 1; id <= MaxForensicCountsOnlyUsers; id++ {
-		rd2A2Activity(c, now, id, ReasonEstablished)
+		rd2A2ActivityMust(t, c, now, id, ReasonEstablished)
 	}
 	if c.forensicOverflowUsers.Len() != MaxForensicOverflowUsers ||
 		c.forensicCounts.Len() != MaxForensicCountsOnlyUsers {
 		t.Fatalf("overflow=%d counts-only=%d; both registries must be full",
 			c.forensicOverflowUsers.Len(), c.forensicCounts.Len())
 	}
-	rd2A2Activity(c, now, rd2A2MissingUser, ReasonEstablished)
+	// The missing user's session itself must be created: it is the
+	// forensic registration that saturation must refuse, not the
+	// session. A nil session here would fake the saturation premise.
+	rd2A2ActivityMust(t, c, now, rd2A2MissingUser, ReasonEstablished)
 	release()
 }
 
@@ -532,5 +559,40 @@ func TestRD2A2_QueueScheduleReserveFailureAndRecovery(t *testing.T) {
 				t.Fatalf("recovering auxiliary coverage lost stable node order: %v", q.order)
 			}
 		})
+	}
+}
+
+// F-N-11-03: rd2A2Activity must surface a failed session creation
+// instead of silently ignoring a nil session. A disabled collector
+// (zero value, never enabled) makes open return nil deterministically.
+func TestRD2A2ActivityReportsNilSession(t *testing.T) {
+	disabled := &Collector{}
+	if rd2A2Activity(disabled, testBase, 4242, ReasonEstablished) {
+		t.Fatal("rd2A2Activity reported success for a disabled collector (nil session swallowed)")
+	}
+	c, _ := testCollector(t)
+	if !rd2A2Activity(c, testBase, 4242, ReasonEstablished) {
+		t.Fatal("rd2A2Activity reported failure for an enabled collector")
+	}
+}
+
+// F-N-11-03: rd2A2ActivityMust must fail the test immediately, at the
+// call site, naming the user whose session could not be created.
+// Fatalf cannot be observed in-process, so the failing call runs in a
+// subprocess whose exit status and output are asserted by the parent.
+func TestRD2A2ActivityMustFailsWithAttribution(t *testing.T) {
+	if os.Getenv("RD2A2_MUST_CHILD") == "1" {
+		disabled := &Collector{}
+		rd2A2ActivityMust(t, disabled, testBase, 4242, ReasonEstablished)
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run", "^TestRD2A2ActivityMustFailsWithAttribution$", "-test.v")
+	cmd.Env = append(os.Environ(), "RD2A2_MUST_CHILD=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("rd2A2ActivityMust did not fail the test on a nil session; child output:\n%s", out)
+	}
+	if !strings.Contains(string(out), "session creation failed for user 4242") {
+		t.Fatalf("failure output lacks call-site attribution for user 4242; child output:\n%s", out)
 	}
 }
