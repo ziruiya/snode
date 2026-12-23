@@ -121,11 +121,14 @@ func outboundConfigToXray(oc model.OutboundConfig) M {
 }
 
 // mergeCustomXray deep-merges a custom Xray config file into the generated config.
-// Merge strategy (compatible with V2bX/XrayR custom DNS etc.):
+// Merge strategy:
 //   - dns: custom replaces auto-generated
 //   - outbounds: custom entries appended
 //   - routing.rules: custom rules prepended (matched first)
-//   - policy, api: custom deep-merges
+//   - policy: NOT merged — it is in the protected set below and a custom
+//     policy is silently skipped (F-N-16-31: this comment previously
+//     claimed policy deep-merges, which was never true)
+//   - api and other unprotected top-level keys: custom overrides
 //   - inbounds: NOT merged (panel-managed, authoritative)
 func mergeCustomXray(cfg M, kcfg config.KernelConfig) {
 	custom, err := kernel.LoadCustomConfig(kcfg.CustomConfig)
@@ -137,7 +140,7 @@ func mergeCustomXray(cfg M, kcfg config.KernelConfig) {
 		return
 	}
 
-	// dns — custom replaces (same as V2bX DnsConfigPath)
+	// dns — custom replaces the auto-generated section
 	if v, ok := custom["dns"]; ok {
 		cfg["dns"] = v
 	}
@@ -177,6 +180,15 @@ func mergeCustomXrayRouting(cfg M, customRouting map[string]any) {
 	}
 
 	// rules — custom rules prepended (so they match before panel rules)
+	//
+	// FROZEN (F-N-16-28): prepending also puts local custom rules ahead
+	// of the generated private-range SSRF block. That precedence is the
+	// documented local-operator escape hatch — buildRoutingWithBlockTag
+	// likewise keeps ONLY local file routes ahead of the block, on the
+	// basis that the local config file is operator-trusted. Moving the
+	// block ahead of local rules is a routing-precedence contract
+	// change affecting every deployed node and must be decided with
+	// the panel/deployment side, not in a single-file fix batch.
 	if v, ok := customRouting["rules"]; ok {
 		if existing, ok := routing["rules"].([]M); ok {
 			routing["rules"] = kernel.MergePrependList(existing, v)
@@ -293,6 +305,11 @@ func buildVLESS(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TL
 }
 
 func buildTrojan(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+	// F-N-16-24: work on a copy — the force-TLS path below writes
+	// nc.TLS, and mutating the caller's shared NodeSpec leaked that
+	// state into later builds (and raced with concurrent builders).
+	spec := *nc
+	nc = &spec
 	clients := make([]M, len(users))
 	for i := range users {
 		u := &users[i]
@@ -321,19 +338,35 @@ func buildTrojan(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.T
 	return base
 }
 
+// ss2022Config carries only the raw key size: the method string is the
+// map key itself (F-N-16-32: a duplicated method field existed and was
+// never read).
 type ss2022Config struct {
-	method string
-	size   int
+	size int
 }
 
 var ss2022Methods = map[string]ss2022Config{
-	"2022-blake3-aes-128-gcm":       {"2022-blake3-aes-128-gcm", 16},
-	"2022-blake3-aes-256-gcm":       {"2022-blake3-aes-256-gcm", 32},
-	"2022-blake3-chacha20-poly1305": {"2022-blake3-chacha20-poly1305", 32},
+	"2022-blake3-aes-128-gcm":       {16},
+	"2022-blake3-aes-256-gcm":       {32},
+	"2022-blake3-chacha20-poly1305": {32},
 }
 
 func buildShadowsocks(base M, nc *model.NodeSpec, users []model.UserSpec) M {
+	// F-N-16-39: validate locally so a bad combination is diagnosable
+	// here instead of only failing when xray starts. The generated
+	// config is still emitted (panel-supplied values are authoritative
+	// and existing deployments carry non-canonical server keys), but
+	// every invalid combination is named in the log at build time.
+	if nc.Cipher == "" {
+		nlog.Core().Warn("xray: shadowsocks cipher is empty, xray will reject this inbound")
+	}
 	ss2022, isSS2022 := ss2022Methods[nc.Cipher]
+	if isSS2022 {
+		if raw, err := base64.StdEncoding.DecodeString(nc.ServerKey); err != nil || len(raw) != ss2022.size {
+			nlog.Core().Warn("xray: SS2022 server key is not base64 of the method's raw key size, xray will reject this inbound",
+				"method", nc.Cipher, "want_raw_bytes", ss2022.size)
+		}
+	}
 
 	clients := make([]M, 0, len(users))
 
@@ -386,6 +419,11 @@ func buildShadowsocks(base M, nc *model.NodeSpec, users []model.UserSpec) M {
 }
 
 func buildSocks(base M, users []model.UserSpec) M {
+	// FROZEN (F-N-16-34): account user and pass are both the user's
+	// UUID. That is the credential contract the panel issues and
+	// clients authenticate with; changing either side unilaterally
+	// breaks every existing client. A split user/pass scheme must be
+	// decided and rolled out with the panel and clients together.
 	base["protocol"] = "socks"
 	accounts := make([]M, 0, len(users))
 	for _, u := range users {
@@ -411,6 +449,8 @@ func buildHTTP(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLS
 		nlog.Core().Warn("xray: http inbound skipped, no users (would listen without accounts)")
 		return nil
 	}
+	// FROZEN (F-N-16-35): same UUID-as-user-and-pass credential
+	// contract as buildSocks — see the note there.
 	base["protocol"] = "http"
 	accounts := make([]M, 0, len(users))
 	for _, u := range users {
@@ -478,11 +518,29 @@ func buildHysteria(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel
 			"alpn":         []string{"h3"},
 		}
 	} else {
-		nlog.Core().Warn("hysteria requires TLS certificate files; configure cert_mode (self, file, http, dns, or content)")
+		// F-N-16-36: fail closed like buildHTTP's empty-user path —
+		// a hysteria inbound without TLS settings either fails xray
+		// startup or listens with an incomplete TLS config.
+		nlog.Core().Warn("xray: hysteria inbound skipped, no TLS certificate (configure cert_mode: self, file, http, dns, or content)")
+		return nil
 	}
 
+	sockopt := M{}
+	if prev, ok := base["streamSettings"].(M); ok {
+		// F-N-16-30: carry over the sockopt buildInbound pre-set
+		// (reusePort) instead of dropping it with the wholesale
+		// streamSettings replacement below.
+		if prevSock, ok := prev["sockopt"].(M); ok {
+			for k, v := range prevSock {
+				sockopt[k] = v
+			}
+		}
+	}
 	if nc.GetProxyProtocol() {
-		ss["sockopt"] = M{"acceptProxyProtocol": true}
+		sockopt["acceptProxyProtocol"] = true
+	}
+	if len(sockopt) > 0 {
+		ss["sockopt"] = sockopt
 	}
 
 	base["streamSettings"] = ss
@@ -625,13 +683,23 @@ func applyStreamSettings(base M, nc *model.NodeSpec, tc kernel.TLSCert) {
 		ss["realitySettings"] = buildRealitySettings(nc)
 	}
 
+	// Sockopt: start from the streamSettings buildInbound pre-set on
+	// base (reusePort) — F-N-16-29: rebuilding ss from scratch used to
+	// drop it silently for every protocol except proxy-protocol ones.
+	sockopt := M{}
+	if prev, ok := base["streamSettings"].(M); ok {
+		if prevSock, ok := prev["sockopt"].(M); ok {
+			for k, v := range prevSock {
+				sockopt[k] = v
+			}
+		}
+	}
+
 	// Proxy Protocol
 	if nc.GetProxyProtocol() {
-		sockopt, ok := base["streamSettings"].(M)["sockopt"].(M)
-		if !ok {
-			sockopt = M{}
-		}
 		sockopt["acceptProxyProtocol"] = true
+	}
+	if len(sockopt) > 0 {
 		ss["sockopt"] = sockopt
 	}
 
@@ -642,11 +710,17 @@ func buildRealitySettings(nc *model.NodeSpec) M {
 	reality := M{"show": false}
 
 	if nc.TLSSettings == nil {
+		// F-N-16-37: without tls_settings there is no private key or
+		// dest, and xray rejects the resulting reality config — say
+		// so here instead of failing silently at xray start.
+		nlog.Core().Warn("xray: reality requested (TLS=2) but tls_settings is missing; xray will reject this inbound")
 		return reality
 	}
 
-	if pk, ok := nc.TLSSettings["private_key"]; ok {
+	if pk, ok := nc.TLSSettings["private_key"]; ok && pk != "" {
 		reality["privateKey"] = pk
+	} else {
+		nlog.Core().Warn("xray: reality requested (TLS=2) but tls_settings.private_key is missing; xray will reject this inbound")
 	}
 	if sid, ok := nc.TLSSettings["short_id"]; ok {
 		switch v := sid.(type) {
@@ -675,6 +749,12 @@ func buildRealitySettings(nc *model.NodeSpec) M {
 	return reality
 }
 
+// buildRouting is the default-block-tag wrapper over
+// buildRoutingWithBlockTag. It has no production caller (buildConfig
+// calls the WithBlockTag form directly) but is the entry point the
+// routing test suites in this package are written against, so it is
+// kept deliberately — removing it is a test-harness decision, not a
+// dead-code cleanup (F-N-16-33).
 func buildRouting(rules []model.RouteRule, customRouteRules []model.CustomRouteRule, localCustom []map[string]any, panelCustom []map[string]any) M {
 	return buildRoutingWithBlockTag(rules, customRouteRules, localCustom, panelCustom, "block")
 }

@@ -27,8 +27,11 @@ func batch5RunningSingBox(t *testing.T) (*SingBox, model.NodeSpec) {
 		spec = model.NodeSpec{Protocol: "vless", ServerPort: ln.Addr().(*net.TCPAddr).Port}
 		ln.Close()
 	case errors.Is(err, os.ErrPermission):
-		// A box with no inbound exercises the same outbound manager and
-		// router where opening a local socket is unavailable.
+		// F-N-16-19: do not silently continue with a zero spec (no
+		// protocol, no port, no inbound) — the caller's Reload test
+		// would then claim to cover the real inbound path while
+		// running on a degraded fixture. Skip visibly instead.
+		t.Skipf("cannot reserve a local port for the sing-box fixture: %v", err)
 	default:
 		t.Fatal(err)
 	}

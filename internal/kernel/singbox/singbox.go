@@ -45,9 +45,15 @@ type SingBox struct {
 	destlog     *log3.Aggregator
 	destRing    *log3.Ring
 	log3Enabled bool
-	cfg         config.KernelConfig
-	outbounds   []byte // serialized outbound configuration of the running instance
-	routes      []byte
+	// setupMu guards the pre-Start setup fields above (diagnostics,
+	// destlog, destRing, log3Enabled): SetDiagnostics/ConfigureLog3
+	// write them while Start and the connection-tracking paths read
+	// them. F-N-16-03: previously the only guard was a "call before
+	// Start" comment convention, with no code enforcement.
+	setupMu   sync.RWMutex
+	cfg       config.KernelConfig
+	outbounds []byte // serialized outbound configuration of the running instance
+	routes    []byte
 	// Serialized dns/endpoints/experimental sections of the running
 	// instance (F-N-13-30): Reload compares them so changes there take
 	// the full-replace path instead of being silently dropped.
@@ -100,11 +106,13 @@ func (s *SingBox) Name() string { return "sing-box" }
 
 func (s *SingBox) Capabilities() kernel.Capabilities {
 	return kernel.Capabilities{
-		PerUserSpeedLimit:    true,
-		DeviceLimit:          true,
-		BuiltInTrafficStats:  false,
-		AliveIPTracking:      true,
-		ForceCloseConnection: false,
+		PerUserSpeedLimit:   true,
+		DeviceLimit:         true,
+		BuiltInTrafficStats: false,
+		AliveIPTracking:     true,
+		// F-N-16-12: CloseConnection is fully implemented below
+		// (connTracker.CloseByID); the capability now reports it.
+		ForceCloseConnection: true,
 		ForceCloseUser:       true,
 	}
 }
@@ -118,10 +126,14 @@ func (s *SingBox) Protocols() []string {
 
 // SetDiagnostics attaches the node collector before the first Start.
 func (s *SingBox) SetDiagnostics(collector *diagnostics.Collector) {
+	s.setupMu.Lock()
+	defer s.setupMu.Unlock()
 	s.diagnostics = collector
 }
 
 func (s *SingBox) ConfigureLog3(disabled bool, dataDir string, machineID int, token string, nodeID int) {
+	s.setupMu.Lock()
+	defer s.setupMu.Unlock()
 	if disabled {
 		s.destRing = log3.DisabledRing()
 		s.destlog = log3.NewAggregator(s.destRing, nodeID, 1)
@@ -135,7 +147,9 @@ func (s *SingBox) ConfigureLog3(disabled bool, dataDir string, machineID int, to
 		if _, err := os.Stat(dataDir); os.IsNotExist(err) {
 			legacyDir := filepath.Join(s.cfg.ConfigDir, "log3-ring")
 			if _, err := os.Stat(legacyDir); err == nil {
-				_ = os.Rename(legacyDir, dataDir)
+				if err := os.Rename(legacyDir, dataDir); err != nil {
+					nlog.Core().Warn("could not migrate legacy log3 ring directory", "error", err)
+				}
 			}
 		}
 	}
@@ -151,7 +165,63 @@ func (s *SingBox) ConfigureLog3(disabled bool, dataDir string, machineID int, to
 	s.destlog = log3.NewAggregator(s.destRing, nodeID, 1)
 }
 
-func (s *SingBox) Destlog() (*log3.Aggregator, *log3.Ring) { return s.destlog, s.destRing }
+func (s *SingBox) Destlog() (*log3.Aggregator, *log3.Ring) {
+	s.setupMu.RLock()
+	defer s.setupMu.RUnlock()
+	return s.destlog, s.destRing
+}
+
+// setupSnapshot reads the pre-Start setup fields under setupMu (F-N-16-03).
+func (s *SingBox) setupSnapshot() (collector *diagnostics.Collector, destlog *log3.Aggregator, log3Enabled bool) {
+	s.setupMu.RLock()
+	defer s.setupMu.RUnlock()
+	return s.diagnostics, s.destlog, s.log3Enabled
+}
+
+func (s *SingBox) log3On() bool {
+	_, _, enabled := s.setupSnapshot()
+	return enabled
+}
+
+// cloneUsers and cloneNodeSpec copy caller-owned inputs before they are
+// stored in kernel state (F-N-16-14): without a copy, a caller mutating
+// its slice or spec after Start/Reload/UpdateUsers would silently
+// rewrite kernel state and race with readers under s.mu. The node spec
+// copy is shallow — its map/slice fields are treated as read-only once
+// handed to the kernel, as before.
+func cloneUsers(users []model.UserSpec) []model.UserSpec {
+	if users == nil {
+		return nil
+	}
+	out := make([]model.UserSpec, len(users))
+	copy(out, users)
+	return out
+}
+
+func cloneNodeSpec(nc *model.NodeSpec) *model.NodeSpec {
+	if nc == nil {
+		return nil
+	}
+	out := *nc
+	return &out
+}
+
+// marshalAuxSections serializes the dns/endpoints/experimental sections
+// whose bytes Reload compares against the running instance's. Errors are
+// returned, never swallowed (F-N-16-04/F-N-16-05): storing an invalid
+// value would distort every later comparison.
+func marshalAuxSections(cfgMap M) (dnsJSON, endpointsJSON, experimentalJSON []byte, err error) {
+	if dnsJSON, err = json.Marshal(cfgMap["dns"]); err != nil {
+		return nil, nil, nil, fmt.Errorf("marshal dns: %w", err)
+	}
+	if endpointsJSON, err = json.Marshal(cfgMap["endpoints"]); err != nil {
+		return nil, nil, nil, fmt.Errorf("marshal endpoints: %w", err)
+	}
+	if experimentalJSON, err = json.Marshal(cfgMap["experimental"]); err != nil {
+		return nil, nil, nil, fmt.Errorf("marshal experimental: %w", err)
+	}
+	return dnsJSON, endpointsJSON, experimentalJSON, nil
+}
 
 func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	s.lifecycleMu.Lock()
@@ -159,7 +229,7 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return s.startLocked(nodeConfig, users, tls, buildConfig(s.cfg, nodeConfig, users, tls, s.log3Enabled))
+	return s.startLocked(nodeConfig, users, tls, buildConfig(s.cfg, nodeConfig, users, tls, s.log3On()))
 }
 
 func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert, cfgMap M) error {
@@ -176,6 +246,11 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 	routes, err := json.Marshal(cfgMap["route"])
 	if err != nil {
 		return fmt.Errorf("marshal routes: %w", err)
+	}
+
+	dnsJSON, endpointsJSON, experimentalJSON, err := marshalAuxSections(cfgMap)
+	if err != nil {
+		return err
 	}
 
 	nlog.Core().Debug("sing-box config generated", "len", len(data))
@@ -224,8 +299,9 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 	// Fresh tracker on full restart.
 	tracker := NewConnTracker()
 	tracker.traffic = &s.traffic
-	tracker.diagnostics = s.diagnostics
-	tracker.destlog = s.destlog
+	diagCollector, destAgg, _ := s.setupSnapshot()
+	tracker.diagnostics = diagCollector
+	tracker.destlog = destAgg
 	tracker.SetUserMap(buildUserMap(users))
 	if oldTracker != nil {
 		oldTracker.globalMu.RLock()
@@ -248,9 +324,14 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 		return fmt.Errorf("start sing-box: %w", err)
 	}
 
+	effectiveCachePath := cachePath
 	if stagedCache != "" {
 		if err := os.Rename(stagedCache, cachePath); err != nil {
+			// F-N-16-17: the running instance opened the staged file,
+			// so that is the path later snapshot comparisons and
+			// cleanup must use — not the unpublished target path.
 			nlog.Core().Warn("could not publish replacement sing-box cache", "error", err)
+			effectiveCachePath = stagedCache
 		}
 	}
 
@@ -258,20 +339,20 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 	s.box = instance
 	s.outbounds = outbounds
 	s.routes = routes
-	s.dnsJSON, _ = json.Marshal(cfgMap["dns"])
-	s.endpointsJSON, _ = json.Marshal(cfgMap["endpoints"])
-	s.experimentalJSON, _ = json.Marshal(cfgMap["experimental"])
+	s.dnsJSON = dnsJSON
+	s.endpointsJSON = endpointsJSON
+	s.experimentalJSON = experimentalJSON
 	// M-04/M-04-R1: an unavailable hash is never recorded as the applied
 	// fingerprint, and a successful apply whose hash is unavailable
 	// CLEARS the previous fingerprint — otherwise returning to an older
 	// config would compare equal against its stale fingerprint and be
 	// wrongly skipped while a different config is actually running.
 	s.noteAppliedGenHash(canonicalGeneratedHash(cfgMap))
-	s.cachePath = cachePath
+	s.cachePath = effectiveCachePath
 	s.ctx = ctx
 	s.cancel = cancel
-	s.users = users
-	s.nodeConfig = nodeConfig
+	s.users = cloneUsers(users)
+	s.nodeConfig = cloneNodeSpec(nodeConfig)
 	s.tls = tls
 
 	s.connTracker = tracker
@@ -288,7 +369,9 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 		// Stop the old listener before returning so subsequent connections
 		// use the new router. Established TCP connections continue draining.
 		if im := service.FromContext[adapter.InboundManager](oldCtx); im != nil {
-			_ = im.Close()
+			if err := im.Close(); err != nil {
+				nlog.Core().Warn("could not close old inbound manager", "error", err)
+			}
 		}
 		s.retiring.Go(func() {
 			recycleOldBox(oldBox, oldCancel, oldTracker)
@@ -342,6 +425,11 @@ func (s *SingBox) stageReplacementCache(ctx context.Context, experimental *optio
 }
 
 // recycleOldBox waits for established connections before closing the old router.
+//
+// Step 1 (closing the old instance's listen sockets) is performed by the
+// caller before this runs — stop() closes the InboundManager, and the
+// startLocked swap closes the old InboundManager before spawning the
+// retiring goroutine — so the steps inside start at Step 2.
 func recycleOldBox(oldBox *box.Box, oldCancel context.CancelFunc, oldTracker *ConnTracker) {
 	// Step 2: drain in-flight connections (best-effort).
 	if oldTracker != nil {
@@ -373,7 +461,7 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 		return fmt.Errorf("not running")
 	}
 
-	cfgMap := buildConfig(s.cfg, nodeConfig, users, tls, s.log3Enabled)
+	cfgMap := buildConfig(s.cfg, nodeConfig, users, tls, s.log3On())
 	outbounds, err := json.Marshal(cfgMap["outbounds"])
 	if err != nil {
 		return fmt.Errorf("marshal outbounds: %w", err)
@@ -383,19 +471,25 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 		return fmt.Errorf("marshal routes: %w", err)
 	}
 	routingChanged := !bytes.Equal(s.routes, routes)
-	dnsJSON, _ := json.Marshal(cfgMap["dns"])
-	endpointsJSON, _ := json.Marshal(cfgMap["endpoints"])
-	experimentalJSON, _ := json.Marshal(cfgMap["experimental"])
+	dnsJSON, endpointsJSON, experimentalJSON, err := marshalAuxSections(cfgMap)
+	if err != nil {
+		return err
+	}
 	// F-N-13-30: dns/endpoints/experimental cannot be applied by the
 	// inbound hot-swap path; previously a change confined to those
 	// sections was noted as applied and then skipped forever.
 	auxChanged := !bytes.Equal(s.dnsJSON, dnsJSON) || !bytes.Equal(s.endpointsJSON, endpointsJSON) || !bytes.Equal(s.experimentalJSON, experimentalJSON)
 	if routingChanged || auxChanged || !bytes.Equal(s.outbounds, outbounds) {
 		if err := s.startLocked(nodeConfig, users, tls, cfgMap); err != nil {
+			// F-N-16-16: startLocked swaps state only after the new
+			// instance is running, so on ANY failure here the old
+			// instance is still serving. Every failure class gets
+			// ErrReloadKeepsRunning, not just routing/aux — a bare
+			// error invited callers to treat the node as stopped.
 			if routingChanged || auxChanged {
 				return fmt.Errorf("reload sing-box routing: %w: %w", err, kernel.ErrReloadKeepsRunning)
 			}
-			return err
+			return fmt.Errorf("reload sing-box outbounds: %w: %w", err, kernel.ErrReloadKeepsRunning)
 		}
 		return nil
 	}
@@ -444,8 +538,8 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 		nlog.Core().Info("sing-box reload skipped: generated config unchanged",
 			"gen_hash", shortHash(genHash), "skips_total", s.reloadNoOps)
 		s.updateTrackerUsersLocked(users)
-		s.users = users
-		s.nodeConfig = nodeConfig
+		s.users = cloneUsers(users)
+		s.nodeConfig = cloneNodeSpec(nodeConfig)
 		s.tls = tls
 		return nil
 	}
@@ -510,7 +604,14 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 		// im.Create() cannot atomically swap a TCP listener — it tries to start the
 		// new socket before the old one is closed, causing "address already in use".
 		// The brief listen gap (< 1 ms) is far less disruptive than a full restart.
-		_ = im.Remove(tag) // ignore error when tag doesn't exist yet
+		// F-N-16-08: only remove a tag that exists, and log failures —
+		// the old code swallowed every error (not just "not found"),
+		// which then surfaced as a misleading Create failure.
+		if _, exists := im.Get(tag); exists {
+			if rerr := im.Remove(tag); rerr != nil {
+				nlog.Core().Warn("could not remove inbound before recreate", "tag", tag, "error", rerr)
+			}
+		}
 		logger := nopFactory.NewLogger(fmt.Sprintf("inbound/%s[%s]", inb.Type, tag))
 		if err := im.Create(s.ctx, router, logger, tag, inb.Type, inb.Options); err != nil {
 			// F-N-13-34: the old inbound is already removed at this
@@ -518,7 +619,7 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 			// listener at all. Rebuild the whole instance from the
 			// still-current (previous) spec so the old inbound comes
 			// back, then report the original failure.
-			if rerr := s.startLocked(s.nodeConfig, s.users, s.tls, buildConfig(s.cfg, s.nodeConfig, s.users, s.tls, s.log3Enabled)); rerr != nil {
+			if rerr := s.startLocked(s.nodeConfig, s.users, s.tls, buildConfig(s.cfg, s.nodeConfig, s.users, s.tls, s.log3On())); rerr != nil {
 				return fmt.Errorf("recreate inbound %s: %w (restore of previous instance also failed: %v)", tag, err, rerr)
 			}
 			return fmt.Errorf("recreate inbound %s: %w (previous instance restored)", tag, err)
@@ -538,7 +639,11 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 			}
 		}
 		if !stillWanted {
-			_ = im.Remove(oldTag)
+			// F-N-16-09: a failed removal leaves the old protocol's
+			// inbound listening; that must not pass silently.
+			if rerr := im.Remove(oldTag); rerr != nil {
+				nlog.Core().Warn("could not remove stale inbound after protocol change", "tag", oldTag, "error", rerr)
+			}
 		}
 	}
 
@@ -547,8 +652,8 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 	s.updateTrackerUsersLocked(users)
 
 	nlog.Core().Debug("sing-box reloaded", "users", len(users))
-	s.users = users
-	s.nodeConfig = nodeConfig
+	s.users = cloneUsers(users)
+	s.nodeConfig = cloneNodeSpec(nodeConfig)
 	s.tls = tls
 	s.noteAppliedGenHash(genHash, genHashOK)
 	return nil
@@ -621,16 +726,18 @@ func (s *SingBox) stop() {
 }
 
 func (s *SingBox) IsRunning() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.box != nil
 }
 
-// connTrackerLocked returns the connTracker under a read-optimised lock.
+// connTrackerSafe returns the connTracker under a read lock (F-N-16-11:
+// both this and IsRunning are pure reads; the previous write Lock made
+// the "read-optimised" comment false and serialised hot callers).
 func (s *SingBox) connTrackerSafe() *ConnTracker {
-	s.mu.Lock()
+	s.mu.RLock()
 	ct := s.connTracker
-	s.mu.Unlock()
+	s.mu.RUnlock()
 	return ct
 }
 
@@ -775,14 +882,14 @@ func (s *SingBox) UpdateUsers(users []model.UserSpec) (added, removed int, err e
 	if added == 0 && removed == 0 {
 		// Only limits may have changed — update tracker map.
 		s.updateTrackerUsersLocked(users)
-		s.users = users
+		s.users = cloneUsers(users)
 		return 0, 0, nil
 	}
 
 	if err = s.reloadInboundsLocked(users); err != nil {
 		return 0, 0, err
 	}
-	s.users = users
+	s.users = cloneUsers(users)
 	return
 }
 
@@ -808,7 +915,7 @@ func (s *SingBox) removeEmptyAuthInboundLocked(users []model.UserSpec) error {
 // reloadInboundsLocked hot-swaps inbound users using UpdatableInbound.
 // Must be called with s.mu held.
 func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
-	cfgMap := buildConfig(s.cfg, s.nodeConfig, users, s.tls, s.log3Enabled)
+	cfgMap := buildConfig(s.cfg, s.nodeConfig, users, s.tls, s.log3On())
 	data, err := json.Marshal(cfgMap)
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
@@ -908,13 +1015,18 @@ func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
 			}
 		}
 
-		_ = im.Remove(tag)
+		// F-N-16-10: same guarded, logged removal as in Reload.
+		if _, exists := im.Get(tag); exists {
+			if rerr := im.Remove(tag); rerr != nil {
+				nlog.Core().Warn("could not remove inbound before recreate", "tag", tag, "error", rerr)
+			}
+		}
 		logger := nopFactory.NewLogger(fmt.Sprintf("inbound/%s[%s]", inb.Type, tag))
 		if err := im.Create(s.ctx, router, logger, tag, inb.Type, inb.Options); err != nil {
 			// F-N-13-34: old inbound already removed — rebuild the
 			// whole instance from the previous spec so a listener
 			// comes back instead of none.
-			if rerr := s.startLocked(s.nodeConfig, s.users, s.tls, buildConfig(s.cfg, s.nodeConfig, s.users, s.tls, s.log3Enabled)); rerr != nil {
+			if rerr := s.startLocked(s.nodeConfig, s.users, s.tls, buildConfig(s.cfg, s.nodeConfig, s.users, s.tls, s.log3On())); rerr != nil {
 				return fmt.Errorf("recreate inbound %s: %w (restore of previous instance also failed: %v)", tag, err, rerr)
 			}
 			return fmt.Errorf("recreate inbound %s: %w (previous instance restored)", tag, err)
@@ -974,6 +1086,14 @@ func (s *SingBox) CloseUserConnections(_ context.Context, uuid string) error {
 func buildUserMap(users []model.UserSpec) map[string]int {
 	m := make(map[string]int, len(users))
 	for _, u := range users {
+		if prev, dup := m[u.UUID]; dup && prev != u.ID {
+			// F-N-16-13: two user IDs share one UUID — traffic and
+			// device attribution can only name one of them. Keep the
+			// first and surface the collision instead of silently
+			// re-attributing the first user's traffic to the second.
+			nlog.Core().Warn("duplicate UUID across users, keeping first attribution", "kept_user", prev, "dropped_user", u.ID)
+			continue
+		}
 		m[u.UUID] = u.ID
 	}
 	return m

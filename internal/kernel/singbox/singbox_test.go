@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ziruiya/xboard-node/internal/config"
 	"github.com/sagernet/sing-box/adapter"
 	singM "github.com/sagernet/sing/common/metadata"
+	"github.com/ziruiya/xboard-node/internal/config"
 	"golang.org/x/time/rate"
 )
 
@@ -20,7 +20,7 @@ func TestSingBoxCapabilities(t *testing.T) {
 	if !caps.PerUserSpeedLimit || !caps.DeviceLimit || !caps.AliveIPTracking || !caps.ForceCloseUser {
 		t.Fatalf("unexpected sing-box capabilities: %+v", caps)
 	}
-	if caps.BuiltInTrafficStats || caps.ForceCloseConnection {
+	if caps.BuiltInTrafficStats || !caps.ForceCloseConnection {
 		t.Fatalf("unexpected sing-box capabilities: %+v", caps)
 	}
 	protocols := s.Protocols()
@@ -35,8 +35,6 @@ func TestSingBoxCapabilities(t *testing.T) {
 		t.Fatalf("Protocols() missing hysteria: %v", protocols)
 	}
 }
-
-
 
 type testConn struct {
 	closed bool
@@ -60,11 +58,11 @@ func (c *testConn) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-func (c *testConn) Close() error { c.closed = true; return nil }
-func (c *testConn) LocalAddr() net.Addr { return &net.TCPAddr{} }
-func (c *testConn) RemoteAddr() net.Addr { return &net.TCPAddr{} }
-func (c *testConn) SetDeadline(time.Time) error { return nil }
-func (c *testConn) SetReadDeadline(time.Time) error { return nil }
+func (c *testConn) Close() error                     { c.closed = true; return nil }
+func (c *testConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
+func (c *testConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
+func (c *testConn) SetDeadline(time.Time) error      { return nil }
+func (c *testConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *testConn) SetWriteDeadline(time.Time) error { return nil }
 
 func testInboundContext(uuid, ip string) adapter.InboundContext {

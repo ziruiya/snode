@@ -10,6 +10,20 @@ import (
 	"github.com/ziruiya/xboard-node/internal/tracker"
 )
 
+// batch2bUserStats reads a tracker's per-user stats under usersMu
+// (F-N-16-18: the previous direct map reads raced with the retiring
+// goroutine's SetUserMap under -race).
+func batch2bUserStats(t *testing.T, s *SingBox, uid int) *userStats {
+	t.Helper()
+	s.connTracker.usersMu.RLock()
+	defer s.connTracker.usersMu.RUnlock()
+	us := s.connTracker.users[uid]
+	if us == nil {
+		t.Fatalf("no stats for user %d", uid)
+	}
+	return us
+}
+
 func TestBatch2BSingBoxTrafficAcrossReplacementAndDrain(t *testing.T) {
 	s, spec := batch5RunningSingBox(t)
 	users := []model.UserSpec{{ID: 1, UUID: "11111111-1111-1111-1111-111111111111"}}
@@ -23,7 +37,7 @@ func TestBatch2BSingBoxTrafficAcrossReplacementAndDrain(t *testing.T) {
 		}
 	}
 	start()
-	old := s.connTracker.users[1]
+	old := batch2bUserStats(t, s, 1)
 	old.upload.Add(10)
 	old.addConn("192.0.2.1")
 	tally := tracker.New()
@@ -40,7 +54,7 @@ func TestBatch2BSingBoxTrafficAcrossReplacementAndDrain(t *testing.T) {
 	}
 	sample(10)
 	start()
-	current := s.connTracker.users[1]
+	current := batch2bUserStats(t, s, 1)
 	current.upload.Add(25) // Higher than the old generation's lastSeen.
 	old.upload.Add(7)      // Bytes after replacement while the old instance drains.
 	sample(32)
