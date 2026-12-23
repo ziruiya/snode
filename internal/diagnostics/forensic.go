@@ -24,9 +24,6 @@ const (
 	// ForensicShardMaxBytes is a fixed in-process shard ceiling (roughly
 	// 256 KiB). It is the queue's and shard's single forensic row budget.
 	ForensicShardMaxBytes = 256 << 10
-	// Charge a map's header plus initial bucket when that specific map is made.
-	forensicMapBaseCharge        = 128
-	forensicSessionMapBaseCharge = 128
 )
 
 type HyperLogLog struct {
@@ -45,18 +42,6 @@ func (h *HyperLogLog) Add(key []byte) {
 	if rank > h.reg[idx] {
 		h.reg[idx] = rank
 	}
-}
-
-func bitsLeadingZero64(v uint64) int {
-	n := 0
-	if v == 0 {
-		return 64
-	}
-	for v&(uint64(1)<<63) == 0 {
-		n++
-		v <<= 1
-	}
-	return n
 }
 
 // Estimate uses the classic small-range correction when its estimate is at
@@ -283,6 +268,15 @@ func (c *Collector) releaseForensicSessionLedger() {
 }
 
 // forensicCompactionHook observes rollover ownership transitions in tests.
+//
+// FROZEN (R2-P3-020 / F-N-09-10): the hook stays a package-level variable in
+// the production binary because the frozen RD acceptance suites
+// (redesign_rd2_a3_test.go, redesign_rd_rework_test.go) store into it
+// directly; moving it behind a Collector field or a build tag would break
+// those suites' assignment sites. It is unexported, so only code in this
+// package can set it, production code never does, and it is nil in every
+// production run - the two nil checks in compactForensicSessions are the
+// entire production footprint. Same disposition as the F-N-07-02 hooks.
 var forensicCompactionHook func(stage string)
 
 // compactForensicSessions executes capacity ownership migration at rollover:
@@ -338,15 +332,23 @@ func (c *Collector) compactForensicSessions() bool {
 	return true
 }
 
-func incrementTaxonomy(dialFail, policyClose, establishedClose *uint64, reason CloseReason) {
+// incrementTaxonomy counts one close in the forensic taxonomy. Only the
+// three named reasons have a bucket: an unknown or corrupt reason is NOT
+// silently folded into establishedClose (that systematically polluted the
+// taxonomy with no signal). It returns false instead, and the caller marks
+// the window untracked-degraded so the misclassification is visible.
+func incrementTaxonomy(dialFail, policyClose, establishedClose *uint64, reason CloseReason) bool {
 	switch reason {
 	case ReasonDialFail:
 		*dialFail++
 	case ReasonPolicy:
 		*policyClose++
-	default:
+	case ReasonEstablished:
 		*establishedClose++
+	default:
+		return false
 	}
+	return true
 }
 
 type CloseReason uint8
@@ -440,6 +442,15 @@ func (c *Collector) saltKey(parts ...[]byte) uint64 {
 
 // DestKey returns the 64-bit salted target identity for an IP address.
 // The full address is never retained or emitted.
+//
+// The invalid-address result 0 is a sentinel, not an identity: validity is
+// carried separately (Session.targetValid at capture, and
+// forensicSessionState.targetKeyValid at aggregation), and every in-tree
+// call site assigns DestKey's result only when the address is valid, so an
+// invalid address never enters the SpaceSaving aggregation. A valid address
+// whose salted hash happens to be 0 is still aggregated under key 0 with
+// targetKeyValid set - key 0 is an ordinary SpaceSaving key, distinct from
+// the not-valid state by the flag, not by the key value.
 func (c *Collector) DestKey(addr netip.Addr) uint64 {
 	addr = addr.Unmap()
 	if !addr.IsValid() {
@@ -634,16 +645,22 @@ func (c *Collector) ensureCountsOnlyStorage(id int) *forensicCountsOnlyUser {
 		c.forensicUsers.Delete(id)
 		agentForensicBudget.releaseHandle(u.budgetHandle)
 	}
-	c.forensicCounts.Set(id, counts)
+	if !c.forensicCounts.Set(id, counts) {
+		// Table full: the counts object is NOT registered. Release its
+		// budget handle (it would otherwise never be reached by the
+		// Range-based release in releaseForensicUsers) and degrade,
+		// mirroring the Set-failure handling in addForensicSession; never
+		// hand back an unregistered object as if registration succeeded.
+		agentForensicBudget.releaseHandle(handle)
+		c.forensicOverflowSaturated = true
+		c.forensicUntrackedDegraded = true
+		return nil
+	}
 	return counts
 }
 
 func (c *Collector) recordForensicOverflow(id int) {
 	c.markForensicDegraded(id)
-}
-
-func (c *Collector) reserveForensicMapBase() bool {
-	return c.reserveForensicCountsMapBase()
 }
 
 func (c *Collector) reserveForensicCountsMapBase() bool {
@@ -654,8 +671,6 @@ func (c *Collector) reserveForensicCountsMapBase() bool {
 	}
 	c.forensicCountsMapBaseCharge = charge
 	c.forensicCountsMapBaseHandle = handle
-	c.forensicMapBaseCharge = charge
-	c.forensicMapBaseHandle = handle
 	return true
 }
 
@@ -718,8 +733,6 @@ func (c *Collector) releaseForensicUsers() {
 	c.forensicUsers = nil
 	c.forensicCounts = nil
 	c.forensicOverflowUsers = nil
-	c.forensicMapBaseCharge = 0
-	c.forensicMapBaseHandle = 0
 	c.forensicCountsMapBaseCharge = 0
 	c.forensicCountsMapBaseHandle = 0
 	c.forensicOverflowMapBaseCharge = 0
@@ -740,14 +753,20 @@ func (c *Collector) addSaltedSketchKey(h *HyperLogLog, raw []byte) {
 	h.Add(key[:])
 }
 
-func (c *Collector) observeForensic(s *Session) {
+// forensicObserveTarget resolves the session's forensic target and applies
+// the accounting shared by both observe paths: the observed counter and the
+// port histogram land on the full sketch when one exists, otherwise on the
+// counts-only record. It returns u == nil when the caller must stop (no
+// forensic session state, no trackable target, or the counts-only path was
+// already accounted here).
+func (c *Collector) forensicObserveTarget(s *Session) (*forensicSessionState, *forensicUserWindow) {
 	forensic, _ := c.forensicSessions.Get(s)
 	if forensic == nil {
-		return
+		return nil, nil
 	}
 	u, counts := c.ensureForensicUser(s.user)
 	if u == nil && counts == nil {
-		return
+		return forensic, nil
 	}
 	if u != nil {
 		u.observed++
@@ -760,81 +779,68 @@ func (c *Collector) observeForensic(s *Session) {
 			counts.histogram.Add(forensic.port, s.shape.udp)
 		}
 	}
+	return forensic, u
+}
+
+// addForensicIPSketches folds a target address into the per-user address
+// and prefix HyperLogLogs (shared by both observe paths).
+func (c *Collector) addForensicIPSketches(u *forensicUserWindow, target netip.Addr) {
+	addr := target.Unmap()
+	if addr.Is4() {
+		a := addr.As4()
+		c.addSaltedSketchKey(&u.ip4, a[:])
+		u.ip4Observed = true
+		// /24 prefix
+		a24 := netip.PrefixFrom(addr, 24).Masked().Addr().As4()
+		c.addSaltedSketchKey(&u.prefix4, a24[:])
+	} else if addr.Is6() {
+		a := addr.As16()
+		c.addSaltedSketchKey(&u.ip6, a[:])
+		u.ip6Observed = true
+		a64 := netip.PrefixFrom(addr, 64).Masked().Addr().As16()
+		c.addSaltedSketchKey(&u.prefix6, a64[:])
+	}
+}
+
+func addForensicPortSketch(u *forensicUserWindow, forensic *forensicSessionState) {
+	var portKey [8]byte
+	binary.LittleEndian.PutUint64(portKey[:], forensic.portSeed)
+	u.ports.Add(portKey[:])
+	u.portObserved = true
+}
+
+// observeForensic and observeDomainForensic share every step through the
+// helpers above; they differ only in application order, preserved exactly:
+// the plain path folds target sketches (address, prefix, top) before the
+// port sketch, the domain path folds the port sketch first and applies the
+// top counter unconditionally on targetKeyValid. The two orders were the
+// sole difference between the previously duplicated bodies (F-N-09-09).
+func (c *Collector) observeForensic(s *Session) {
+	forensic, u := c.forensicObserveTarget(s)
 	if u == nil {
 		return
 	}
 	if s.targetValid {
-		addr := s.target.Unmap()
-		if addr.Is4() {
-			a := addr.As4()
-			c.addSaltedSketchKey(&u.ip4, a[:])
-			u.ip4Observed = true
-			// /24 prefix
-			a24 := netip.PrefixFrom(addr, 24).Masked().Addr().As4()
-			c.addSaltedSketchKey(&u.prefix4, a24[:])
-		} else if addr.Is6() {
-			a := addr.As16()
-			c.addSaltedSketchKey(&u.ip6, a[:])
-			u.ip6Observed = true
-			a64 := netip.PrefixFrom(addr, 64).Masked().Addr().As16()
-			c.addSaltedSketchKey(&u.prefix6, a64[:])
-		}
+		c.addForensicIPSketches(u, s.target)
 		if forensic.targetKeyValid {
 			u.top.Add(forensic.targetKey)
 		}
 	}
 	if forensic.hasPort {
-		var portKey [8]byte
-		binary.LittleEndian.PutUint64(portKey[:], forensic.portSeed)
-		u.ports.Add(portKey[:])
-		u.portObserved = true
+		addForensicPortSketch(u, forensic)
 	}
 }
 
 func (c *Collector) observeDomainForensic(s *Session) {
-	forensic, _ := c.forensicSessions.Get(s)
-	if forensic == nil {
-		return
-	}
-	u, counts := c.ensureForensicUser(s.user)
-	if u == nil && counts == nil {
-		return
-	}
-	if u != nil {
-		u.observed++
-		if forensic.hasPort {
-			u.histogram.Add(forensic.port, s.shape.udp)
-		}
-	} else {
-		counts.observed++
-		if forensic.hasPort {
-			counts.histogram.Add(forensic.port, s.shape.udp)
-		}
-	}
+	forensic, u := c.forensicObserveTarget(s)
 	if u == nil {
 		return
 	}
 	if forensic.hasPort {
-		var portKey [8]byte
-		binary.LittleEndian.PutUint64(portKey[:], forensic.portSeed)
-		u.ports.Add(portKey[:])
-		u.portObserved = true
+		addForensicPortSketch(u, forensic)
 	}
 	if s.targetValid {
-		addr := s.target.Unmap()
-		if addr.Is4() {
-			a := addr.As4()
-			c.addSaltedSketchKey(&u.ip4, a[:])
-			u.ip4Observed = true
-			a24 := netip.PrefixFrom(addr, 24).Masked().Addr().As4()
-			c.addSaltedSketchKey(&u.prefix4, a24[:])
-		} else if addr.Is6() {
-			a := addr.As16()
-			c.addSaltedSketchKey(&u.ip6, a[:])
-			u.ip6Observed = true
-			a64 := netip.PrefixFrom(addr, 64).Masked().Addr().As16()
-			c.addSaltedSketchKey(&u.prefix6, a64[:])
-		}
+		c.addForensicIPSketches(u, s.target)
 	}
 	if forensic.targetKeyValid {
 		u.top.Add(forensic.targetKey)

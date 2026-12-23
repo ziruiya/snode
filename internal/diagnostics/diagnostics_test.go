@@ -367,9 +367,24 @@ func TestChannelIsolationUnreachablePanel(t *testing.T) {
 	}()
 	// Enqueue must never block the producer even with the panel down.
 	channel.enqueue(Report{End: time.Now()})
-	time.Sleep(1500 * time.Millisecond) // let a send attempt fail
+	// R2-P3-020 / F-N-09-01: the old fixed Sleep(1500ms) raced the Run
+	// loop on slow or loaded machines - if no tick had popped the report
+	// before cancel, the test had not exercised the failed-send path it
+	// names. Wait on the observable signal instead: the queue draining to
+	// zero means Run has taken ownership of the report (its send to the
+	// unreachable panel then fails and the report is held as pending).
+	// Shutdown accounts the report as dropped on every path (pending at
+	// cancel, in-flight send aborted by cancel, or still queued), so the
+	// assertions below are timing-independent once ownership is taken.
+	waitFor(t, "run loop to take the queued report", 30*time.Second, func() bool {
+		return channel.queue.len() == 0
+	})
 	cancel()
-	<-done
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("channel Run did not stop within 30s of cancel")
+	}
 	// The undeliverable report is accounted as dropped on shutdown, and
 	// the counter is persisted for the next process lifetime.
 	if got := channel.drops.Load(); got != 1 {

@@ -96,22 +96,6 @@ type forensicBudgetLedger struct {
 
 var agentForensicBudget forensicBudgetLedger
 
-// resetForTest is test-only isolation: it clears process-global ledger
-// ownership between independently named acceptance tests. It is not used by
-// production and must never be invoked while a runtime owner is live.
-func (b *forensicBudgetLedger) resetForTest() {
-	b.mu.Lock()
-	b.used = [forensicBudgetClassCount]int{}
-	b.reserved = [forensicBudgetClassCount]int{}
-	b.nextID = 0
-	b.peakTotal = 0
-	b.selfBacking = [forensicBudgetClassCount]int{}
-	b.records = [forensicBudgetClassCount][]ledgerRecord{}
-	b.recordMigrationHook = nil
-	b.settleFailures = 0
-	b.mu.Unlock()
-}
-
 const ledgerRecordSize = int(unsafe.Sizeof(ledgerRecord{}))
 
 func (b *forensicBudgetLedger) totalLocked() int {

@@ -91,8 +91,6 @@ type Collector struct {
 	forensicOverflowUsers             *intOpenTable[struct{}]
 	forensicOverflowSaturated         bool
 	forensicUntrackedDegraded         bool
-	forensicMapBaseCharge             int
-	forensicMapBaseHandle             uint64
 	forensicCountsMapBaseCharge       int
 	forensicCountsMapBaseHandle       uint64
 	forensicOverflowMapBaseCharge     int
@@ -641,10 +639,17 @@ func (s *Session) closeWithFacts(now time.Time, setupFailed bool, reason CloseRe
 			c.markForensicDegraded(s.user)
 		}
 		fu, counts := c.ensureForensicUser(s.user)
+		counted := true
 		if fu != nil {
-			incrementTaxonomy(&fu.dialFail, &fu.policyClose, &fu.establishedClose, reason)
+			counted = incrementTaxonomy(&fu.dialFail, &fu.policyClose, &fu.establishedClose, reason)
 		} else if counts != nil {
-			incrementTaxonomy(&counts.dialFail, &counts.policyClose, &counts.establishedClose, reason)
+			counted = incrementTaxonomy(&counts.dialFail, &counts.policyClose, &counts.establishedClose, reason)
+		}
+		if !counted {
+			// Unknown/corrupt close reason: not folded into any taxonomy
+			// bucket; degrade the window so the loss is visible instead
+			// of silently misclassified as an established close.
+			c.forensicUntrackedDegraded = true
 		}
 	}
 	duration := c.last.Sub(s.open)
