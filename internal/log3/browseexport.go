@@ -515,7 +515,7 @@ func (e *BrowseExporter) candidateHours() ([]int64, map[int64][]Row, error) {
 		return nil, nil, nil
 	}
 	windowStart := HourStart(sealed.Add(-Retention))
-	rows, err := e.ring.ReadSlice(nil, windowStart, sealed)
+	rows, err := e.ring.ReadAllSlice(windowStart, sealed)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -731,7 +731,7 @@ func (e *BrowseExporter) handleRepairs(ctx context.Context) error {
 			return saveErr
 		}
 		start := time.Unix(hour, 0).UTC()
-		rows, err := e.ring.ReadSlice(nil, start, start.Add(time.Hour))
+		rows, err := e.ring.ReadAllSlice(start, start.Add(time.Hour))
 		if err != nil {
 			requeue(i)
 			return err

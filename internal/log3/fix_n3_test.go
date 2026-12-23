@@ -81,7 +81,7 @@ func TestRecordRejectsObservationForSealedHour(t *testing.T) {
 	if err := a.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := r.ReadSlice(nil, hour, hour.Add(time.Hour))
+	rows, err := r.ReadAllSlice(hour, hour.Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +128,7 @@ func TestFlushConsumeFailureRequeuesUnappendedRows(t *testing.T) {
 		if err := a.Flush(); err != nil {
 			t.Fatalf("attempt %d: retry flush failed: %v", attempt, err)
 		}
-		rows, err := r.ReadSlice(nil, h, h.Add(time.Hour))
+		rows, err := r.ReadAllSlice(h, h.Add(time.Hour))
 		if err != nil {
 			t.Fatal(err)
 		}

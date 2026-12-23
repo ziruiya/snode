@@ -37,7 +37,7 @@ func TestAggregatorRetainsIndependentFactsForSameDomain(t *testing.T) {
 	if err := a.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := r.ReadSlice(nil, h, h.Add(time.Hour))
+	rows, err := r.ReadAllSlice(h, h.Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1009,7 +1009,7 @@ func TestReadSliceCorruptWindowRecordReturnsError(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, entries[0].Name()), []byte("corrupt"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.ReadSlice(nil, h, h.Add(time.Hour)); err == nil {
+	if _, err := r.ReadAllSlice(h, h.Add(time.Hour)); err == nil {
 		t.Fatal("corrupt in-window record was silently skipped")
 	}
 }
@@ -1472,7 +1472,7 @@ func TestFreezeStartEvictsRetentionWithoutWrites(t *testing.T) {
 	c.Start(ctx)
 	cancel()
 	c.Stop()
-	rows, err := r.ReadSlice(nil, old, old.Add(time.Hour))
+	rows, err := r.ReadAllSlice(old, old.Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1627,7 +1627,7 @@ func TestAggregatorSpillFoldedKeysAreNotSerialized(t *testing.T) {
 	if err := a.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := r.ReadSlice(nil, time.Time{}, h.Add(time.Hour))
+	rows, err := r.ReadAllSlice(time.Time{}, h.Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}

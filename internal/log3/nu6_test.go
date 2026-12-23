@@ -290,7 +290,7 @@ func TestEvictionCountsCapacityDroppedRecords(t *testing.T) {
 	if got := r.Stats().Dropped; got != 2 {
 		t.Fatalf("dropped=%d, want 2 capacity-evicted records", got)
 	}
-	rows, err := r.ReadSlice(nil, h, h.Add(time.Hour))
+	rows, err := r.ReadAllSlice(h, h.Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -336,7 +336,7 @@ func TestConsumeFailureDoesNotDuplicateOverflowCount(t *testing.T) {
 	if err := a.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := r.ReadSlice(nil, h, h.Add(time.Hour))
+	rows, err := r.ReadAllSlice(h, h.Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -587,7 +587,7 @@ func TestRecordValidationDropsInvalidObservations(t *testing.T) {
 	if err := a.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := r.ReadSlice(nil, h, h.Add(time.Hour))
+	rows, err := r.ReadAllSlice(h, h.Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}

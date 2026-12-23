@@ -83,7 +83,7 @@ func TestAggregatorFirstLastOffsetsAndSealedWatermark(t *testing.T) {
 	if a.SealedThrough().Before(time.Now().Add(-time.Minute)) {
 		t.Fatalf("watermark not published after flush: %v", a.SealedThrough())
 	}
-	rows, err := r.ReadSlice(nil, hour, hour.Add(time.Hour))
+	rows, err := r.ReadAllSlice(hour, hour.Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}

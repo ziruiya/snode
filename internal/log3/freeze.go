@@ -357,7 +357,16 @@ func (c *FreezeClient) process(ctx context.Context, cmd FreezeCommand) error {
 
 	payloadBytes, hasPayload := c.ring.PinPayload(commandKey, start, end)
 	if !hasPayload {
-		rows, err := c.ring.ReadSlice(cmd.UserIDs, start, end)
+		// A freeze command with no user list names every user
+		// in the window (the panel's protocol meaning of the
+		// empty list); ReadSlice refuses an empty list, so the
+		// all-user scope is taken explicitly here.
+		var rows []Row
+		if len(cmd.UserIDs) == 0 {
+			rows, err = c.ring.ReadAllSlice(start, end)
+		} else {
+			rows, err = c.ring.ReadSlice(cmd.UserIDs, start, end)
+		}
 		if err != nil {
 			nlog.Core().Warn("freeze read slice failed", "command_id", cmd.CommandID, "err", err)
 			return finish(map[string]interface{}{"status": "failed", "detail": "read freeze slice failed"})
