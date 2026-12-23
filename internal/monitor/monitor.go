@@ -17,10 +17,13 @@ import (
 var startTime = time.Now()
 
 func init() {
-	// Warm up the CPU sampler. The first cpu.Percent call with interval=0
-	// always returns 0% because it has no prior sample. This throwaway call
-	// seeds the baseline so subsequent Collect() calls return real values.
-	cpu.Percent(500*time.Millisecond, false)
+	// Seed the CPU sampler baseline. The first cpu.Percent call with
+	// interval=0 always returns 0% because it has no prior sample; this
+	// throwaway call seeds the baseline so subsequent Collect() calls
+	// return real values. F-N-23-21: do NOT block in init() — the old
+	// code slept 500ms synchronously (and dropped the error), delaying
+	// startup of every process importing this package.
+	_, _ = cpu.Percent(0, false)
 
 	// Seed the network baseline so the first Collect() can compute rates.
 	collectNetSpeed()
@@ -74,6 +77,12 @@ func skipInterface(name string) bool {
 // collectNetSpeed calculates network in/out bytes per second since last call.
 // Returns -1, -1 on first call or if counters decreased (reboot).
 func collectNetSpeed() (inSpeed, outSpeed float64) {
+	// F-N-23-19: hold netMu across sampling AND baseline update, so
+	// concurrent Collect() calls cannot interleave sample/baseline
+	// pairs and produce rate spikes or false counter-reset detection.
+	netMu.Lock()
+	defer netMu.Unlock()
+
 	counters, err := net.IOCounters(true) // per-interface
 	if err != nil {
 		nlog.Core().Debug("failed to get network counters", "error", err)
@@ -90,9 +99,6 @@ func collectNetSpeed() (inSpeed, outSpeed float64) {
 	}
 
 	now := time.Now()
-
-	netMu.Lock()
-	defer netMu.Unlock()
 
 	if !netHasBase {
 		netPrevRecv, netPrevSent, netPrevTime, netHasBase = totalRecv, totalSent, now, true
@@ -140,25 +146,36 @@ func Collect() Status {
 		nlog.Core().Debug("failed to get CPU usage", "error", err)
 	}
 
+	// F-N-23-20: log collection failures (as the CPU/network paths
+	// already do) instead of silently reporting zero values, so the
+	// panel can distinguish "really zero" from "collection failed".
 	if loadAvg, err := load.Avg(); err == nil {
 		s.Load1 = loadAvg.Load1
 		s.Load5 = loadAvg.Load5
 		s.Load15 = loadAvg.Load15
+	} else {
+		nlog.Core().Debug("failed to get load average", "error", err)
 	}
 
 	if vmStat, err := mem.VirtualMemory(); err == nil {
 		s.MemTotal = vmStat.Total
 		s.MemUsed = vmStat.Used
+	} else {
+		nlog.Core().Debug("failed to get virtual memory", "error", err)
 	}
 
 	if swapStat, err := mem.SwapMemory(); err == nil {
 		s.SwapTotal = swapStat.Total
 		s.SwapUsed = swapStat.Used
+	} else {
+		nlog.Core().Debug("failed to get swap memory", "error", err)
 	}
 
 	if diskStat, err := disk.Usage("/"); err == nil {
 		s.DiskTotal = diskStat.Total
 		s.DiskUsed = diskStat.Used
+	} else {
+		nlog.Core().Debug("failed to get disk usage", "error", err)
 	}
 
 	s.NetInSpeed, s.NetOutSpeed = collectNetSpeed()

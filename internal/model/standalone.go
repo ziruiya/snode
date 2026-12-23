@@ -110,6 +110,9 @@ func NodeSpecFromStandaloneValidated(cfg *config.Config) (*NodeSpec, error) {
 }
 
 func UserSpecsFromStandalone(cfg *config.Config) []UserSpec {
+	if cfg == nil {
+		return nil
+	}
 	if cfg.Standalone == nil {
 		return nil
 	}

@@ -21,12 +21,39 @@ func TestNodeSpecFromPanelValidated(t *testing.T) {
 				Action: panel.RouteAction{Type: "route", Target: "proxy"},
 				Match:  panel.RouteMatch{DomainSuffixes: []string{"example.com"}},
 			}},
+			Routes: []panel.RouteRule{{ID: 3, Match: []string{"example.com"}, Action: "direct", ActionValue: "av"}},
+			CertConfig: &panel.CertConfig{
+				CertMode: "dns", Domain: "node.example.com", Email: "a@example.com",
+				DNSProvider: "cloudflare", HTTPPort: 8080,
+			},
+			Multiplex: &panel.MultiplexConfig{
+				Enabled: true, Protocol: "smux", MaxConnections: 4,
+				Brutal: &panel.BrutalConfig{Enabled: true, UpMbps: 10, DownMbps: 20},
+			},
 		}, config.KernelConfig{Type: "singbox"})
 		if err != nil {
 			t.Fatalf("NodeSpecFromPanelValidated: %v", err)
 		}
 		if node == nil || len(node.CustomOutbounds) != 2 {
 			t.Fatalf("unexpected node spec: %#v", node)
+		}
+		// F-N-23-07: verify the converted fields, not only the outbound
+		// count, so field mix-ups/losses cannot pass green.
+		if len(node.Routes) != 1 || node.Routes[0].ID != 3 || len(node.Routes[0].Match) != 1 ||
+			node.Routes[0].Match[0] != "example.com" || node.Routes[0].Action != "direct" || node.Routes[0].ActionValue != "av" {
+			t.Fatalf("routes conversion mismatch: %#v", node.Routes)
+		}
+		if len(node.CustomRouteRules) != 1 || node.CustomRouteRules[0].Action.Target != "proxy" ||
+			len(node.CustomRouteRules[0].Match.DomainSuffixes) != 1 || node.CustomRouteRules[0].Match.DomainSuffixes[0] != "example.com" {
+			t.Fatalf("custom route rules conversion mismatch: %#v", node.CustomRouteRules)
+		}
+		if node.CertConfig == nil || node.CertConfig.CertMode != "dns" || node.CertConfig.Domain != "node.example.com" ||
+			node.CertConfig.DNSProvider != "cloudflare" || node.CertConfig.HTTPPort != 8080 {
+			t.Fatalf("cert config conversion mismatch: %#v", node.CertConfig)
+		}
+		if node.Multiplex == nil || !node.Multiplex.Enabled || node.Multiplex.Protocol != "smux" || node.Multiplex.MaxConnections != 4 ||
+			node.Multiplex.Brutal == nil || node.Multiplex.Brutal.UpMbps != 10 || node.Multiplex.Brutal.DownMbps != 20 {
+			t.Fatalf("multiplex conversion mismatch: %#v", node.Multiplex)
 		}
 	})
 

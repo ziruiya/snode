@@ -3,6 +3,7 @@ package model
 import (
 	"fmt"
 	"net"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -76,7 +77,7 @@ func ValidateCustomRouteRules(rules []CustomRouteRule, kernelType string, availa
 				return fmt.Errorf("custom_route_rules[%d].action.target is required when action.type is route", i)
 			}
 			if availableTags != nil {
-				if _, ok := availableTags[strings.ToLower(target)]; !ok {
+				if _, ok := normalizedRouteTags(availableTags)[strings.ToLower(target)]; !ok {
 					return fmt.Errorf("custom_route_rules[%d].action.target references unknown outbound %q", i, rule.Action.Target)
 				}
 			}
@@ -124,7 +125,16 @@ func ensureRouteMatcherSupported(index int, kernelType string, matcherSupport ma
 		"source_cidrs":    match.SourceCIDRs,
 		"source_ports":    match.SourcePorts,
 	}
-	for matcher, values := range checks {
+	// F-N-23-02: iterate matchers in a fixed (sorted) order so that when
+	// several unsupported matchers are present the reported one is
+	// deterministic instead of depending on map iteration order.
+	matcherNames := make([]string, 0, len(checks))
+	for matcher := range checks {
+		matcherNames = append(matcherNames, matcher)
+	}
+	sort.Strings(matcherNames)
+	for _, matcher := range matcherNames {
+		values := checks[matcher]
 		if !hasAnyNonBlank(values) {
 			continue
 		}
@@ -142,6 +152,17 @@ func hasAnyNonBlank(values []string) bool {
 		}
 	}
 	return false
+}
+
+// normalizedRouteTags lower-cases and trims the keys of a caller-supplied
+// tag set (F-N-23-03: only the target was normalized before, so a caller
+// passing mixed-case keys made a legal target look unknown).
+func normalizedRouteTags(tags map[string]struct{}) map[string]struct{} {
+	out := make(map[string]struct{}, len(tags))
+	for tag := range tags {
+		out[strings.ToLower(strings.TrimSpace(tag))] = struct{}{}
+	}
+	return out
 }
 
 // validateCIDRs rejects entries that are neither a CIDR prefix nor a

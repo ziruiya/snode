@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -131,10 +132,19 @@ func ForNode(protocol string, port int) *NodeLog {
 	return nl
 }
 
-// Core returns a NodeLog for core/system messages.
+// Core returns a NodeLog for core/system messages. F-N-23-24: the
+// prefix set via SetDefault is honored here (previously defaultNode
+// was written but never read, so SetDefault had no effect); with no
+// default set the prefix is "core".
 func Core() *NodeLog {
 	mu.RLock()
-	if nl, ok := nodeLoggers["core"]; ok {
+	prefix := defaultNode
+	mu.RUnlock()
+	if prefix == "" {
+		prefix = "core"
+	}
+	mu.RLock()
+	if nl, ok := nodeLoggers[prefix]; ok {
 		mu.RUnlock()
 		return nl
 	}
@@ -142,11 +152,11 @@ func Core() *NodeLog {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if nl, ok := nodeLoggers["core"]; ok {
+	if nl, ok := nodeLoggers[prefix]; ok {
 		return nl
 	}
-	nl := &NodeLog{prefix: "core"}
-	nodeLoggers["core"] = nl
+	nl := &NodeLog{prefix: prefix}
+	nodeLoggers[prefix] = nl
 	return nl
 }
 
@@ -302,9 +312,16 @@ func (s *StartupSummary) Print() {
 		byProto[proto] = append(byProto[proto], n)
 	}
 
-	// Build summary line
+	// Build summary line. F-N-23-25: sort protocol names so the
+	// summary line order is deterministic across runs.
+	protos := make([]string, 0, len(byProto))
+	for proto := range byProto {
+		protos = append(protos, proto)
+	}
+	sort.Strings(protos)
 	parts := make([]string, 0, len(byProto))
-	for proto, nodes := range byProto {
+	for _, proto := range protos {
+		nodes := byProto[proto]
 		ports := make([]string, 0, len(nodes))
 		for _, n := range nodes {
 			ports = append(ports, fmt.Sprintf("%d", n.Port))
@@ -319,16 +336,25 @@ func (s *StartupSummary) Print() {
 
 // ConfigUpdated logs a config update event.
 func ConfigUpdated(nl *NodeLog, users int) {
+	if nl == nil {
+		return
+	}
 	nl.Info(fmt.Sprintf("config updated, %d users", users))
 }
 
 // HotReload logs a hot-reload event (no restart).
 func HotReload(nl *NodeLog, what string) {
+	if nl == nil {
+		return
+	}
 	nl.Debug(fmt.Sprintf("hot-reload: %s", what))
 }
 
 // FullRestart logs a full kernel restart.
 func FullRestart(nl *NodeLog, reason string) {
+	if nl == nil {
+		return
+	}
 	nl.Info(fmt.Sprintf("kernel restart: %s", reason))
 }
 

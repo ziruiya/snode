@@ -129,7 +129,9 @@ func (n *NodeSpec) GetProxyProtocol() bool {
 }
 
 func cloneAnyMap(src map[string]any) map[string]any {
-	if len(src) == 0 {
+	// F-N-23-14: preserve the nil vs empty distinction of the source;
+	// only a nil source clones to nil.
+	if src == nil {
 		return nil
 	}
 	out := make(map[string]any, len(src))
@@ -173,7 +175,7 @@ func deepCloneAnyValue(v any) any {
 }
 
 func cloneMapSlice(src []map[string]any) []map[string]any {
-	if len(src) == 0 {
+	if src == nil {
 		return nil
 	}
 	out := make([]map[string]any, 0, len(src))
@@ -184,7 +186,7 @@ func cloneMapSlice(src []map[string]any) []map[string]any {
 }
 
 func cloneStringSlice(src []string) []string {
-	if len(src) == 0 {
+	if src == nil {
 		return nil
 	}
 	out := make([]string, len(src))

@@ -73,10 +73,16 @@ var singboxUnsupportedTransports = map[string]bool{
 func validateTransportKernel(network, kernelType string) error {
 	net := strings.ToLower(strings.TrimSpace(network))
 	if kernelType == "singbox" && singboxUnsupportedTransports[net] {
-		if _, err := ResolveKernelForTransport(net, kernelType); err != nil {
-			return err
+		// F-N-23-17: use the resolved fallback kernel instead of
+		// discarding it. If the fallback is unavailable, say so in
+		// the context of the unsupported transport rather than
+		// surfacing a bare kernel-enabled error that misleads
+		// troubleshooting.
+		resolved, err := ResolveKernelForTransport(net, kernelType)
+		if err != nil {
+			return fmt.Errorf("transport %q is not supported by sing-box kernel and fallback kernel is unavailable: %w", net, err)
 		}
-		return fmt.Errorf("transport %q is not supported by sing-box kernel; use xray kernel instead", net)
+		return fmt.Errorf("transport %q is not supported by sing-box kernel; use %s kernel instead", net, resolved)
 	}
 	return nil
 }

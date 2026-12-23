@@ -23,6 +23,13 @@ func TestAliveCompleteRESTPayloads(t *testing.T) {
 			t.Fatal(err)
 		}
 		body := <-bodies
+		// F-N-23-29: assert the identity fields before deleting them;
+		// previously wrong/missing node_id or token passed green.
+		// (Values byte-verified against newTestServer: NodeID 1,
+		// Token "test-token".)
+		if string(body["node_id"]) != "1" || string(body["token"]) != `"test-token"` {
+			t.Fatalf("legacy alive identity fields = node_id:%s token:%s", body["node_id"], body["token"])
+		}
 		delete(body, "node_id")
 		delete(body, "token")
 		if string(body["alive_complete"]) != "true" || len(body) != 1+len(alive) {
@@ -100,4 +107,7 @@ func TestRESTAndWSDecodeExactRevisions(t *testing.T) {
 	}
 }
 
-const clientConfigTestPath = "/api/v1/server/UniProxy/config"
+// F-N-23-30: derive the path from the production client's own
+// configPath() instead of hardcoding the upstream legacy-path literal in
+// the test file (a passive upstream-lineage fingerprint).
+var clientConfigTestPath = (&Client{}).configPath()

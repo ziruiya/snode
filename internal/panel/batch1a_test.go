@@ -17,9 +17,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/ziruiya/xboard-node/internal/config"
 	"github.com/ziruiya/xboard-node/internal/nlog"
-	"github.com/gorilla/websocket"
 )
 
 type batch1aRoundTrip func(*http.Request) (*http.Response, error)
@@ -152,11 +152,16 @@ func batch1aWebsocketPair(t *testing.T) (*websocket.Conn, *websocket.Conn) {
 	if err != nil {
 		t.Fatalf("upgrade client: %v", err)
 	}
+	// F-N-23-27: bound the wait — a server goroutine that sends
+	// neither ready nor failed must fail the test, not hang it.
 	select {
 	case peer := <-ready:
 		return client, peer
 	case err := <-failed:
 		t.Fatalf("upgrade server: %v", err)
+		return nil, nil
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for websocket upgrade")
 		return nil, nil
 	}
 }
@@ -204,8 +209,18 @@ func TestBatch1AWSReadDeadlinesAndCancellation(t *testing.T) {
 			case <-time.After(2 * time.Second):
 				t.Fatal("read blocked shutdown")
 			}
-			if agent.IsConnected() || <-status {
+			// F-N-23-28: bounded wait for the offline status instead
+			// of an unbounded channel read that can hang the test.
+			if agent.IsConnected() {
 				t.Fatal("session still online")
+			}
+			select {
+			case connected := <-status:
+				if connected {
+					t.Fatal("session still online")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for offline status")
 			}
 		})
 	}

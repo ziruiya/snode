@@ -34,6 +34,11 @@ func TestUserSpecsFromPanelCarriesBps(t *testing.T) {
 		{ID: 7, UUID: "u-7", SpeedLimit: 100, SpeedLimitBps: 102400},
 		{ID: 8, UUID: "u-8", SpeedLimit: 5},
 	})
+	// F-N-23-05: assert the length first so a regression returning an
+	// empty slice fails as an assertion, not as an index panic.
+	if len(specs) != 2 {
+		t.Fatalf("expected 2 specs, got %d: %+v", len(specs), specs)
+	}
 	if specs[0].SpeedLimitBps != 102400 || specs[0].EffectiveSpeedBps() != 102400 {
 		t.Errorf("spec conversion lost bps: %+v", specs[0])
 	}
