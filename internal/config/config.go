@@ -1,7 +1,7 @@
 package config
 
 import (
-	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -396,6 +396,13 @@ func envFirst(names ...string) string {
 	return ""
 }
 
+// applyEnvOverrides applies environment-variable overrides on top of the
+// file configuration. The non-PANEL_* names (apiHost, apiKey, nodeID, ...)
+// are legacy aliases kept deliberately for one release as documented in
+// README.md ("Legacy environment names ... remain accepted as fallbacks
+// for one release"); PANEL_* names take precedence because envFirst lists
+// them first (F-N-04-28, frozen — removing the aliases would silently
+// break deployments still using them).
 func (c *Config) applyEnvOverrides() {
 	if v := envFirst("PANEL_URL", "apiHost", "API_HOST"); v != "" {
 		c.Panel.URL = v
@@ -406,6 +413,11 @@ func (c *Config) applyEnvOverrides() {
 	if v := envFirst("PANEL_NODE_ID", "nodeID", "NODE_ID"); v != "" {
 		if id, err := strconv.Atoi(v); err == nil {
 			c.Panel.NodeID = id
+		} else {
+			// F-N-04-29: a misspelled/non-numeric override must not fail
+			// silently — the node would otherwise start with the file
+			// value (or 0) and the operator gets no signal.
+			fmt.Fprintf(os.Stderr, "warning: ignoring invalid PANEL_NODE_ID/nodeID value %q: %v\n", v, err)
 		}
 	}
 	if v := envFirst("PANEL_NODE_TYPE", "nodeType", "NODE_TYPE"); v != "" {
@@ -433,6 +445,10 @@ func (c *Config) applyEnvOverrides() {
 				c.Machine = &MachineConfig{}
 			}
 			c.Machine.MachineID = id
+		} else {
+			// F-N-04-30: same silent-drop problem as PANEL_NODE_ID — warn
+			// instead of letting machine mode silently not engage.
+			fmt.Fprintf(os.Stderr, "warning: ignoring invalid MACHINE_ID value %q: %v\n", v, err)
 		}
 	}
 	if v := envFirst("MACHINE_TOKEN"); v != "" {
@@ -450,6 +466,44 @@ func (c *Config) resolveEnvRefs() {
 	if c.Machine != nil && c.Machine.Token == "" && c.Machine.TokenEnv != "" {
 		c.Machine.Token = os.Getenv(c.Machine.TokenEnv)
 	}
+}
+
+// cloneStringMap returns an independent copy of m (nil stays nil).
+// Used wherever a config is derived from another: sharing the map would
+// let one instance's edits leak into its siblings and the parent
+// (F-N-04-31 / F-N-04-42).
+func cloneStringMap(m map[string]string) map[string]string {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+// cloneCustomList copies a []map[string]any list including each entry map,
+// so derived configs do not share mutable entries with their source
+// (F-N-04-31 / F-N-04-42). Values inside each map are kernel-native raw
+// objects; nested containers are shared — the kernel config builders only
+// read them, and the config layer never mutates below the entry map.
+func cloneCustomList(in []map[string]any) []map[string]any {
+	if in == nil {
+		return nil
+	}
+	out := make([]map[string]any, len(in))
+	for i, m := range in {
+		if m == nil {
+			continue
+		}
+		cp := make(map[string]any, len(m))
+		for k, v := range m {
+			cp[k] = v
+		}
+		out[i] = cp
+	}
+	return out
 }
 
 // inheritFrom copies non-zero fields from the parent config into c when c's
@@ -515,12 +569,20 @@ func (c *Config) inheritFrom(parent *Config) {
 		c.Kernel.CustomConfig = parent.Kernel.CustomConfig
 	}
 	if len(c.Kernel.CustomOutbound) == 0 {
-		c.Kernel.CustomOutbound = parent.Kernel.CustomOutbound
+		c.Kernel.CustomOutbound = cloneCustomList(parent.Kernel.CustomOutbound)
 	}
 	if len(c.Kernel.CustomRoute) == 0 {
-		c.Kernel.CustomRoute = parent.Kernel.CustomRoute
+		c.Kernel.CustomRoute = cloneCustomList(parent.Kernel.CustomRoute)
 	}
 	// Cert (NOT cert_dir — derived from config_dir later)
+	// F-N-04-32: capture the child's OWN explicit cert choice before any
+	// inheritance below mutates c.Cert. The AutoTLS guard at the end of
+	// this function must judge the child's explicit configuration, not
+	// values it just inherited from the parent (previously the guard was
+	// computed after inheritance, so a child that merely inherited a
+	// cert_mode from the parent counted as "explicitly configured" and
+	// never inherited the parent's AutoTLS).
+	childHasCertConfig := c.Cert.CertMode != "" || c.Cert.CertFile != "" || c.Cert.CertContent != ""
 	if c.Cert.CertMode == "" {
 		c.Cert.CertMode = parent.Cert.CertMode
 	}
@@ -540,7 +602,7 @@ func (c *Config) inheritFrom(parent *Config) {
 		c.Cert.DNSProvider = parent.Cert.DNSProvider
 	}
 	if len(c.Cert.DNSEnv) == 0 {
-		c.Cert.DNSEnv = parent.Cert.DNSEnv
+		c.Cert.DNSEnv = cloneStringMap(parent.Cert.DNSEnv)
 	}
 	if c.Cert.HTTPPort == 0 {
 		c.Cert.HTTPPort = parent.Cert.HTTPPort
@@ -554,7 +616,7 @@ func (c *Config) inheritFrom(parent *Config) {
 	// Only inherit AutoTLS when the child has no explicit cert configuration.
 	// A child with cert_mode, cert_file, or cert_content explicitly chooses
 	// its own cert strategy — inheriting auto_tls would override that choice.
-	childHasCertConfig := c.Cert.CertMode != "" || c.Cert.CertFile != "" || c.Cert.CertContent != ""
+	// (childHasCertConfig was captured before inheritance above, F-N-04-32.)
 	if !childHasCertConfig && !c.Cert.AutoTLS && parent.Cert.AutoTLS {
 		c.Cert.AutoTLS = parent.Cert.AutoTLS
 	}
@@ -602,6 +664,14 @@ func (c *Config) setDefaultsFrom(baseDir string) {
 		c.WS.DiscoveryInterval = 300
 	}
 	// Node defaults
+	// PushInterval/PullInterval deliberately get NO default here
+	// (F-N-04-33, frozen): 0 is the "unset" sentinel. The service layer
+	// prefers the panel bootstrap values when the config value is 0 and
+	// only then falls back to 60s (internal/service/service.go), and the
+	// machine orchestrator clamps sub-minimum values to 60s
+	// (internal/machine/machine.go applyIntervals). Defaulting them here
+	// would make the config value always win over the panel's bootstrap
+	// values and silently change fleet-wide push/pull cadence.
 	if c.Node.TrackInterval == 0 {
 		c.Node.TrackInterval = 10
 	}
@@ -641,8 +711,15 @@ func (c *Config) AutoInstanceID() (string, error) {
 		return "", err
 	}
 	key := normalized + "|" + mode + "|" + target
-	sum := sha1.Sum([]byte(key))
-	short := hex.EncodeToString(sum[:])[:6]
+	// F-N-04-34: SHA-256 with a 10-hex-char (40-bit) suffix. The previous
+	// SHA-1/6-char (24-bit) suffix collided far too easily across panel
+	// URLs that differ only in scheme or credentials (see normalizeBaseURL
+	// F-N-04-35 handling); validateRoot's duplicate check then rejected
+	// legitimate multi-instance configs. NOTE: this changes every
+	// AutoInstanceID value, and per-instance config_dir is derived from
+	// the ID — see the round-2 build report for the deployment note.
+	sum := sha256.Sum256([]byte(key))
+	short := hex.EncodeToString(sum[:])[:10]
 	return fmt.Sprintf("%s-%s-%s-%s", slug, mode, target, short), nil
 }
 
@@ -659,12 +736,25 @@ func normalizeBaseURL(raw string) (string, string, error) {
 	}
 	u.Scheme = strings.ToLower(u.Scheme)
 	u.Host = strings.ToLower(u.Host)
-	u.RawQuery = ""
-	u.Fragment = ""
 	pathPart := strings.TrimSuffix(u.EscapedPath(), "/")
 	normalized := u.Scheme + "://" + u.Host
 	if pathPart != "" && pathPart != "/" {
 		normalized += pathPart
+	}
+	// F-N-04-35: userinfo, query and fragment used to be silently dropped
+	// before hashing, so panel URLs differing only in those components
+	// normalized to the same string and could only be told apart by the
+	// short hash suffix. Fold them into the normalized key material so
+	// such URLs hash differently. (Plain URLs without those components
+	// are byte-identical to the previous normalization.)
+	if u.User != nil {
+		normalized += "|user=" + u.User.String()
+	}
+	if u.RawQuery != "" {
+		normalized += "?" + u.RawQuery
+	}
+	if u.Fragment != "" {
+		normalized += "#" + u.Fragment
 	}
 	slugBase := u.Host
 	if pathPart != "" && pathPart != "/" {
@@ -790,10 +880,17 @@ func (c *Config) validate() error {
 		if len(c.Nodes) == 0 && c.Panel.NodeID <= 0 {
 			return fmt.Errorf("panel.node_id must be positive (or use 'nodes:' for multi-node)")
 		}
+		seenNodeIDs := make(map[int]int, len(c.Nodes))
 		for i, n := range c.Nodes {
 			if n.NodeID <= 0 {
 				return fmt.Errorf("nodes[%d].node_id must be positive", i)
 			}
+			// F-N-04-39: duplicate node_id used to pass Load/validate and
+			// only surfaced if ValidateStartupLayout happened to run.
+			if prev, dup := seenNodeIDs[n.NodeID]; dup {
+				return fmt.Errorf("nodes[%d].node_id %d duplicates nodes[%d]", i, n.NodeID, prev)
+			}
+			seenNodeIDs[n.NodeID] = i
 		}
 	}
 	switch c.Kernel.Type {
@@ -806,6 +903,16 @@ func (c *Config) validate() error {
 	}
 	if err := c.validateCertConfig(); err != nil {
 		return err
+	}
+	// F-N-04-38: port ranges. 0 is meaningful for both (HealthPort 0 =
+	// disabled; HTTPPort 0 = unset, defaulted to 80 by setDefaultsFrom),
+	// but negative or >65535 values used to pass validation and only fail
+	// later at listen time.
+	if c.HealthPort < 0 || c.HealthPort > 65535 {
+		return fmt.Errorf("health_port must be between 0 and 65535, got %d", c.HealthPort)
+	}
+	if c.Cert.HTTPPort < 0 || c.Cert.HTTPPort > 65535 {
+		return fmt.Errorf("cert.http_port must be between 0 and 65535, got %d", c.Cert.HTTPPort)
 	}
 	return c.validateTimers()
 }
@@ -908,7 +1015,15 @@ func (c *Config) ExpandNodes() []*Config {
 
 	result := make([]*Config, 0, len(c.Nodes))
 	for _, entry := range c.Nodes {
-		nodeCfg := *c // shallow copy — safe because slices/maps are not mutated
+		nodeCfg := *c // shallow copy of scalar fields
+		// F-N-04-42: the old comment claimed the shallow copy was "safe
+		// because slices/maps are not mutated" — nothing outside this
+		// function enforces that premise. Give every derived config its
+		// own copies of the mutable containers so one node's edits cannot
+		// leak into its siblings or the parent config.
+		nodeCfg.Kernel.CustomOutbound = cloneCustomList(c.Kernel.CustomOutbound)
+		nodeCfg.Kernel.CustomRoute = cloneCustomList(c.Kernel.CustomRoute)
+		nodeCfg.Cert.DNSEnv = cloneStringMap(c.Cert.DNSEnv)
 		nodeCfg.Nodes = nil
 		nodeCfg.Panel.NodeID = entry.NodeID
 		// F-N-04-40: NodeEntry.NodeType is optional (omitempty); only a
@@ -1035,12 +1150,14 @@ func InitLogger(cfg LogConfig) {
 		useColor = term.IsTerminal(int(os.Stderr.Fd()))
 	default:
 		dir := filepath.Dir(cfg.Output)
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		// F-N-04-44: log dirs/files hold operational details; keep them
+		// owner-only instead of world-readable (was 0o755 / 0o644).
+		if err := os.MkdirAll(dir, 0o750); err != nil {
 			fmt.Fprintf(os.Stderr, "failed to create log dir, falling back to stdout: %v\n", err)
 			w = os.Stdout
 			useColor = term.IsTerminal(int(os.Stdout.Fd()))
 		} else {
-			f, err := os.OpenFile(cfg.Output, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+			f, err := os.OpenFile(cfg.Output, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "failed to open log file, falling back to stdout: %v\n", err)
 				w = os.Stdout

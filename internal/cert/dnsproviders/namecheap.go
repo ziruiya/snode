@@ -2,6 +2,7 @@ package dnsproviders
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"strings"
 
@@ -9,49 +10,18 @@ import (
 	"github.com/libdns/namecheap"
 )
 
-// F-N-04-18: NAMECHEAP_API_ENDPOINT is taken from dns_env, which is
-// panel-supplied configuration. Without validation the Namecheap API
-// key and user would be sent to an arbitrary third-party endpoint
-// (over plaintext http if so configured). Only the official
-// production and sandbox HTTPS endpoints are accepted.
-var namecheapAllowedHosts = map[string]bool{
-	"api.namecheap.com":         true,
-	"api.sandbox.namecheap.com": true,
-}
-
-func validateNamecheapEndpoint(raw string) (string, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return "", nil // empty = libdns default (official endpoint)
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return "", fmt.Errorf("namecheap: invalid NAMECHEAP_API_ENDPOINT %q: %w", raw, err)
-	}
-	if u.Scheme != "https" {
-		return "", fmt.Errorf("namecheap: NAMECHEAP_API_ENDPOINT must use https, got %q", raw)
-	}
-	if u.User != nil {
-		return "", fmt.Errorf("namecheap: NAMECHEAP_API_ENDPOINT must not contain userinfo")
-	}
-	if !namecheapAllowedHosts[strings.ToLower(u.Hostname())] {
-		return "", fmt.Errorf("namecheap: NAMECHEAP_API_ENDPOINT host %q is not an official Namecheap endpoint", u.Hostname())
-	}
-	return raw, nil
-}
-
 func init() {
 	Register(&Provider{
 		Names:   []string{"namecheap"},
-		EnvVars: []string{"NAMECHEAP_API_KEY", "NAMECHEAP_API_USER", "NAMECHEAP_CLIENT_IP"},
+		EnvVars: []string{"NAMECHEAP_API_KEY", "NAMECHEAP_API_USER", "NAMECHEAP_USER", "NAMECHEAP_CLIENT_IP", "NAMECHEAP_API_ENDPOINT"},
 		Build: func(env map[string]string) (certmagic.DNSProvider, error) {
 			apiKey := firstOf(env, "NAMECHEAP_API_KEY")
 			user := firstOf(env, "NAMECHEAP_API_USER", "NAMECHEAP_USER")
 			if apiKey == "" || user == "" {
-				return nil, missingEnvErr("namecheap", "NAMECHEAP_API_KEY", "NAMECHEAP_API_USER")
+				return nil, missingAllEnvErr("namecheap", "NAMECHEAP_API_KEY", "NAMECHEAP_API_USER")
 			}
-			endpoint, err := validateNamecheapEndpoint(firstOf(env, "NAMECHEAP_API_ENDPOINT"))
-			if err != nil {
+			endpoint := firstOf(env, "NAMECHEAP_API_ENDPOINT")
+			if err := validateNamecheapEndpoint(endpoint); err != nil {
 				return nil, err
 			}
 			return &namecheap.Provider{
@@ -62,4 +32,38 @@ func init() {
 			}, nil
 		},
 	})
+}
+
+// validateNamecheapEndpoint guards the credential-bearing Namecheap API
+// endpoint (F-N-04-18). The provider sends APIKey+User to this endpoint, so
+// an unvalidated dns_env value could exfiltrate those credentials to an
+// arbitrary third party (in cleartext over http). Accepted forms:
+//   - empty (libdns default: https://api.namecheap.com/xml.response)
+//   - https on namecheap.com or a subdomain (covers api.sandbox.namecheap.com)
+//   - http/https on a loopback host (local test servers only)
+func validateNamecheapEndpoint(endpoint string) error {
+	if endpoint == "" {
+		return nil
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("dns provider %q: invalid NAMECHEAP_API_ENDPOINT %q", "namecheap", endpoint)
+	}
+	if u.User != nil {
+		return fmt.Errorf("dns provider %q: NAMECHEAP_API_ENDPOINT must not contain userinfo", "namecheap")
+	}
+	host := strings.ToLower(u.Hostname())
+	if ip := net.ParseIP(host); (ip != nil && ip.IsLoopback()) || host == "localhost" {
+		if u.Scheme == "http" || u.Scheme == "https" {
+			return nil
+		}
+		return fmt.Errorf("dns provider %q: NAMECHEAP_API_ENDPOINT scheme must be http or https", "namecheap")
+	}
+	if u.Scheme != "https" {
+		return fmt.Errorf("dns provider %q: NAMECHEAP_API_ENDPOINT must use https (credentials are sent to this endpoint)", "namecheap")
+	}
+	if host != "namecheap.com" && !strings.HasSuffix(host, ".namecheap.com") {
+		return fmt.Errorf("dns provider %q: NAMECHEAP_API_ENDPOINT host %q is not a namecheap.com endpoint (credentials would be sent to a third party)", "namecheap", host)
+	}
+	return nil
 }

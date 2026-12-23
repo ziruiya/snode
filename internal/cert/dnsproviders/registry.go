@@ -46,14 +46,28 @@ func Register(p *Provider) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
+	// Validate every name BEFORE writing any of them (F-N-04-21): the
+	// previous loop wrote names one by one and panicked mid-way on a
+	// duplicate/empty later name, leaving the registry in an inconsistent
+	// half-registered state (names present in `registry` but the provider
+	// never appended to `ordered`).
+	keys := make([]string, 0, len(p.Names))
+	seen := make(map[string]struct{}, len(p.Names))
 	for _, n := range p.Names {
 		key := strings.ToLower(strings.TrimSpace(n))
 		if key == "" {
 			panic("dns provider registry: empty provider name")
 		}
+		if _, dup := seen[key]; dup {
+			panic(fmt.Sprintf("dns provider registry: duplicate name %q", key))
+		}
+		seen[key] = struct{}{}
 		if _, exists := registry[key]; exists {
 			panic(fmt.Sprintf("dns provider registry: duplicate name %q", key))
 		}
+		keys = append(keys, key)
+	}
+	for _, key := range keys {
 		registry[key] = p
 	}
 	ordered = append(ordered, p)

@@ -63,9 +63,15 @@ func TestRegistryRejectsUnknown(t *testing.T) {
 func TestProvidersValidateMissingEnv(t *testing.T) {
 	excluded := map[string]bool{
 		"route53":        true,
-		"azure":          true, // partially excluded — actually still requires sub+rg
 		"googleclouddns": true, // requires GCE_PROJECT
 	}
+	// azure is NOT excluded (F-N-04-22): azure.go requires subscription +
+	// resource group and returns missingAllEnvErr without them, so the
+	// empty-env behaviour is testable and is covered by the loop below.
+	// (route53 genuinely builds with empty env via the ambient AWS chain;
+	// googleclouddns stays excluded here because its project requirement is
+	// covered by TestR2P3015GoogleCloudDNSRequiresProject in the round-2
+	// test file.)
 	for _, p := range List() {
 		canonical := p.Names[0]
 		if excluded[canonical] {

@@ -8,11 +8,11 @@ import (
 func init() {
 	Register(&Provider{
 		Names:   []string{"vultr"},
-		EnvVars: []string{"VULTR_API_TOKEN"},
+		EnvVars: []string{"VULTR_API_TOKEN", "VULTR_API_KEY"},
 		Build: func(env map[string]string) (certmagic.DNSProvider, error) {
 			token := firstOf(env, "VULTR_API_TOKEN", "VULTR_API_KEY")
 			if token == "" {
-				return nil, missingEnvErr("vultr", "VULTR_API_TOKEN")
+				return nil, missingEnvErr("vultr", "VULTR_API_TOKEN", "VULTR_API_KEY")
 			}
 			return &vultr.Provider{APIToken: token}, nil
 		},

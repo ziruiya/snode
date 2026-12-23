@@ -16,7 +16,7 @@ func init() {
 			appSecret := firstOf(env, "OVH_APPLICATION_SECRET")
 			consumerKey := firstOf(env, "OVH_CONSUMER_KEY")
 			if appKey == "" || appSecret == "" || consumerKey == "" {
-				return nil, missingEnvErr("ovh", "OVH_APPLICATION_KEY", "OVH_APPLICATION_SECRET", "OVH_CONSUMER_KEY")
+				return nil, missingAllEnvErr("ovh", "OVH_APPLICATION_KEY", "OVH_APPLICATION_SECRET", "OVH_CONSUMER_KEY")
 			}
 			return &ovh.Provider{
 				Endpoint:          firstOf(env, "OVH_ENDPOINT"),

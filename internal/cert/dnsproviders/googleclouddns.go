@@ -8,11 +8,11 @@ import (
 func init() {
 	Register(&Provider{
 		Names:   []string{"googleclouddns", "gcp", "gcloud"},
-		EnvVars: []string{"GCE_PROJECT", "GCE_SERVICE_ACCOUNT_FILE"},
+		EnvVars: []string{"GCE_PROJECT", "GOOGLE_PROJECT_ID", "GCP_PROJECT", "GCE_SERVICE_ACCOUNT_FILE", "GOOGLE_APPLICATION_CREDENTIALS"},
 		Build: func(env map[string]string) (certmagic.DNSProvider, error) {
 			project := firstOf(env, "GCE_PROJECT", "GOOGLE_PROJECT_ID", "GCP_PROJECT")
 			if project == "" {
-				return nil, missingEnvErr("googleclouddns", "GCE_PROJECT")
+				return nil, missingEnvErr("googleclouddns", "GCE_PROJECT", "GOOGLE_PROJECT_ID", "GCP_PROJECT")
 			}
 			// ServiceAccountJSON may be a file path OR a raw JSON blob; when
 			// empty, the default Google credential chain is used.

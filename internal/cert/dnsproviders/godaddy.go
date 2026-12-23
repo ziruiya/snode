@@ -8,7 +8,7 @@ import (
 func init() {
 	Register(&Provider{
 		Names:   []string{"godaddy"},
-		EnvVars: []string{"GODADDY_API_TOKEN"},
+		EnvVars: []string{"GODADDY_API_TOKEN", "GODADDY_API_KEY", "GODADDY_API_SECRET"},
 		Build: func(env map[string]string) (certmagic.DNSProvider, error) {
 			// GoDaddy auth header format: "sso-key KEY:SECRET"
 			// Pass the full "KEY:SECRET" pair via GODADDY_API_TOKEN, OR set

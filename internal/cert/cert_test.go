@@ -9,7 +9,6 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -171,7 +170,6 @@ func TestLoadPEMFromStorage_RejectsMismatchedPair(t *testing.T) {
 	if m.HasCert() {
 		t.Error("manager should not store invalid pair")
 	}
-	_ = filepath.Join(dir, "stub")
 }
 
 // TestACMEFingerprint covers the config-equality logic that decides whether

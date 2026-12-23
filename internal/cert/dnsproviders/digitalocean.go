@@ -8,11 +8,11 @@ import (
 func init() {
 	Register(&Provider{
 		Names:   []string{"digitalocean", "do"},
-		EnvVars: []string{"DO_AUTH_TOKEN", "DIGITALOCEAN_TOKEN"},
+		EnvVars: []string{"DO_AUTH_TOKEN", "DIGITALOCEAN_TOKEN", "DIGITALOCEAN_API_TOKEN"},
 		Build: func(env map[string]string) (certmagic.DNSProvider, error) {
 			token := firstOf(env, "DO_AUTH_TOKEN", "DIGITALOCEAN_TOKEN", "DIGITALOCEAN_API_TOKEN")
 			if token == "" {
-				return nil, missingEnvErr("digitalocean", "DO_AUTH_TOKEN")
+				return nil, missingEnvErr("digitalocean", "DO_AUTH_TOKEN", "DIGITALOCEAN_TOKEN", "DIGITALOCEAN_API_TOKEN")
 			}
 			return &digitalocean.Provider{APIToken: token}, nil
 		},

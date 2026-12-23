@@ -8,11 +8,11 @@ import (
 func init() {
 	Register(&Provider{
 		Names:   []string{"linode"},
-		EnvVars: []string{"LINODE_TOKEN"},
+		EnvVars: []string{"LINODE_TOKEN", "LINODE_API_TOKEN"},
 		Build: func(env map[string]string) (certmagic.DNSProvider, error) {
 			token := firstOf(env, "LINODE_TOKEN", "LINODE_API_TOKEN")
 			if token == "" {
-				return nil, missingEnvErr("linode", "LINODE_TOKEN")
+				return nil, missingEnvErr("linode", "LINODE_TOKEN", "LINODE_API_TOKEN")
 			}
 			return &linode.Provider{APIToken: token}, nil
 		},

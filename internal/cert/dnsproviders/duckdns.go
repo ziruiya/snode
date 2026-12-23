@@ -8,11 +8,11 @@ import (
 func init() {
 	Register(&Provider{
 		Names:   []string{"duckdns"},
-		EnvVars: []string{"DUCKDNS_TOKEN"},
+		EnvVars: []string{"DUCKDNS_TOKEN", "DUCKDNS_API_TOKEN", "DUCKDNS_OVERRIDE_DOMAIN"},
 		Build: func(env map[string]string) (certmagic.DNSProvider, error) {
 			token := firstOf(env, "DUCKDNS_TOKEN", "DUCKDNS_API_TOKEN")
 			if token == "" {
-				return nil, missingEnvErr("duckdns", "DUCKDNS_TOKEN")
+				return nil, missingEnvErr("duckdns", "DUCKDNS_TOKEN", "DUCKDNS_API_TOKEN")
 			}
 			return &duckdns.Provider{
 				APIToken:       token,
