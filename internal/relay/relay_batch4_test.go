@@ -78,14 +78,24 @@ func TestLoadStateRebasesReportedAndDropsPoisonedBatches(t *testing.T) {
 // NODE-001 (in-flush guard): if a delta ever computes negative
 // mid-process, no batch is emitted and the watermark is rebased.
 func TestFlushNeverEmitsNegativeBatch(t *testing.T) {
+	// F-N-26-03: the oracle is a recording client, not a nil one.
+	// With a nil client a regression that DID emit the negative
+	// batch would surface as a panic inside flush, masking the real
+	// failure point; the recording client makes any emitted batch
+	// directly assertable.
+	client := &batch5Panel{}
 	m := NewManager(nil, 99, t.TempDir())
+	m.client = client
 	m.state = &diskState{
 		Banked:   map[string]counters{"RL000001": {In: 100}},
 		Reported: map[string]counters{"RL000001": {In: 150}},
 		NextSeq:  map[string]int64{},
 	}
-	m.flushTrafficContext(context.Background()) // nil client: must not be reached with any batch
+	m.flushTrafficContext(context.Background())
 
+	if len(client.posts) != 0 {
+		t.Fatalf("flush posted %v, want no (negative) batch emitted", client.posts)
+	}
 	if len(m.state.Pending) != 0 {
 		t.Fatalf("Pending = %+v, want no (negative) batch created", m.state.Pending)
 	}
@@ -349,27 +359,51 @@ func TestStagedRuntimeDoesNotForwardUntilServed(t *testing.T) {
 
 	// The socket is bound (kernel backlog completes the handshake)
 	// but nothing may be forwarded before the commit point serves it.
+	// F-N-26-01: the pre-commit oracle is structural, not a timed
+	// read window — a staged runtime is not registered as running
+	// and none of its services has finished (Serve is only started
+	// by serveRuntimeLocked). A zero-wait probe then catches any
+	// reply that is ALREADY buffered, and the post-serve read of
+	// the queued bytes proves the connection was merely backlogged.
+	m.mu.Lock()
+	_, registered := m.running[spec.RuleCode]
+	m.mu.Unlock()
+	if registered {
+		t.Fatal("staged runtime registered as running before commit")
+	}
+	for _, ref := range rt.services {
+		if ref.done.Load() {
+			t.Fatal("staged service finished before commit — Serve must not run before serveRuntimeLocked")
+		}
+	}
 	addr := fmt.Sprintf("127.0.0.1:%d", relayPort)
 	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
 	if err != nil {
 		t.Fatalf("dial staged listener: %v", err)
 	}
-	_ = conn.SetDeadline(time.Now().Add(400 * time.Millisecond))
+	defer conn.Close()
 	if _, err := conn.Write([]byte("early")); err != nil {
 		t.Fatalf("write to staged listener: %v", err)
 	}
+	_ = conn.SetReadDeadline(time.Now()) // zero-wait: only already-buffered bytes can be read
 	buf := make([]byte, 32)
 	n, _ := conn.Read(buf)
-	_ = conn.Close()
 	if n > 0 {
 		t.Fatalf("staged runtime forwarded %q before commit — staging must not serve", buf[:n])
 	}
+	_ = conn.SetReadDeadline(time.Time{})
 
 	m.mu.Lock()
 	err = m.serveRuntimeLocked(rt)
 	m.mu.Unlock()
 	if err != nil {
 		t.Fatalf("serveRuntimeLocked: %v", err)
+	}
+	// The bytes queued while staged are forwarded only now.
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	n, err = conn.Read(buf)
+	if err != nil || string(buf[:n]) != "S:early" {
+		t.Fatalf("queued staged bytes after serve = %q, %v; want S:early", buf[:n], err)
 	}
 	if got := tcpRoundTrip(t, addr, "after-commit"); got != "S:after-commit" {
 		t.Fatalf("after serve, echo = %q, want S:after-commit", got)
@@ -417,6 +451,15 @@ func TestFailedApplyLeavesStagedRuleSilent(t *testing.T) {
 
 	// The first rule was staged before the failure: its listener must
 	// have been torn down, not left serving an uncommitted ruleset.
+	// F-N-26-02: the strong oracle is bind-back — a residual listener
+	// that is bound but neither forwarding nor registered would be
+	// invisible to the dial/read probe below, but it cannot survive
+	// an immediate re-bind of the same port.
+	rebind, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", goodPort))
+	if err != nil {
+		t.Fatalf("failed apply left a residual listener bound on the staged rule's port: %v", err)
+	}
+	rebind.Close()
 	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", goodPort), time.Second)
 	if err == nil {
 		_ = conn.SetDeadline(time.Now().Add(300 * time.Millisecond))

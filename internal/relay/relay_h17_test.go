@@ -2,20 +2,27 @@ package relay
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
-	coreservice "github.com/go-gost/core/service"
 	"github.com/ziruiya/xboard-node/internal/panel"
 )
 
-type h17Service struct {
-	coreservice.Service
-}
+// h17Service is a stand-alone coreservice.Service double
+// (F-N-26-09): every interface method is implemented explicitly —
+// no embedded nil interface — so any call the code under test makes
+// gets a defined result instead of a nil-pointer panic.
+type h17Service struct{}
 
-func (h17Service) Close() error { return nil }
+func (h17Service) Serve() error {
+	return errors.New("h17Service: Serve is not used by held-state fixtures")
+}
+func (h17Service) Addr() net.Addr { return &net.TCPAddr{IP: net.ParseIP("127.0.0.1")} }
+func (h17Service) Close() error   { return nil }
 
 func newH17Fixture(t *testing.T) (*Manager, *batch5Panel, panel.RelayRule, panel.RelayRule) {
 	t.Helper()
@@ -258,4 +265,40 @@ func TestH17RealSwapRecoversHeldRuleAfterBackoff(t *testing.T) {
 	if m.running[normal.RuleCode] != normalRuntime || !normalRuntime.healthy() {
 		t.Fatal("normal rule runtime was restarted during held-rule recovery")
 	}
+}
+
+// TestH17HeldFromRealCrashPath covers the transition the other H17
+// tests synthesize (F-N-26-08): here the held state is reached
+// through the genuine crash-time path — serveRule records each
+// failed Serve via noteSuspect — instead of injecting done/restarts
+// directly.
+func TestH17HeldFromRealCrashPath(t *testing.T) {
+	m, client, held, normal := newH17Fixture(t)
+	m.mu.Lock()
+	rt := m.running[held.RuleCode]
+	m.mu.Unlock()
+	if rt == nil {
+		t.Fatal("fixture has no runtime for the held rule")
+	}
+	for i := 0; i < 5; i++ {
+		ref := &svcRef{name: held.RuleCode, svc: batch5FailedService{}}
+		rt.services = []*svcRef{ref}
+		m.serveRule(rt, ref)
+	}
+	if !crashBackoffExceeded(rt, time.Now()) {
+		t.Fatal("real crash path did not reach crash backoff")
+	}
+	if rt.healthy() {
+		t.Fatal("crashed runtime still reports healthy")
+	}
+	// The crash-time suspect path fired on the way: the first crash
+	// produced the version-1 failure ACK through noteSuspect.
+	if len(client.acks) != 2 || client.acks[1].version != 1 || client.acks[1].applied ||
+		!strings.Contains(client.acks[1].err, "runtime failure") {
+		t.Fatalf("crash-time suspect ACK missing on the real path: %v", client.acks)
+	}
+	client.doc = h17Document(2, held, normal)
+	m.syncOnce(context.Background())
+	requireH17Ack(t, client, 3, batch5Ack{version: 2, err: "held:" + held.RuleCode})
+	requireH17Applied(t, m, 1)
 }

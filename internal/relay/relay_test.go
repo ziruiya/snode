@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -19,15 +20,16 @@ import (
 // ─── mock panel ──────────────────────────────────────────────────────
 
 type mockPanel struct {
-	mu       sync.Mutex
-	version  int
-	hash     string
-	doc      *panel.RelayDocument
-	acks     []map[string]any
-	booked   map[string]bool // batch_id -> booked
-	totIn    int64
-	totOut   int64
-	totConns int64
+	mu         sync.Mutex
+	version    int
+	hash       string
+	doc        *panel.RelayDocument
+	acks       []map[string]any
+	decodeErrs []error
+	booked     map[string]bool // batch_id -> booked
+	totIn      int64
+	totOut     int64
+	totConns   int64
 }
 
 func (p *mockPanel) setDoc(version int, doc *panel.RelayDocument) {
@@ -53,7 +55,17 @@ func (p *mockPanel) handler() http.Handler {
 	})
 	mux.HandleFunc("/api/v2/server/machine/relay/ack", func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		// F-N-26-13: a malformed body must not be silently treated
+		// as an empty ACK — record the decode error and answer 400
+		// like a real panel, so a client serialization regression
+		// fails loudly instead of being booked as an empty body.
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			p.mu.Lock()
+			p.decodeErrs = append(p.decodeErrs, err)
+			p.mu.Unlock()
+			http.Error(w, "bad ack body", http.StatusBadRequest)
+			return
+		}
 		p.mu.Lock()
 		p.acks = append(p.acks, body)
 		p.mu.Unlock()
@@ -63,7 +75,13 @@ func (p *mockPanel) handler() http.Handler {
 		var body struct {
 			Batches []panel.RelayTrafficBatch `json:"batches"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			p.mu.Lock()
+			p.decodeErrs = append(p.decodeErrs, err)
+			p.mu.Unlock()
+			http.Error(w, "bad traffic body", http.StatusBadRequest)
+			return
+		}
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		accepted, duplicates := 0, 0
@@ -86,6 +104,27 @@ func (p *mockPanel) handler() http.Handler {
 	return mux
 }
 
+// decodeErrors returns every request-body decode error the mock
+// panel has recorded (F-N-26-13).
+func (p *mockPanel) decodeErrors() []error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]error(nil), p.decodeErrs...)
+}
+
+// ackVersion extracts an ACK's version with a checked assertion
+// (F-N-26-11): a missing or mistyped version fails the test at the
+// assertion instead of panicking mid-expression and masking the
+// real failure point.
+func ackVersion(t *testing.T, ack map[string]any) int {
+	t.Helper()
+	v, ok := ack["version"].(float64)
+	if !ok {
+		t.Fatalf("ack version = %v (%T), want a JSON number in ack %v", ack["version"], ack["version"], ack)
+	}
+	return int(v)
+}
+
 func (p *mockPanel) lastAck() map[string]any {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -103,14 +142,33 @@ func (p *mockPanel) totals() (int64, int64, int64) {
 
 // ─── echo servers ────────────────────────────────────────────────────
 
+var handedPortsMu sync.Mutex
+var handedPorts = make(map[int]bool)
+
+// freePort returns a currently-free loopback port that this process
+// has never handed out before (F-N-26-10). A port-number API cannot
+// fully eliminate the close-then-rebind window — another process can
+// still claim the port in between — but never handing the same port
+// out twice removes the in-process collision source: a sibling test
+// or an earlier staged runtime in this package holding a port that a
+// later caller was just given.
 func freePort(t *testing.T) int {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	for {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		ln.Close()
+		handedPortsMu.Lock()
+		if !handedPorts[port] {
+			handedPorts[port] = true
+			handedPortsMu.Unlock()
+			return port
+		}
+		handedPortsMu.Unlock()
 	}
-	defer ln.Close()
-	return ln.Addr().(*net.TCPAddr).Port
 }
 
 // startEcho runs a TCP echo and a UDP echo on the same port; the TCP
@@ -264,7 +322,7 @@ func TestAddRuleDoesNotDisturbExisting(t *testing.T) {
 	})
 	m.syncOnce(ctx)
 	ack := mp.lastAck()
-	if ack == nil || ack["applied"] != true || int(ack["version"].(float64)) != 2 {
+	if ack == nil || ack["applied"] != true || ackVersion(t, ack) != 2 {
 		t.Fatalf("v2 ack = %v, want applied v2", ack)
 	}
 	if got := tcpRoundTrip(t, addrA, "second"); got != "E:second" {
@@ -274,13 +332,24 @@ func TestAddRuleDoesNotDisturbExisting(t *testing.T) {
 	if got := tcpRoundTrip(t, addrB, "bee"); got != "E:bee" {
 		t.Fatalf("rule B echo = %q, want E:bee", got)
 	}
-	// No failure ack may follow: give async serve goroutines a moment,
-	// then a same-version sync must stay clean (no suspect ack).
-	time.Sleep(400 * time.Millisecond)
+	// No failure ack may follow. F-N-26-12: instead of sleeping a
+	// fixed window and hoping an async serve failure lands inside
+	// it, assert on the state such a failure would have changed —
+	// serve failures during apply are surfaced synchronously by
+	// serveRuntimeLocked, and a post-commit crash is recorded in
+	// the manager's suspect state and the runtime's health.
 	m.syncOnce(ctx)
 	ack = mp.lastAck()
 	if ack != nil && ack["applied"] == false {
 		t.Fatalf("unexpected failure ack after adding rule B: %v", ack)
+	}
+	if m.suspectNoted {
+		t.Fatal("a serve failure was recorded as suspect after adding rule B")
+	}
+	for code, rt := range m.running {
+		if !rt.healthy() {
+			t.Fatalf("runtime %s is unhealthy after adding rule B", code)
+		}
 	}
 }
 
@@ -338,7 +407,7 @@ func TestApplyFailureKeepsOldRuleServing(t *testing.T) {
 	mp.setDoc(2, doc(mkRule(portB)))
 	m.syncOnce(ctx)
 	ack := mp.lastAck()
-	if ack == nil || ack["applied"] != false || int(ack["version"].(float64)) != 2 {
+	if ack == nil || ack["applied"] != false || ackVersion(t, ack) != 2 {
 		t.Fatalf("v2 ack = %v, want failed v2", ack)
 	}
 	// ...and the old rule must still be serving on portA.
@@ -350,7 +419,7 @@ func TestApplyFailureKeepsOldRuleServing(t *testing.T) {
 	mp.setDoc(3, doc(mkRule(portC)))
 	m.syncOnce(ctx)
 	ack = mp.lastAck()
-	if ack == nil || ack["applied"] != true || int(ack["version"].(float64)) != 3 {
+	if ack == nil || ack["applied"] != true || ackVersion(t, ack) != 3 {
 		t.Fatalf("v3 ack = %v, want applied v3", ack)
 	}
 	addrC := fmt.Sprintf("127.0.0.1:%d", portC)
@@ -418,7 +487,7 @@ func TestApplySameListenFailureRestoresOldRule(t *testing.T) {
 	mp.setDoc(2, doc(mkRule("both", echoPortB)))
 	m.syncOnce(ctx)
 	ack := mp.lastAck()
-	if ack == nil || ack["applied"] != false || int(ack["version"].(float64)) != 2 {
+	if ack == nil || ack["applied"] != false || ackVersion(t, ack) != 2 {
 		t.Fatalf("v2 ack = %v, want failed v2", ack)
 	}
 	// The old runtime must have been restored: old target, old transport.
@@ -430,7 +499,7 @@ func TestApplySameListenFailureRestoresOldRule(t *testing.T) {
 	mp.setDoc(3, doc(mkRule("tcp", echoPortB)))
 	m.syncOnce(ctx)
 	ack = mp.lastAck()
-	if ack == nil || ack["applied"] != true || int(ack["version"].(float64)) != 3 {
+	if ack == nil || ack["applied"] != true || ackVersion(t, ack) != 3 {
 		t.Fatalf("v3 ack = %v, want applied v3", ack)
 	}
 	if got := tcpRoundTrip(t, addr, "three"); got != "B:three" {
@@ -498,7 +567,7 @@ func TestApplyMultiRuleFailureLeavesNoPartialRuleset(t *testing.T) {
 	mp.setDoc(2, doc(ruleA, ruleB, ruleC))
 	m.syncOnce(ctx)
 	ack := mp.lastAck()
-	if ack == nil || ack["applied"] != false || int(ack["version"].(float64)) != 2 {
+	if ack == nil || ack["applied"] != false || ackVersion(t, ack) != 2 {
 		t.Fatalf("v2 ack = %v, want failed v2", ack)
 	}
 	// The good new rule from the failed document must NOT be serving:
@@ -577,7 +646,7 @@ func TestApplyMultiSwapFailureKeepsAllOldRules(t *testing.T) {
 	mp.setDoc(2, doc(mkRule("RL000311", portA2), mkRule("RL000312", portB2)))
 	m.syncOnce(ctx)
 	ack := mp.lastAck()
-	if ack == nil || ack["applied"] != false || int(ack["version"].(float64)) != 2 {
+	if ack == nil || ack["applied"] != false || ackVersion(t, ack) != 2 {
 		t.Fatalf("v2 ack = %v, want failed v2", ack)
 	}
 	// BOTH rules must still serve on their original ports...
@@ -657,7 +726,7 @@ func TestApplyMultiOverlapSwapFailureReversesCompletedSwaps(t *testing.T) {
 	mp.setDoc(2, doc(mkRule("RL000321", portR1, "tcp", echoB), mkRule("RL000322", portR2, "both", echoB)))
 	m.syncOnce(ctx)
 	ack := mp.lastAck()
-	if ack == nil || ack["applied"] != false || int(ack["version"].(float64)) != 2 {
+	if ack == nil || ack["applied"] != false || ackVersion(t, ack) != 2 {
 		t.Fatalf("v2 ack = %v, want failed v2", ack)
 	}
 	// Rule 1's completed swap must have been REVERSED: old target A.
@@ -674,7 +743,7 @@ func TestApplyMultiOverlapSwapFailureReversesCompletedSwaps(t *testing.T) {
 	mp.setDoc(3, doc(mkRule("RL000321", portR1, "tcp", echoB), mkRule("RL000322", portR2, "tcp", echoB)))
 	m.syncOnce(ctx)
 	ack = mp.lastAck()
-	if ack == nil || ack["applied"] != true || int(ack["version"].(float64)) != 3 {
+	if ack == nil || ack["applied"] != true || ackVersion(t, ack) != 3 {
 		t.Fatalf("v3 ack = %v, want applied v3", ack)
 	}
 	if got := tcpRoundTrip(t, addr1, "three"); got != "B:three" {
@@ -716,7 +785,7 @@ func TestManagerEndToEnd(t *testing.T) {
 	})
 	m.syncOnce(ctx)
 	ack := mp.lastAck()
-	if ack == nil || ack["applied"] != true || int(ack["version"].(float64)) != 1 {
+	if ack == nil || ack["applied"] != true || ackVersion(t, ack) != 1 {
 		t.Fatalf("v1 ack = %v, want applied v1", ack)
 	}
 
@@ -767,7 +836,7 @@ func TestManagerEndToEnd(t *testing.T) {
 	})
 	m.syncOnce(ctx)
 	ack = mp.lastAck()
-	if ack == nil || ack["applied"] != true || int(ack["version"].(float64)) != 2 {
+	if ack == nil || ack["applied"] != true || ackVersion(t, ack) != 2 {
 		t.Fatalf("v2 ack = %v, want applied v2", ack)
 	}
 	if got := tcpRoundTrip(t, relayAddr, "again"); got != "B:again" {
@@ -822,7 +891,7 @@ func TestManagerEndToEnd(t *testing.T) {
 		t.Fatal("drain apply did not complete after held conn closed")
 	}
 	ack = mp.lastAck()
-	if ack == nil || ack["applied"] != true || int(ack["version"].(float64)) != 3 {
+	if ack == nil || ack["applied"] != true || ackVersion(t, ack) != 3 {
 		t.Fatalf("v3 ack = %v, want applied v3", ack)
 	}
 	// Final traffic flush must not error and books the drain-period bytes.
@@ -830,5 +899,25 @@ func TestManagerEndToEnd(t *testing.T) {
 	in3, _, _ := mp.totals()
 	if in3 <= in {
 		t.Fatalf("drain-period traffic not booked: in %d -> %d", in, in3)
+	}
+	if errs := mp.decodeErrors(); len(errs) > 0 {
+		t.Fatalf("mock panel recorded request decode errors: %v", errs)
+	}
+}
+
+func TestMockPanelRecordsDecodeErrors(t *testing.T) {
+	mp := &mockPanel{booked: make(map[string]bool)}
+	srv := httptest.NewServer(mp.handler())
+	defer srv.Close()
+	resp, err := http.Post(srv.URL+"/api/v2/server/machine/relay/ack", "application/json", strings.NewReader("{not json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("malformed ack status = %d, want 400", resp.StatusCode)
+	}
+	if errs := mp.decodeErrors(); len(errs) != 1 {
+		t.Fatalf("decode errors = %v, want exactly the malformed ack recorded", errs)
 	}
 }

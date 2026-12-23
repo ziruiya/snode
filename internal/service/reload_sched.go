@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"time"
 
@@ -84,7 +85,11 @@ func (s *Service) applyConfig(ctx context.Context, candidate *model.NodeSpec, ha
 		nlog.Core().Debug("config apply skipped: effective config unchanged")
 		return configApplyApplied
 	}
-	if s.debounceWindow <= 0 || !s.kernel.IsRunning() || s.appliedState.Config == nil {
+	// F-N-26-26: a zero-value Service (struct-literal construction,
+	// see debouncedApplyChannel) may have no kernel yet; treat a
+	// missing kernel as not running instead of dereferencing nil.
+	kernelRunning := s.kernel != nil && s.kernel.IsRunning()
+	if s.debounceWindow <= 0 || !kernelRunning || s.appliedState.Config == nil {
 		// An immediate apply is the newest intent: invalidate any
 		// debounced snapshot still in flight (M-01).
 		s.cancelPendingApply()
@@ -129,27 +134,58 @@ func (s *Service) applyConfig(ctx context.Context, candidate *model.NodeSpec, ha
 // not-yet-applied snapshot. Node disable does not pass through here:
 // it stops the kernel directly and is immediate by construction.
 func (s *Service) isSecuritySensitiveApply(users []model.UserSpec) bool {
-	if s.lastTLSHash != "" {
-		if h := tlsMaterialHash(s.cert.TLSCert()); h != "" && h != s.lastTLSHash {
+	// F-N-26-26: a zero-value Service may have no cert manager.
+	// F-N-26-24: once a baseline hash has been established, ANY
+	// difference is sensitive — including the material being
+	// unloaded (h == "") or loaded for the first time after an
+	// empty baseline. lastTLSHashSet distinguishes "baseline
+	// established, material empty" from "no baseline yet".
+	if s.cert != nil && (s.lastTLSHashSet || s.lastTLSHash != "") {
+		if h := tlsMaterialHash(s.cert.TLSCert()); h != s.lastTLSHash {
 			return true
 		}
 	}
+	// User-set convention (F-N-26-25): a nil users slice means
+	// "this apply carries no user set" — the bootstrap, WS
+	// config-only and non-combined pull call sites all pass nil in
+	// that sense, and no call site passes nil for an empty set. A
+	// genuine full revocation therefore arrives as a non-nil empty
+	// slice and IS classified sensitive below. nil must not be
+	// treated as an empty set: config-only applies would otherwise
+	// bypass the debounce on every poll while any user exists.
 	if users == nil {
 		return false
 	}
-	remaining := make(map[int]string, len(s.appliedState.Users))
+	// F-N-26-27: compare as multisets keyed by (ID, UUID). A plain
+	// ID -> UUID map lets a duplicate ID overwrite its sibling, so
+	// a revocation or rotation of one duplicate could be masked by
+	// the other.
+	remaining := make(map[int]map[string]int, len(s.appliedState.Users))
 	for _, u := range s.appliedState.Users {
-		remaining[u.ID] = u.UUID
+		if remaining[u.ID] == nil {
+			remaining[u.ID] = make(map[string]int)
+		}
+		remaining[u.ID][u.UUID]++
 	}
 	for _, u := range users {
-		if old, ok := remaining[u.ID]; ok {
-			if old != u.UUID {
-				return true
+		byUUID, known := remaining[u.ID]
+		if !known {
+			continue // newly added user: not a revocation or rotation
+		}
+		if byUUID[u.UUID] > 0 {
+			byUUID[u.UUID]--
+			continue
+		}
+		return true // known ID carrying a UUID the baseline does not hold: rotation
+	}
+	for _, byUUID := range remaining {
+		for _, n := range byUUID {
+			if n > 0 {
+				return true // an applied (ID, UUID) pair is gone: revocation
 			}
-			delete(remaining, u.ID)
 		}
 	}
-	return len(remaining) > 0
+	return false
 }
 
 // debouncedApplyChannel returns the channel that carries a fired
@@ -351,7 +387,15 @@ func tlsMaterialHash(tls kernel.TLSCert) string {
 		return ""
 	}
 	h := sha256.New()
-	h.Write(tls.CertPEM)
-	h.Write(tls.KeyPEM)
+	// F-N-26-23: length-prefix each part. Concatenating the raw
+	// streams is ambiguous — (cert=A‖B, key=C) and (cert=A,
+	// key=B‖C) hash identically, so a boundary-shifting rotation
+	// could be misclassified as unchanged material.
+	var lenBuf [8]byte
+	for _, part := range [][]byte{tls.CertPEM, tls.KeyPEM} {
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(part)))
+		h.Write(lenBuf[:])
+		h.Write(part)
+	}
 	return fmt.Sprintf("%x", h.Sum(nil))
 }

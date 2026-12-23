@@ -5,11 +5,23 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/ziruiya/xboard-node/internal/panel"
 )
+
+// relayLookupNetIP resolves a target hostname. It is a package-level
+// seam (defaulting to the system resolver) so tests can pin name
+// resolution deterministically instead of depending on the host's
+// /etc/hosts or DNS configuration (F-N-26-06).
+var relayLookupNetIP = net.DefaultResolver.LookupNetIP
+
+// relayResolveTimeout bounds ONE hostname lookup. Each distinct
+// hostname gets its own budget (F-N-26-18): a single slow name must
+// not consume the resolution budget of every other rule.
+var relayResolveTimeout = 5 * time.Second
 
 func resolveRelayTargets(ctx context.Context, desired map[string]panel.RelayRule, running []panel.RelayRule, interfaceAddrs func() ([]net.Addr, error)) (map[string]string, error) {
 	targets := make(map[string]string, len(desired))
@@ -31,8 +43,6 @@ func resolveRelayTargets(ctx context.Context, desired map[string]panel.RelayRule
 			local[ip] = true
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
 	cache := make(map[string][]netip.Addr)
 	for code, spec := range desired {
 		ips := cache[spec.TargetHost]
@@ -40,13 +50,28 @@ func resolveRelayTargets(ctx context.Context, desired map[string]panel.RelayRule
 			if ip, err := netip.ParseAddr(spec.TargetHost); err == nil {
 				ips = []netip.Addr{ip}
 			} else {
-				ips, err = net.DefaultResolver.LookupNetIP(ctx, "ip", spec.TargetHost)
+				// F-N-26-18: this hostname gets its own lookup
+				// budget; the shared parent ctx only carries
+				// caller cancellation.
+				lookupCtx, cancel := context.WithTimeout(ctx, relayResolveTimeout)
+				ips, err = relayLookupNetIP(lookupCtx, "ip", spec.TargetHost)
+				cancel()
 				if err != nil {
-					return nil, fmt.Errorf("rule %s resolve target %q: %w", code, spec.TargetHost, err)
+					// F-N-26-21: resolution errors cross the ACK
+					// error surface to the panel; they must not
+					// echo rule codes or target hostnames (the
+					// resolver's own error text names the host,
+					// so the cause is not wrapped either).
+					return nil, fmt.Errorf("relay target resolution failed")
 				}
 				if len(ips) == 0 {
-					return nil, fmt.Errorf("rule %s target %q resolved to no addresses", code, spec.TargetHost)
+					return nil, fmt.Errorf("relay target resolved to no addresses")
 				}
+				// F-N-26-17: pin deterministically. DNS answer
+				// order is not stable across lookups; sorting
+				// makes the same hostname pin to the same
+				// address on every round.
+				sort.Slice(ips, func(i, j int) bool { return ips[i].Compare(ips[j]) < 0 })
 			}
 			cache[spec.TargetHost] = ips
 		}
@@ -55,7 +80,17 @@ func resolveRelayTargets(ctx context.Context, desired map[string]panel.RelayRule
 				return nil, err
 			}
 		}
-		targets[code] = ips[0].Unmap().String()
+		// F-N-26-19: keep the zone of a link-local target. Unmap
+		// drops the zone of an IPv4-mapped address, and a zone
+		// cannot be re-attached to the unmapped IPv4 form
+		// (netip zones exist only on IPv6 addresses), so a zoned
+		// address is pinned in its original form.
+		pinned := ips[0]
+		if pinned.Zone() != "" {
+			targets[code] = pinned.String()
+		} else {
+			targets[code] = pinned.Unmap().String()
+		}
 	}
 	return targets, nil
 }
@@ -71,14 +106,21 @@ func checkRelayTarget(spec panel.RelayRule, ip netip.Addr, local map[netip.Addr]
 			continue
 		}
 		bind, err := netip.ParseAddr(listener.ListenIP)
-		wildcard := listener.ListenIP == "" || (err == nil && bind.Unmap().IsUnspecified())
+		// F-N-26-20: an unparseable ListenIP is treated as a
+		// wildcard (fail-closed). Skipping the listener instead
+		// would silently open a loop-detection gap for a
+		// panel-supplied invalid listen address.
+		wildcard := listener.ListenIP == "" || err != nil || bind.Unmap().IsUnspecified()
 		if !wildcard && ip != bind.Unmap().WithZone("") {
 			continue
 		}
 		for transport := range specTransports(listener) {
 			if transports[transport] {
-				return fmt.Errorf("rule %s target %s:%d loops to local %s listener of rule %s",
-					spec.RuleCode, ip, spec.TargetPort, transport, listener.RuleCode)
+				// F-N-26-21: no rule codes, addresses or ports in
+				// this message — it crosses the ACK error surface
+				// to the panel and would leak the node's rule
+				// topology.
+				return fmt.Errorf("relay target loops to local listener")
 			}
 		}
 	}

@@ -105,6 +105,7 @@ type Service struct {
 	// while its epoch is still current.
 	applyEpoch             uint64
 	lastTLSHash            string // TLS material hash at the last successful apply
+	lastTLSHashSet         bool   // whether lastTLSHash is an established baseline (F-N-26-24)
 	reloadSkippedUnchanged atomic.Uint64
 	reloadCoalesced        atomic.Uint64
 	reloadSecurityBypass   atomic.Uint64
@@ -1356,6 +1357,12 @@ func (s *Service) applyConfigNow(ctx context.Context, candidate *model.NodeSpec,
 	if hash == s.lastConfigHash && !s.configNeedsApply {
 		return true
 	}
+	// F-N-26-26: a zero-value Service has no kernel/cert manager;
+	// fail closed instead of dereferencing nil.
+	if s.kernel == nil || s.cert == nil {
+		nlog.Core().Warn("runtime config apply refused: service not fully constructed")
+		return false
+	}
 	if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), candidate, s.cert.TLSCert()); err != nil {
 		nlog.Core().Warn("runtime config validation failed", "error", err)
 		return false
@@ -1408,6 +1415,7 @@ func (s *Service) applyConfigNow(ctx context.Context, candidate *model.NodeSpec,
 	s.metricsMu.Unlock()
 	s.lastConfigHash = hash
 	s.lastTLSHash = tlsMaterialHash(s.cert.TLSCert())
+	s.lastTLSHashSet = true
 	s.configNeedsApply = false
 	return true
 }

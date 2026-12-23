@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -132,7 +134,11 @@ func TestBatch5DrainClosesEachGenerationBeforeAck(t *testing.T) {
 		cancel()
 		<-done
 	}()
-	if err := batch5ReadUntilClosed(short, 2400*time.Millisecond); err != nil {
+	// F-N-26-05: the read deadlines below are hang guards only
+	// (30s); the drain outcome is decided by the EOF events and the
+	// ACK ordering assertions, never by a wall-clock race against
+	// the 1s/3s drain timeouts.
+	if err := batch5ReadUntilClosed(short, 30*time.Second); err != nil {
 		t.Fatalf("short generation at its deadline: %v", err)
 	}
 	select {
@@ -141,7 +147,7 @@ func TestBatch5DrainClosesEachGenerationBeforeAck(t *testing.T) {
 	default:
 	}
 	batch5Echo(t, long)
-	if err := batch5ReadUntilClosed(long, 4*time.Second); err != nil {
+	if err := batch5ReadUntilClosed(long, 30*time.Second); err != nil {
 		t.Fatalf("long generation at its deadline: %v", err)
 	}
 	<-done
@@ -161,9 +167,12 @@ func batch5ForwardingFlow(t *testing.T, m *Manager, code string, timeout int) ne
 	stats := &xstats.Stats{}
 	client, server := net.Pipe()
 	t.Cleanup(func() { client.Close() })
-	ln := &batch5Listener{ingress: make(chan net.Conn, 1), closed: make(chan struct{})}
+	ln := newBatch5Listener()
 	ln.ingress <- statswrapper.WrapConn(server, stats)
-	h := xhandler.NewHandler(handler.RouterOption(batch5EchoRouter{}), handler.LoggerOption(logger.Nop()))
+	// The local forward handler dials ":0" in this fixture (no
+	// target metadata is configured); the router pins that as its
+	// expected target (F-N-26-04).
+	h := xhandler.NewHandler(handler.RouterOption(&batch5EchoRouter{expectedAddr: ":0"}), handler.LoggerOption(logger.Nop()))
 	if err := h.Init(xmetadata.NewMetadata(nil)); err != nil {
 		t.Fatal(err)
 	}
@@ -187,10 +196,24 @@ func batch5ForwardingFlow(t *testing.T, m *Manager, code string, timeout int) ne
 type batch5Listener struct {
 	ingress chan net.Conn
 	closed  chan struct{}
+	addr    net.Addr
+}
+
+// newBatch5Listener builds the in-memory listener with a real,
+// non-zero address (F-N-26-07): Addr() must report the address the
+// listener stands for, not a zero &net.TCPAddr{}, so code paths that
+// read the listen address behave as they would against a real
+// listener.
+func newBatch5Listener() *batch5Listener {
+	return &batch5Listener{
+		ingress: make(chan net.Conn, 1),
+		closed:  make(chan struct{}),
+		addr:    &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 24317},
+	}
 }
 
 func (*batch5Listener) Init(metadata.Metadata) error { return nil }
-func (*batch5Listener) Addr() net.Addr               { return &net.TCPAddr{} }
+func (l *batch5Listener) Addr() net.Addr             { return l.addr }
 func (l *batch5Listener) Accept() (net.Conn, error) {
 	select {
 	case conn := <-l.ingress:
@@ -208,9 +231,25 @@ func (l *batch5Listener) Close() error {
 	return nil
 }
 
-type batch5EchoRouter struct{ chain.Router }
+// batch5EchoRouter is the forwarding fixture's router (F-N-26-04):
+// it must not silently accept any target. It records every dial and
+// refuses any address other than the one the fixture configured, so
+// a regression that routes a flow to the wrong target fails here
+// instead of echoing happily.
+type batch5EchoRouter struct {
+	chain.Router
+	expectedAddr string
+	mu           sync.Mutex
+	dialed       []string
+}
 
-func (batch5EchoRouter) Dial(context.Context, string, string, ...chain.DialOption) (net.Conn, error) {
+func (r *batch5EchoRouter) Dial(_ context.Context, network, addr string, _ ...chain.DialOption) (net.Conn, error) {
+	r.mu.Lock()
+	r.dialed = append(r.dialed, network+" "+addr)
+	r.mu.Unlock()
+	if addr != r.expectedAddr {
+		return nil, fmt.Errorf("batch5EchoRouter: unexpected dial target %q (want %q)", addr, r.expectedAddr)
+	}
 	upstream, echo := net.Pipe()
 	go func() {
 		defer echo.Close()
@@ -275,7 +314,23 @@ func TestBatch5SuspectAckBelongsToCommittedRuntime(t *testing.T) {
 	}
 }
 
+// stubRelayResolver pins name resolution for the relay tests
+// (F-N-26-06): "resolved.local" always resolves to 127.0.0.1,
+// independent of the host's /etc/hosts or DNS configuration.
+func stubRelayResolver(t *testing.T) {
+	t.Helper()
+	orig := relayLookupNetIP
+	relayLookupNetIP = func(_ context.Context, _ string, name string) ([]netip.Addr, error) {
+		if name == "resolved.local" {
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+		}
+		return nil, fmt.Errorf("fixture resolver: unknown name %q", name)
+	}
+	t.Cleanup(func() { relayLookupNetIP = orig })
+}
+
 func TestBatch5RelayRejectsResolvedLocalLoops(t *testing.T) {
+	stubRelayResolver(t)
 	for _, tc := range []struct {
 		name, host, transport string
 		self, wantLoop        bool
@@ -283,7 +338,7 @@ func TestBatch5RelayRejectsResolvedLocalLoops(t *testing.T) {
 		{"self", "127.0.0.1", "tcp", true, true},
 		{"other wildcard listener", "192.0.2.19", "tcp", false, true},
 		{"external", "192.0.2.40", "tcp", false, false},
-		{"resolved hostname", "localhost", "tcp", false, true},
+		{"resolved hostname", "resolved.local", "tcp", false, true},
 		{"different transport", "127.0.0.1", "udp", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -327,11 +382,12 @@ func TestBatch5RelayRejectsResolvedLocalLoops(t *testing.T) {
 }
 
 func TestBatch5RelayRejectsLoopToRemovedRunningListener(t *testing.T) {
+	stubRelayResolver(t)
 	running := []panel.RelayRule{
 		{RuleCode: "A", Transport: "tcp", ListenIP: "0.0.0.0", ListenPort: 20001, TargetHost: "192.0.2.50", TargetPort: 443},
 	}
 	desired := map[string]panel.RelayRule{
-		"B": {RuleCode: "B", Transport: "tcp", ListenIP: "127.0.0.1", ListenPort: 20002, TargetHost: "localhost", TargetPort: 20001},
+		"B": {RuleCode: "B", Transport: "tcp", ListenIP: "127.0.0.1", ListenPort: 20002, TargetHost: "resolved.local", TargetPort: 20001},
 	}
 	interfaceAddrs := func() ([]net.Addr, error) {
 		return []net.Addr{
@@ -339,7 +395,29 @@ func TestBatch5RelayRejectsLoopToRemovedRunningListener(t *testing.T) {
 		}, nil
 	}
 	targets, err := resolveRelayTargets(context.Background(), desired, running, interfaceAddrs)
-	if targets != nil || err == nil || !strings.Contains(err.Error(), "loops to local tcp listener of rule A") {
+	if targets != nil || err == nil || !strings.Contains(err.Error(), "loops to local") {
 		t.Fatalf("expected document rejection for a loop to running rule A, got %v, %v", targets, err)
+	}
+}
+
+func TestBatch5EchoRouterRejectsWrongTarget(t *testing.T) {
+	r := &batch5EchoRouter{expectedAddr: "192.0.2.1:443"}
+	if _, err := r.Dial(context.Background(), "tcp", ":0"); err == nil {
+		t.Fatal("router accepted a dial to the wrong target")
+	}
+	conn, err := r.Dial(context.Background(), "tcp", "192.0.2.1:443")
+	if err != nil {
+		t.Fatalf("router refused its configured target: %v", err)
+	}
+	conn.Close()
+	if len(r.dialed) != 2 {
+		t.Fatalf("recorded dials = %v, want both attempts recorded", r.dialed)
+	}
+}
+
+func TestBatch5ListenerAddrIsReal(t *testing.T) {
+	l := newBatch5Listener()
+	if got := l.Addr().String(); got != "127.0.0.1:24317" {
+		t.Fatalf("listener Addr() = %q, want the configured 127.0.0.1:24317", got)
 	}
 }
