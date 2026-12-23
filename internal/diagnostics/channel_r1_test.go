@@ -73,7 +73,11 @@ func TestR1ForensicFailureDoesNotBlockM1AndShutdownAccountsPending(t *testing.T)
 		t.Fatalf("forensic drops before shutdown=%d, want pending retry retained", got)
 	}
 	cancel()
-	<-done
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Channel.Run did not return after cancel")
+	}
 	if got := ch.forensicDrops.Load(); got != 1 {
 		t.Fatalf("forensic drops after shutdown=%d, want one pending report", got)
 	}
@@ -175,6 +179,12 @@ func TestR1GlobalForensicBudgetAcrossCollectors(t *testing.T) {
 			var before runtime.MemStats
 			runtime.ReadMemStats(&before)
 			rssBefore, rssAvailable := processRSSBytes()
+			if runtime.GOOS == "linux" && !rssAvailable {
+				t.Fatal("processRSSBytes unavailable on linux: the RSS budget assertion would pass vacuously (F-N-08-13)")
+			}
+			if !rssAvailable {
+				t.Logf("RSS budget assertion will be skipped: /proc/self/statm unavailable on %s (non-linux); heap and ledger assertions still apply (F-N-08-13)", runtime.GOOS)
+			}
 
 			collectors := make([]*Collector, 0, collectorsCount)
 			t.Cleanup(func() {

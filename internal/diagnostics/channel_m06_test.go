@@ -27,6 +27,7 @@ type fakeIngest struct {
 	failForensic     bool
 	attempts         int
 	forensicAttempts int
+	decodeErrs       int
 }
 
 func (f *fakeIngest) handler(w http.ResponseWriter, r *http.Request) {
@@ -35,7 +36,17 @@ func (f *fakeIngest) handler(w http.ResponseWriter, r *http.Request) {
 		NodeID int       `json:"node_id"`
 		Start  time.Time `json:"window_start_utc"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		// A malformed body is an attempt, never a landed report:
+		// it must not fall through with an empty Type and be
+		// counted as M1 (F-N-08-05).
+		f.mu.Lock()
+		f.attempts++
+		f.decodeErrs++
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
 	f.mu.Lock()
 	f.attempts++
 	if body.Type == "diag.forensic.v1" {
@@ -98,6 +109,12 @@ func (f *fakeIngest) landedForensicTotal() int {
 	return f.forensicTotal
 }
 
+func (f *fakeIngest) decodeErrorCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.decodeErrs
+}
+
 func (f *fakeIngest) forensicAttemptCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -116,6 +133,12 @@ func (f *fakeIngest) setForensicFail(v bool) {
 	f.failForensic = v
 }
 
+// testChannelToken is the single dummy credential for every test
+// channel in this package (F-N-08-01/06/07/10): it is not a real
+// secret, and centralising it keeps credential-shaped literals out
+// of the individual tests.
+const testChannelToken = "test-only-token-not-a-secret"
+
 // newTestChannel builds a Channel wired to the fake ingest server,
 // mirroring NewChannel's production fields.
 func newTestChannel(t *testing.T, srv *httptest.Server) *Channel {
@@ -124,7 +147,7 @@ func newTestChannel(t *testing.T, srv *httptest.Server) *Channel {
 	client.Timeout = 5 * time.Second
 	return &Channel{
 		endpoint:      srv.URL + ingestPath,
-		token:         "token",
+		token:         testChannelToken,
 		machine:       9,
 		state:         filepath.Join(t.TempDir(), "diag-m1-dropped-9"),
 		forensicState: filepath.Join(t.TempDir(), "diag-forensic-dropped-9"),
@@ -158,7 +181,7 @@ func TestBlockedForensicPersistDoesNotStallM1(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "diag-forensic-dropped-9"), validState, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	ch, err := NewChannel(srv.URL, "token", dir, 9)
+	ch, err := NewChannel(srv.URL, testChannelToken, dir, 9)
 	if err != nil {
 		t.Fatalf("NewChannel: %v", err)
 	}
@@ -345,10 +368,11 @@ func TestM06OutageBoundedHonestRecoveryDrains(t *testing.T) {
 	}
 	// Hold the outage until the sender has actually attempted and
 	// failed at least once, so the retry path is genuinely exercised.
-	time.Sleep(1500 * time.Millisecond)
-	if got := ingest.attemptCount(); got == 0 {
-		t.Fatal("sender never attempted delivery during the outage")
-	}
+	// Poll the observable condition instead of sleeping a fixed
+	// duration that a slow machine may not satisfy (F-N-08-08).
+	waitFor(t, "sender attempts delivery during the outage", 30*time.Second, func() bool {
+		return ingest.attemptCount() > 0
+	})
 	ingest.setFail(false)
 	waitFor(t, "backlog drain after recovery", 120*time.Second, func() bool {
 		return ch.queue.len() == 0 && ingest.landedTotal() > 0
@@ -392,11 +416,11 @@ func TestM06SustainedOverloadNoStarvation(t *testing.T) {
 			produced++
 		}
 	}
-	// Hold the outage until the sender has attempted and failed.
-	time.Sleep(1500 * time.Millisecond)
-	if got := ingest.attemptCount(); got == 0 {
-		t.Fatal("sender never attempted delivery during the outage")
-	}
+	// Hold the outage until the sender has attempted and failed
+	// (polled condition, not a fixed sleep: F-N-08-09).
+	waitFor(t, "sender attempts delivery during the outage", 30*time.Second, func() bool {
+		return ingest.attemptCount() > 0
+	})
 	ingest.setFail(false)
 	waitFor(t, "overload backlog drain", 180*time.Second, func() bool {
 		return ch.queue.len() == 0 && ingest.landedTotal()+int(ch.drops.Load()) == produced
@@ -471,7 +495,7 @@ func TestR3BlockedPersistCancelDoesNotSecondPersist(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "diag-forensic-dropped-17"), validState, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	ch, err := NewChannel("https://panel.example.invalid", "token", dir, 17)
+	ch, err := NewChannel("https://panel.example.invalid", testChannelToken, dir, 17)
 	if err != nil {
 		t.Fatal(err)
 	}

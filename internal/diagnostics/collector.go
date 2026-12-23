@@ -27,7 +27,13 @@ type userWindow struct {
 }
 
 func (u *userWindow) account(now time.Time) {
-	u.area += time.Duration(u.active) * now.Sub(u.last)
+	// A rewound clock (e.g. SetGeneration resetting c.last to an
+	// earlier now) must not subtract concurrency-time already
+	// accounted: a negative delta contributes zero, never a
+	// negative area (F-N-08-15).
+	if delta := now.Sub(u.last); delta > 0 {
+		u.area += time.Duration(u.active) * delta
+	}
 	u.last = now
 }
 
@@ -50,6 +56,10 @@ const (
 	WindowAbandoned        WindowState = "ABANDONED"
 )
 
+// afterWindowSeal is a test observer seam (F-N-08-16, frozen): it is
+// set only by same-package tests and is invoked under mu, so the
+// callback MUST NOT call any Collector method (it would
+// self-deadlock). It is not reachable from outside the package.
 type Collector struct {
 	afterWindowSeal                   func() // optional test observer, called under mu
 	mu                                sync.Mutex
@@ -120,8 +130,13 @@ func NewCollector(channel *Channel, table *ASNTable, node int) *Collector {
 }
 
 // SetForensicEnabled toggles forensic collection without changing M1 collection.
-// Disabling releases the current forensic window; enabling starts collecting
-// subsequent activity through the Collector's existing generation lifecycle.
+// Disabling releases the current forensic window and abandons it;
+// re-enabling does NOT resurrect the abandoned window: a window that
+// was disabled mid-flight stays ABANDONED so it can never emit a
+// forensic report pretending to be a complete observation
+// (F-N-06-23, pinned by TestLIFE_L7SameWindowDisableEnableAbandonsWindow).
+// Collection resumes at the next window reset, which reopens the
+// window state through the generation lifecycle (F-N-08-17).
 // forensicCollecting is the unified admission gate for every forensic
 // allocation/collection path: the window must be locally enabled AND the
 // channel subsystem must be ACTIVE (dirty mark durable). INIT,
@@ -158,6 +173,9 @@ func (c *Collector) SetForensicEnabled(enabled bool) {
 }
 
 func (c *Collector) SetGeneration(revision *uint64) {
+	if c == nil {
+		return
+	}
 	var generation uint64
 	if revision != nil {
 		generation = *revision
@@ -206,6 +224,9 @@ func (c *Collector) SetGeneration(revision *uint64) {
 }
 
 func (c *Collector) Run(ctx context.Context) {
+	if c == nil {
+		return
+	}
 	timer := time.NewTicker(time.Second)
 	defer timer.Stop()
 	for {
@@ -372,6 +393,12 @@ func (c *Collector) observeShape(s *Session) {
 }
 
 func (c *Collector) Open(user int, source, target netip.Addr, udp bool, ports ...uint16) *Session {
+	// At most one port is meaningful; passing more is a caller bug
+	// and must not be silently truncated to ports[0] (F-N-08-21):
+	// fail closed with a nil session, which callers already handle.
+	if len(ports) > 1 {
+		return nil
+	}
 	var port uint16
 	if len(ports) != 0 {
 		port = ports[0]
@@ -385,6 +412,11 @@ func (c *Collector) OpenDomain(user int, source, target netip.Addr, udp bool, po
 }
 
 func (c *Collector) open(now time.Time, user int, source, target netip.Addr, udp bool, ports ...uint16) *Session {
+	// Same contract as Open (F-N-08-22): more than one port is a
+	// caller bug, never a silent truncation to ports[0].
+	if len(ports) > 1 {
+		return nil
+	}
 	var port uint16
 	if len(ports) != 0 {
 		port = ports[0]
@@ -505,6 +537,9 @@ func (s *Session) Bytes(n int64, upload bool) {
 }
 
 func (s *Session) recordBytes(now time.Time, n uint64, upload bool) {
+	if s == nil || s.collector == nil {
+		return
+	}
 	c := s.collector
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -563,6 +598,9 @@ func (s *Session) closeReason(now time.Time, reason CloseReason) {
 }
 
 func (s *Session) closeWithFacts(now time.Time, setupFailed bool, reason CloseReason) {
+	if s == nil || s.collector == nil {
+		return
+	}
 	c := s.collector
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -651,6 +689,9 @@ func (c *Collector) seal(until time.Time) {
 	if c.windowState != WindowAbandoned {
 		c.windowState = WindowSealed
 	}
+	// Type is the panel ingest wire contract (F-N-08-26, frozen):
+	// the panel dispatches on this exact value, so it cannot be
+	// renamed or randomised from the node side alone.
 	r := Report{Type: "diag.m1.v1", NodeID: c.node, Generation: c.generation,
 		Start: c.start, End: c.start.Add(windowSize), ObservedConnections: c.observed,
 		Users: []UserRow{}, Auth: []AuthRow{}, Categories: []CategoryRow{}}
@@ -666,7 +707,7 @@ func (c *Collector) seal(until time.Time) {
 		if observed > 0 {
 			avg = math.Round(float64(u.area)/float64(observed)*100) / 100
 		}
-		row := UserRow{UserID: id, Peak: u.peak, Average: min(avg, 999999.99),
+		row := UserRow{UserID: id, Peak: u.peak, Average: min(max(avg, 0), 999999.99),
 			Seconds: max(1, int(observed/time.Second)), Quality: quality,
 			ConcurrentSources: u.sourcePeak, DistinctSources: len(u.seen)}
 		for _, minute := range u.minutes {
@@ -689,6 +730,16 @@ func (c *Collector) seal(until time.Time) {
 	for _, row := range c.auth {
 		r.Auth = append(r.Auth, row)
 	}
+	// Deterministic report shape (F-N-08-27/28): map iteration order
+	// must not leak into the emitted report, so identical windows
+	// always serialise identical user/auth row sequences.
+	sort.Slice(r.Users, func(i, j int) bool { return r.Users[i].UserID < r.Users[j].UserID })
+	sort.Slice(r.Auth, func(i, j int) bool {
+		if r.Auth[i].Protocol != r.Auth[j].Protocol {
+			return r.Auth[i].Protocol < r.Auth[j].Protocol
+		}
+		return r.Auth[i].Result < r.Auth[j].Result
+	})
 	for s := range c.active {
 		// A receipt is immutable after sealing. Until the close is observed,
 		// the current contribution belongs to the unresolved bucket.
@@ -793,6 +844,8 @@ func (c *Collector) sealForensic() {
 	}
 	offset, state, hasClock := c.channel.clockState(c.start, c.start.Add(windowSize))
 	for i, chunk := range chunks {
+		// Type is the panel ingest wire contract (F-N-08-29,
+		// frozen): see the M1 Type note in seal.
 		fr := ForensicReport{Type: "diag.forensic.v1", NodeID: c.node,
 			Generation: c.generation, Start: c.start, End: c.start.Add(windowSize),
 			ShardIndex: i + 1, ShardTotal: len(chunks),
@@ -818,6 +871,10 @@ func (c *Collector) unauthenticated(now time.Time, protocol, result string, reje
 	if c == nil {
 		return
 	}
+	// The whitelist is the shared classification vocabulary with
+	// the panel (F-N-08-30, frozen): these are the upstream proxy
+	// protocol names themselves, and the emitted AuthRow.Protocol
+	// values must match what the panel aggregates on.
 	switch protocol {
 	case "hysteria", "vless", "trojan", "vmess", "tuic", "shadowsocks", "anytls", "socks", "naive", "http", "mieru", "v2ray", "hysteria2":
 	default:

@@ -41,10 +41,11 @@ func TestM06R2SustainedOverloadEvictionFairness(t *testing.T) {
 	// Hold the outage until the sender has genuinely failed, and
 	// confirm eviction actually happened (this is the condition the
 	// first review round found missing).
-	time.Sleep(1500 * time.Millisecond)
-	if got := ingest.attemptCount(); got == 0 {
-		t.Fatal("sender never attempted delivery during the outage")
-	}
+	// Poll the observable condition instead of sleeping a fixed
+	// duration that a slow machine may not satisfy (F-N-08-02).
+	waitFor(t, "sender attempts delivery during the outage", 30*time.Second, func() bool {
+		return ingest.attemptCount() > 0
+	})
 	if got := ch.drops.Load(); got == 0 {
 		t.Fatal("drops = 0: eviction never triggered, overload not exercised")
 	}
@@ -210,7 +211,7 @@ func TestM06R3EstimateCoversInMemoryFootprint(t *testing.T) {
 // and the persisted counter matches.
 func TestM06R3ConcurrentProducersShutdownAccounting(t *testing.T) {
 	dir := t.TempDir()
-	ch, err := NewChannel("https://127.0.0.1:1", "token", dir, 9)
+	ch, err := NewChannel("https://127.0.0.1:1", testChannelToken, dir, 9)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,9 +230,21 @@ func TestM06R3ConcurrentProducersShutdownAccounting(t *testing.T) {
 		}(p)
 	}
 	wg.Wait()
-	time.Sleep(1200 * time.Millisecond) // let send attempts fail
+	// Wait until the sender has taken a report off the queue and
+	// is holding it in retry backoff against the dead endpoint
+	// (its send attempt has failed), instead of sleeping a fixed
+	// duration (F-N-08-03): queued + already-dropped then account
+	// for every produced report except the one the sender holds,
+	// and shutdown accounts for queued + pending alike.
+	waitFor(t, "sender holds a report in retry backoff", 30*time.Second, func() bool {
+		return ch.queue.len()+int(ch.drops.Load()) == producers*perProducer-1
+	})
 	cancel()
-	<-done
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("Channel.Run did not return after cancel")
+	}
 	produced := producers * perProducer
 	if got := int(ch.drops.Load()); got != produced {
 		t.Fatalf("drops after shutdown = %d, want %d (every undeliverable report counted once)", got, produced)
@@ -270,10 +283,10 @@ func TestM06R3FlappingPanelConcurrentAccounting(t *testing.T) {
 		}(w)
 	}
 	wg.Wait()
-	time.Sleep(1200 * time.Millisecond)
-	if got := ingest.attemptCount(); got == 0 {
-		t.Fatal("sender never attempted delivery while panel was failing")
-	}
+	// Polled condition, not a fixed sleep (F-N-08-04).
+	waitFor(t, "sender attempts delivery while panel is failing", 30*time.Second, func() bool {
+		return ingest.attemptCount() > 0
+	})
 	ingest.setFail(false)
 	waitFor(t, "flapping backlog full accounting", 180*time.Second, func() bool {
 		return ch.queue.len() == 0 &&
