@@ -40,12 +40,12 @@ func TestBuildInbound_Shadowsocks(t *testing.T) {
 	assertMapValue(t, inbound, "method", "aes-128-gcm")
 	assertMapValue(t, inbound, "listen_port", 111)
 
-	users := inbound["users"].([]M)
+	users := mustMapSlice(t, inbound, "users")
 	if len(users) != 2 {
 		t.Fatalf("users: got %d, want 2", len(users))
 	}
-	assertMapValue(t, users[0], "name", "aaaaaaaa-1111-2222-3333-444444444444")
-	assertMapValue(t, users[0], "password", "aaaaaaaa-1111-2222-3333-444444444444")
+	assertMapValue(t, mustAt(t, users, 0), "name", "aaaaaaaa-1111-2222-3333-444444444444")
+	assertMapValue(t, mustAt(t, users, 0), "password", "aaaaaaaa-1111-2222-3333-444444444444")
 }
 
 func TestBuildInbound_Shadowsocks2022(t *testing.T) {
@@ -71,9 +71,9 @@ func TestBuildInbound_VMess(t *testing.T) {
 	assertMapValue(t, inbound, "type", "vmess")
 	assertMapValue(t, inbound, "tag", "vmess-in")
 
-	users := inbound["users"].([]M)
-	assertMapValue(t, users[0], "uuid", "aaaaaaaa-1111-2222-3333-444444444444")
-	assertMapValue(t, users[0], "alterId", 0)
+	users := mustMapSlice(t, inbound, "users")
+	assertMapValue(t, mustAt(t, users, 0), "uuid", "aaaaaaaa-1111-2222-3333-444444444444")
+	assertMapValue(t, mustAt(t, users, 0), "alterId", 0)
 }
 
 func TestBuildInbound_VMess_WithTLS(t *testing.T) {
@@ -84,7 +84,7 @@ func TestBuildInbound_VMess_WithTLS(t *testing.T) {
 		ServerName: "example.com",
 	}
 	inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")})
-	tls := inbound["tls"].(M)
+	tls := mustChildMap(t, inbound, "tls")
 	assertMapValue(t, tls, "enabled", true)
 	assertMapValue(t, tls, "server_name", "example.com")
 	assertMapValue(t, tls, "certificate", []string{"CERT"})
@@ -131,7 +131,7 @@ func TestBuildInbound_VMess_WithWebSocket(t *testing.T) {
 		},
 	}
 	inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{})
-	transport := inbound["transport"].(M)
+	transport := mustChildMap(t, inbound, "transport")
 	assertMapValue(t, transport, "type", "ws")
 	assertMapValue(t, transport, "path", "/ws")
 }
@@ -146,7 +146,7 @@ func TestBuildInbound_VMess_WithGRPC(t *testing.T) {
 		},
 	}
 	inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{})
-	transport := inbound["transport"].(M)
+	transport := mustChildMap(t, inbound, "transport")
 	assertMapValue(t, transport, "type", "grpc")
 	assertMapValue(t, transport, "service_name", "mygrpc")
 }
@@ -161,7 +161,7 @@ func TestBuildInbound_VMess_WithGRPCSnakeCaseServiceName(t *testing.T) {
 		},
 	}
 	inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{})
-	transport := inbound["transport"].(M)
+	transport := mustChildMap(t, inbound, "transport")
 	assertMapValue(t, transport, "type", "grpc")
 	assertMapValue(t, transport, "service_name", "mygrpc-snake")
 }
@@ -177,7 +177,7 @@ func TestBuildInbound_VMess_WithH2(t *testing.T) {
 		},
 	}
 	inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{})
-	transport := inbound["transport"].(M)
+	transport := mustChildMap(t, inbound, "transport")
 	assertMapValue(t, transport, "type", "http")
 	assertMapValue(t, transport, "path", "/h2path")
 }
@@ -193,7 +193,7 @@ func TestBuildInbound_VMess_WithHTTPUpgrade(t *testing.T) {
 		},
 	}
 	inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{})
-	transport := inbound["transport"].(M)
+	transport := mustChildMap(t, inbound, "transport")
 	assertMapValue(t, transport, "type", "httpupgrade")
 	assertMapValue(t, transport, "path", "/upgrade")
 	assertMapValue(t, transport, "host", "example.com")
@@ -209,8 +209,8 @@ func TestBuildInbound_VLESS(t *testing.T) {
 	inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{})
 	assertMapValue(t, inbound, "type", "vless")
 
-	users := inbound["users"].([]M)
-	assertMapValue(t, users[0], "uuid", "aaaaaaaa-1111-2222-3333-444444444444")
+	users := mustMapSlice(t, inbound, "users")
+	assertMapValue(t, mustAt(t, users, 0), "uuid", "aaaaaaaa-1111-2222-3333-444444444444")
 }
 
 func TestBuildInbound_VLESS_WithFlow(t *testing.T) {
@@ -220,8 +220,8 @@ func TestBuildInbound_VLESS_WithFlow(t *testing.T) {
 		Flow:       "xtls-rprx-vision",
 	}
 	inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{})
-	users := inbound["users"].([]M)
-	assertMapValue(t, users[0], "flow", "xtls-rprx-vision")
+	users := mustMapSlice(t, inbound, "users")
+	assertMapValue(t, mustAt(t, users, 0), "flow", "xtls-rprx-vision")
 }
 
 func TestBuildInbound_VLESS_Reality(t *testing.T) {
@@ -237,14 +237,14 @@ func TestBuildInbound_VLESS_Reality(t *testing.T) {
 		},
 	}
 	inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{})
-	tls := inbound["tls"].(M)
+	tls := mustChildMap(t, inbound, "tls")
 	assertMapValue(t, tls, "enabled", true)
 
-	reality := tls["reality"].(M)
+	reality := mustChildMap(t, tls, "reality")
 	assertMapValue(t, reality, "enabled", true)
 	assertMapValue(t, reality, "private_key", "test-private-key")
 
-	handshake := reality["handshake"].(M)
+	handshake := mustChildMap(t, reality, "handshake")
 	assertMapValue(t, handshake, "server", "www.example.com")
 	assertMapValue(t, handshake, "server_port", 443)
 }
@@ -261,10 +261,13 @@ func TestBuildInbound_VLESS_Reality_ShortIDArray(t *testing.T) {
 		},
 	}
 	inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{})
-	reality := inbound["tls"].(M)["reality"].(M)
-	ids := reality["short_id"].([]string)
+	reality := mustChildMap(t, mustChildMap(t, inbound, "tls"), "reality")
+	ids := mustStringSlice(t, reality, "short_id")
 	if len(ids) != 2 {
-		t.Errorf("short_id: got %d entries, want 2", len(ids))
+		t.Fatalf("short_id: got %d entries, want 2", len(ids))
+	}
+	if mustAt(t, ids, 0) != "id1" || mustAt(t, ids, 1) != "id2" {
+		t.Errorf("short_id values: got %v, want [id1 id2]", ids)
 	}
 }
 
@@ -282,15 +285,15 @@ func TestBuildInbound_Trojan_Reality(t *testing.T) {
 		},
 	}
 	inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{})
-	tls := inbound["tls"].(M)
+	tls := mustChildMap(t, inbound, "tls")
 	assertMapValue(t, tls, "enabled", true)
 	assertMapValue(t, tls, "server_name", "cdn.example.com")
 
-	reality := tls["reality"].(M)
+	reality := mustChildMap(t, tls, "reality")
 	assertMapValue(t, reality, "enabled", true)
 	assertMapValue(t, reality, "private_key", "test-private-key")
 
-	handshake := reality["handshake"].(M)
+	handshake := mustChildMap(t, reality, "handshake")
 	assertMapValue(t, handshake, "server", "gateway.example.com")
 	assertMapValue(t, handshake, "server_port", 8443)
 }
@@ -316,7 +319,7 @@ func TestBuildInbound_Trojan_WithTLS(t *testing.T) {
 		ServerName: "example.com",
 	}
 	inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")})
-	tls := inbound["tls"].(M)
+	tls := mustChildMap(t, inbound, "tls")
 	assertMapValue(t, tls, "enabled", true)
 }
 
@@ -331,10 +334,10 @@ func TestBuildInbound_Hysteria2(t *testing.T) {
 	inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")})
 	assertMapValue(t, inbound, "type", "hysteria2")
 
-	users := inbound["users"].([]M)
-	assertMapValue(t, users[0], "password", "aaaaaaaa-1111-2222-3333-444444444444")
+	users := mustMapSlice(t, inbound, "users")
+	assertMapValue(t, mustAt(t, users, 0), "password", "aaaaaaaa-1111-2222-3333-444444444444")
 
-	tls := inbound["tls"].(M)
+	tls := mustChildMap(t, inbound, "tls")
 	assertMapValue(t, tls, "enabled", true)
 }
 
@@ -347,7 +350,7 @@ func TestBuildInbound_Hysteria2_WithObfs(t *testing.T) {
 		ObfsPassword: "secret",
 	}
 	inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")})
-	obfs := inbound["obfs"].(M)
+	obfs := mustChildMap(t, inbound, "obfs")
 	assertMapValue(t, obfs, "type", "salamander")
 	assertMapValue(t, obfs, "password", "secret")
 }
@@ -365,8 +368,8 @@ func TestBuildInbound_Hysteria1(t *testing.T) {
 	assertMapValue(t, inbound, "up_mbps", 100)
 	assertMapValue(t, inbound, "down_mbps", 200)
 
-	users := inbound["users"].([]M)
-	assertMapValue(t, users[0], "auth_str", "aaaaaaaa-1111-2222-3333-444444444444")
+	users := mustMapSlice(t, inbound, "users")
+	assertMapValue(t, mustAt(t, users, 0), "auth_str", "aaaaaaaa-1111-2222-3333-444444444444")
 }
 
 // --- TUIC ---
@@ -381,9 +384,9 @@ func TestBuildInbound_TUIC(t *testing.T) {
 	assertMapValue(t, inbound, "type", "tuic")
 	assertMapValue(t, inbound, "congestion_control", "bbr")
 
-	users := inbound["users"].([]M)
-	assertMapValue(t, users[0], "uuid", "aaaaaaaa-1111-2222-3333-444444444444")
-	assertMapValue(t, users[0], "password", "aaaaaaaa-1111-2222-3333-444444444444")
+	users := mustMapSlice(t, inbound, "users")
+	assertMapValue(t, mustAt(t, users, 0), "uuid", "aaaaaaaa-1111-2222-3333-444444444444")
+	assertMapValue(t, mustAt(t, users, 0), "password", "aaaaaaaa-1111-2222-3333-444444444444")
 }
 
 // --- AnyTLS ---
@@ -398,8 +401,8 @@ func TestBuildInbound_AnyTLS(t *testing.T) {
 	assertMapValue(t, inbound, "type", "anytls")
 	assertMapValue(t, inbound, "padding_scheme", "stop=8\n0=30-30")
 
-	users := inbound["users"].([]M)
-	assertMapValue(t, users[0], "password", "aaaaaaaa-1111-2222-3333-444444444444")
+	users := mustMapSlice(t, inbound, "users")
+	assertMapValue(t, mustAt(t, users, 0), "password", "aaaaaaaa-1111-2222-3333-444444444444")
 }
 
 func TestBuildInbound_AnyTLS_NoPaddingScheme(t *testing.T) {
@@ -424,11 +427,11 @@ func TestBuildInbound_Naive(t *testing.T) {
 	inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")})
 	assertMapValue(t, inbound, "type", "naive")
 
-	users := inbound["users"].([]M)
-	assertMapValue(t, users[0], "username", "1")
-	assertMapValue(t, users[0], "password", "aaaaaaaa-1111-2222-3333-444444444444")
+	users := mustMapSlice(t, inbound, "users")
+	assertMapValue(t, mustAt(t, users, 0), "username", "1")
+	assertMapValue(t, mustAt(t, users, 0), "password", "aaaaaaaa-1111-2222-3333-444444444444")
 
-	tls := inbound["tls"].(M)
+	tls := mustChildMap(t, inbound, "tls")
 	assertMapValue(t, tls, "enabled", true)
 }
 
@@ -442,9 +445,9 @@ func TestBuildInbound_Socks(t *testing.T) {
 	inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{})
 	assertMapValue(t, inbound, "type", "socks")
 
-	users := inbound["users"].([]M)
-	assertMapValue(t, users[0], "username", "aaaaaaaa-1111-2222-3333-444444444444")
-	assertMapValue(t, users[0], "password", "aaaaaaaa-1111-2222-3333-444444444444")
+	users := mustMapSlice(t, inbound, "users")
+	assertMapValue(t, mustAt(t, users, 0), "username", "aaaaaaaa-1111-2222-3333-444444444444")
+	assertMapValue(t, mustAt(t, users, 0), "password", "aaaaaaaa-1111-2222-3333-444444444444")
 
 	if _, exists := inbound["tls"]; exists {
 		t.Error("socks should not have TLS")
@@ -461,8 +464,8 @@ func TestBuildInbound_HTTP(t *testing.T) {
 	inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{})
 	assertMapValue(t, inbound, "type", "http")
 
-	users := inbound["users"].([]M)
-	assertMapValue(t, users[0], "username", "aaaaaaaa-1111-2222-3333-444444444444")
+	users := mustMapSlice(t, inbound, "users")
+	assertMapValue(t, mustAt(t, users, 0), "username", "aaaaaaaa-1111-2222-3333-444444444444")
 }
 
 func TestBuildInbound_HTTP_WithTLS(t *testing.T) {
@@ -472,7 +475,7 @@ func TestBuildInbound_HTTP_WithTLS(t *testing.T) {
 		TLS:        1,
 	}
 	inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")})
-	tls := inbound["tls"].(M)
+	tls := mustChildMap(t, inbound, "tls")
 	assertMapValue(t, tls, "enabled", true)
 }
 
@@ -508,22 +511,22 @@ func TestBuildConfig(t *testing.T) {
 		t.Error("empty JSON output")
 	}
 
-	logCfg := cfg["log"].(M)
+	logCfg := mustChildMap(t, cfg, "log")
 	assertMapValue(t, logCfg, "level", "info")
 	assertMapValue(t, logCfg, "timestamp", true)
 
-	outbounds := cfg["outbounds"].([]M)
+	outbounds := mustMapSlice(t, cfg, "outbounds")
 	if len(outbounds) != 2 {
 		t.Errorf("outbounds: got %d, want 2", len(outbounds))
 	}
-	assertMapValue(t, outbounds[0], "type", "direct")
-	assertMapValue(t, outbounds[1], "type", "block")
+	assertMapValue(t, mustAt(t, outbounds, 0), "type", "direct")
+	assertMapValue(t, mustAt(t, outbounds, 1), "type", "block")
 
-	inbounds := cfg["inbounds"].([]M)
+	inbounds := mustMapSlice(t, cfg, "inbounds")
 	if len(inbounds) != 1 {
 		t.Fatalf("inbounds: got %d, want 1", len(inbounds))
 	}
-	assertMapValue(t, inbounds[0], "type", "shadowsocks")
+	assertMapValue(t, mustAt(t, inbounds, 0), "type", "shadowsocks")
 }
 
 func TestBuildConfig_OutboundPriority(t *testing.T) {
@@ -543,7 +546,7 @@ func TestBuildConfig_OutboundPriority(t *testing.T) {
 	}
 
 	cfg := buildConfig(kcfg, testNodeSpec(nc), testUsers, kernel.TLSCert{}, true)
-	outbounds := cfg["outbounds"].([]M)
+	outbounds := mustMapSlice(t, cfg, "outbounds")
 
 	// We have 2 overrides in input, so we should have exactly 2 outbounds total
 	// (no auto-generated defaults for these tags)
@@ -555,7 +558,7 @@ func TestBuildConfig_OutboundPriority(t *testing.T) {
 	foundBlock := false
 
 	for _, o := range outbounds {
-		tag := o["tag"].(string)
+		tag := mustStringValue(t, o, "tag")
 		if tag == "direct" {
 			foundDirect = true
 			if o["type"] != "socks" {
@@ -637,12 +640,12 @@ func TestBuildRoutes_Default(t *testing.T) {
 	route := buildRoutes(nil, nil, nil, nil)
 	assertMapValue(t, route, "final", "direct")
 
-	rules := route["rules"].([]M)
+	rules := mustMapSlice(t, route, "rules")
 	if len(rules) < 2 {
 		t.Fatalf("expected at least 2 default rules, got %d", len(rules))
 	}
-	assertMapValue(t, rules[0], "outbound", "block")
-	assertMapValue(t, rules[1], "outbound", "block")
+	assertMapValue(t, mustAt(t, rules, 0), "outbound", "block")
+	assertMapValue(t, mustAt(t, rules, 1), "outbound", "block")
 }
 
 func TestBuildRoutes_WithCustomRules(t *testing.T) {
@@ -652,19 +655,19 @@ func TestBuildRoutes_WithCustomRules(t *testing.T) {
 		{ID: 3, Match: []string{"allowed.com"}, Action: "direct"},
 	}
 	route := buildRoutes(testRouteRules(rules), nil, nil, nil)
-	allRules := route["rules"].([]M)
+	allRules := mustMapSlice(t, route, "rules")
 
 	if len(allRules) != 5 {
 		t.Fatalf("rules count: got %d, want 5", len(allRules))
 	}
 
-	assertMapValue(t, allRules[2], "outbound", "block")
-	if _, ok := allRules[2]["domain_suffix"]; !ok {
+	assertMapValue(t, mustAt(t, allRules, 2), "outbound", "block")
+	if _, ok := mustAt(t, allRules, 2)["domain_suffix"]; !ok {
 		t.Error("domain rule should use domain_suffix")
 	}
 
-	assertMapValue(t, allRules[3], "outbound", "block")
-	if _, ok := allRules[3]["ip_cidr"]; !ok {
+	assertMapValue(t, mustAt(t, allRules, 3), "outbound", "block")
+	if _, ok := mustAt(t, allRules, 3)["ip_cidr"]; !ok {
 		t.Error("IP rule should use ip_cidr")
 	}
 }
@@ -677,7 +680,7 @@ func TestBuildRoutes_MultiMatch(t *testing.T) {
 		{ID: 2, Match: []string{"*.bypass.com"}, Action: "direct"},
 	}
 	route := buildRoutes(testRouteRules(rules), nil, nil, nil)
-	allRules := route["rules"].([]M)
+	allRules := mustMapSlice(t, route, "rules")
 
 	// 2 default private-IP rules + 1 domain rule + 1 CIDR rule + 1 domain rule = 5
 	if len(allRules) != 5 {
@@ -685,25 +688,25 @@ func TestBuildRoutes_MultiMatch(t *testing.T) {
 	}
 
 	// Rule #2 (index 2): domains from first route (wildcards stripped)
-	domains := allRules[2]["domain_suffix"].([]string)
-	if len(domains) != 2 || domains[0] != "evil.com" || domains[1] != "bad.org" {
+	domains := mustStringSlice(t, mustAt(t, allRules, 2), "domain_suffix")
+	if len(domains) != 2 || mustAt(t, domains, 0) != "evil.com" || mustAt(t, domains, 1) != "bad.org" {
 		t.Errorf("domain_suffix: got %v, want [evil.com bad.org]", domains)
 	}
-	assertMapValue(t, allRules[2], "outbound", "block")
+	assertMapValue(t, mustAt(t, allRules, 2), "outbound", "block")
 
 	// Rule #3 (index 3): CIDRs from first route
-	cidrs := allRules[3]["ip_cidr"].([]string)
-	if len(cidrs) != 1 || cidrs[0] != "192.168.1.0/24" {
+	cidrs := mustStringSlice(t, mustAt(t, allRules, 3), "ip_cidr")
+	if len(cidrs) != 1 || mustAt(t, cidrs, 0) != "192.168.1.0/24" {
 		t.Errorf("ip_cidr: got %v, want [192.168.1.0/24]", cidrs)
 	}
-	assertMapValue(t, allRules[3], "outbound", "block")
+	assertMapValue(t, mustAt(t, allRules, 3), "outbound", "block")
 
 	// Rule #4 (index 4): direct rule (wildcard stripped)
-	directDomains := allRules[4]["domain_suffix"].([]string)
-	if len(directDomains) != 1 || directDomains[0] != "bypass.com" {
+	directDomains := mustStringSlice(t, mustAt(t, allRules, 4), "domain_suffix")
+	if len(directDomains) != 1 || mustAt(t, directDomains, 0) != "bypass.com" {
 		t.Errorf("direct domain_suffix: got %v, want [bypass.com]", directDomains)
 	}
-	assertMapValue(t, allRules[4], "outbound", "direct")
+	assertMapValue(t, mustAt(t, allRules, 4), "outbound", "direct")
 }
 
 func TestBuildRoutes_WithCustomRouteRules(t *testing.T) {
@@ -723,38 +726,38 @@ func TestBuildRoutes_WithCustomRouteRules(t *testing.T) {
 		},
 	}
 	route := buildRoutes(nil, customRules, nil, nil)
-	allRules := route["rules"].([]M)
-	// FIX-N5 (F-N-12-4): 2 private-range block rules first, then ONE
+	allRules := mustMapSlice(t, route, "rules")
+	// 2 private-range block rules first, then ONE
 	// combined custom rule (was: 7 split rules placed before the blocks).
 	if len(allRules) != 3 {
 		t.Fatalf("rules count: got %d, want 3", len(allRules))
 	}
-	assertMapValue(t, allRules[0], "outbound", "block")
-	assertMapValue(t, allRules[1], "outbound", "block")
-	combined := allRules[2]
+	assertMapValue(t, mustAt(t, allRules, 0), "outbound", "block")
+	assertMapValue(t, mustAt(t, allRules, 1), "outbound", "block")
+	combined := mustAt(t, allRules, 2)
 	assertMapValue(t, combined, "outbound", "direct")
-	if combined["domain"].([]string)[0] != "full.example.com" {
+	if mustAt(t, mustStringSlice(t, combined, "domain"), 0) != "full.example.com" {
 		t.Fatalf("unexpected exact domain in combined rule: %v", combined)
 	}
-	if combined["domain_suffix"].([]string)[0] != "example.org" {
+	if mustAt(t, mustStringSlice(t, combined, "domain_suffix"), 0) != "example.org" {
 		t.Fatalf("unexpected domain suffix in combined rule: %v", combined)
 	}
-	if combined["ip_cidr"].([]string)[0] != "1.1.1.0/24" {
+	if mustAt(t, mustStringSlice(t, combined, "ip_cidr"), 0) != "1.1.1.0/24" {
 		t.Fatalf("unexpected ip cidr in combined rule: %v", combined)
 	}
-	if combined["port"].([]int)[0] != 53 {
+	if mustAt(t, mustIntSlice(t, combined, "port"), 0) != 53 {
 		t.Fatalf("unexpected port in combined rule: %v", combined)
 	}
-	if combined["port_range"].([]string)[0] != "1000:1002" {
+	if mustAt(t, mustStringSlice(t, combined, "port_range"), 0) != "1000:1002" {
 		t.Fatalf("unexpected port range in combined rule: %v", combined)
 	}
-	if combined["network"].([]string)[0] != "tcp" {
+	if mustAt(t, mustStringSlice(t, combined, "network"), 0) != "tcp" {
 		t.Fatalf("unexpected network in combined rule: %v", combined)
 	}
-	if combined["source_ip_cidr"].([]string)[0] != "10.10.0.0/16" {
+	if mustAt(t, mustStringSlice(t, combined, "source_ip_cidr"), 0) != "10.10.0.0/16" {
 		t.Fatalf("unexpected source cidr in combined rule: %v", combined)
 	}
-	if combined["source_port_range"].([]string)[0] != "2000:2001" {
+	if mustAt(t, mustStringSlice(t, combined, "source_port_range"), 0) != "2000:2001" {
 		t.Fatalf("unexpected source port range in combined rule: %v", combined)
 	}
 }
@@ -766,20 +769,20 @@ func TestBuildRoutes_RawEscapeHatchThenBlocksThenStructured(t *testing.T) {
 		Action: model.RouteAction{Type: "direct"},
 	}}
 	route := buildRoutes(nil, custom, raw, nil)
-	allRules := route["rules"].([]M)
-	// FIX-N5 (F-N-12-4): raw custom routes keep their escape-hatch
+	allRules := mustMapSlice(t, route, "rules")
+	// Raw custom routes keep their escape-hatch
 	// precedence, the private blocks follow, and structured custom
 	// rules now come after the blocks so they cannot shadow them.
 	if len(allRules) != 4 {
 		t.Fatalf("rules count: got %d, want 4", len(allRules))
 	}
-	if allRules[0]["outbound"] != "raw-tag" {
-		t.Fatalf("expected raw custom route first, got %v", allRules[0]["outbound"])
+	if mustAt(t, allRules, 0)["outbound"] != "raw-tag" {
+		t.Fatalf("expected raw custom route first, got %v", mustAt(t, allRules, 0)["outbound"])
 	}
-	assertMapValue(t, allRules[1], "outbound", "block")
-	assertMapValue(t, allRules[2], "outbound", "block")
-	if allRules[3]["outbound"] != "direct" {
-		t.Fatalf("expected structured route after private blocks, got %v", allRules[3]["outbound"])
+	assertMapValue(t, mustAt(t, allRules, 1), "outbound", "block")
+	assertMapValue(t, mustAt(t, allRules, 2), "outbound", "block")
+	if mustAt(t, allRules, 3)["outbound"] != "direct" {
+		t.Fatalf("expected structured route after private blocks, got %v", mustAt(t, allRules, 3)["outbound"])
 	}
 }
 
@@ -793,24 +796,24 @@ func TestBuildConfigPrependsObserveOnlySniffAndResolveActions(t *testing.T) {
 		}},
 	}
 	cfg := buildConfig(config.KernelConfig{}, spec, testUsers, kernel.TLSCert{}, true)
-	route := cfg["route"].(M)
-	rules := route["rules"].([]M)
+	route := mustChildMap(t, cfg, "route")
+	rules := mustMapSlice(t, route, "rules")
 	if len(rules) < 3 {
 		t.Fatalf("generated route rules: got %d, want at least 3", len(rules))
 	}
-	if !reflect.DeepEqual(rules[0], M{"action": "sniff"}) {
-		t.Fatalf("first rule = %v, want observe-only sniff action", rules[0])
+	if !reflect.DeepEqual(mustAt(t, rules, 0), M{"action": "sniff"}) {
+		t.Fatalf("first rule = %v, want observe-only sniff action", mustAt(t, rules, 0))
 	}
-	if !reflect.DeepEqual(rules[1], M{"action": "resolve"}) {
-		t.Fatalf("second rule = %v, want resolve action", rules[1])
+	if !reflect.DeepEqual(mustAt(t, rules, 1), M{"action": "resolve"}) {
+		t.Fatalf("second rule = %v, want resolve action", mustAt(t, rules, 1))
 	}
-	// FIX2-N1: the spec's CustomRoutes are panel-issued, so they now
+	// The spec's CustomRoutes are panel-issued, so they now
 	// sit behind the two private-range block rules (indices 2-3 after
 	// the prepended actions); the panel rule itself is preserved.
-	if rules[4]["domain"].([]string)[0] != "custom.example" {
-		t.Fatalf("custom route was not preserved after actions: %v", rules[4])
+	if mustStringSlice(t, mustAt(t, rules, 4), "domain")[0] != "custom.example" {
+		t.Fatalf("custom route was not preserved after actions: %v", mustAt(t, rules, 4))
 	}
-	inbound := cfg["inbounds"].([]M)[0]
+	inbound := mustAt(t, mustMapSlice(t, cfg, "inbounds"), 0)
 	if _, exists := inbound["sniff"]; exists {
 		t.Fatal("legacy inbound sniff key must not be emitted")
 	}
@@ -826,15 +829,12 @@ func TestPrependLog3RouteActionsPreservesInterfaceRules(t *testing.T) {
 
 	prependLog3RouteActions(cfg)
 
-	rules, ok := cfg["route"].(M)["rules"].([]interface{})
-	if !ok {
-		t.Fatalf("rules type = %T, want []interface{}", cfg["route"].(M)["rules"])
-	}
+	rules := mustChildValue(t, mustChildMap(t, cfg, "route"), "rules")
 	if len(rules) != 4 ||
-		!reflect.DeepEqual(rules[0], M{"action": "sniff"}) ||
-		!reflect.DeepEqual(rules[1], M{"action": "resolve"}) ||
-		!reflect.DeepEqual(rules[2], first) ||
-		!reflect.DeepEqual(rules[3], second) {
+		!reflect.DeepEqual(mustAt(t, rules, 0), M{"action": "sniff"}) ||
+		!reflect.DeepEqual(mustAt(t, rules, 1), M{"action": "resolve"}) ||
+		!reflect.DeepEqual(mustAt(t, rules, 2), first) ||
+		!reflect.DeepEqual(mustAt(t, rules, 3), second) {
 		t.Fatalf("rules after prepend = %#v; custom elements were not preserved", rules)
 	}
 }
@@ -851,13 +851,13 @@ func TestBuildConfigDisabledLog3AddsNoRouteActions(t *testing.T) {
 	s := New(config.KernelConfig{})
 	s.ConfigureLog3(true, "", 1, "token", 1)
 	cfg := buildConfig(s.cfg, spec, testUsers, kernel.TLSCert{}, s.log3Enabled)
-	rules := cfg["route"].(M)["rules"].([]M)
+	rules := mustMapSlice(t, mustChildMap(t, cfg, "route"), "rules")
 	for _, rule := range rules {
 		if rule["action"] == "sniff" || rule["action"] == "resolve" {
 			t.Fatalf("disabled LOG-3 emitted route action: %v", rule)
 		}
 	}
-	expected := buildRoutes(spec.Routes, spec.CustomRouteRules, nil, spec.CustomRoutes)["rules"].([]M)
+	expected := mustMapSlice(t, buildRoutes(spec.Routes, spec.CustomRouteRules, nil, spec.CustomRoutes), "rules")
 	if !reflect.DeepEqual(rules, expected) {
 		t.Fatalf("disabled LOG-3 route rules differ from pre-LOG-3 output: got=%v want=%v", rules, expected)
 	}
@@ -951,9 +951,76 @@ func TestApplyTransport_WS_MaxEarlyData(t *testing.T) {
 		},
 	}
 	applyTransport(base, testNodeSpec(nc))
-	transport := base["transport"].(M)
+	transport := mustChildMap(t, base, "transport")
 	assertMapValue(t, transport, "max_early_data", 2048)
 	assertMapValue(t, transport, "early_data_header_name", "Sec-WebSocket-Protocol")
+}
+
+// Safe-access helpers: a structural change in the built config must
+// fail the test with a readable message at the exact access site, not
+// panic on an unchecked type assertion or index (which masks the real
+// failure point).
+
+func mustChildMap(t *testing.T, m M, key string) M {
+	t.Helper()
+	v, ok := m[key].(M)
+	if !ok {
+		t.Fatalf("key %q: got %T, want map", key, m[key])
+	}
+	return v
+}
+
+func mustMapSlice(t *testing.T, m M, key string) []M {
+	t.Helper()
+	v, ok := m[key].([]M)
+	if !ok {
+		t.Fatalf("key %q: got %T, want []map", key, m[key])
+	}
+	return v
+}
+
+func mustStringSlice(t *testing.T, m M, key string) []string {
+	t.Helper()
+	v, ok := m[key].([]string)
+	if !ok {
+		t.Fatalf("key %q: got %T, want []string", key, m[key])
+	}
+	return v
+}
+
+func mustIntSlice(t *testing.T, m M, key string) []int {
+	t.Helper()
+	v, ok := m[key].([]int)
+	if !ok {
+		t.Fatalf("key %q: got %T, want []int", key, m[key])
+	}
+	return v
+}
+
+func mustStringValue(t *testing.T, m M, key string) string {
+	t.Helper()
+	v, ok := m[key].(string)
+	if !ok {
+		t.Fatalf("key %q: got %T, want string", key, m[key])
+	}
+	return v
+}
+
+func mustChildValue(t *testing.T, m M, key string) []interface{} {
+	t.Helper()
+	v, ok := m[key].([]interface{})
+	if !ok {
+		t.Fatalf("key %q: got %T, want []interface{}", key, m[key])
+	}
+	return v
+}
+
+func mustAt[T any](t *testing.T, s []T, i int) T {
+	t.Helper()
+	if i < 0 || i >= len(s) {
+		t.Fatalf("index %d out of range (len %d)", i, len(s))
+	}
+	return s[i]
 }
 
 // --- helpers ---

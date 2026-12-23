@@ -13,7 +13,7 @@ import (
 )
 
 func TestBatch1ARevokedUUIDClosesEstablishedTCPAndUDP(t *testing.T) {
-	tracker := NewConnTracker(0)
+	tracker := NewConnTracker()
 	tracker.SetUserMap(map[string]int{"revoked": 1, "retained": 2})
 	ctx := context.Background()
 

@@ -84,7 +84,7 @@ func TestPaceCounted_SuccessDoesNotConverge(t *testing.T) {
 // were already transferred by the zero-copy path; what must not
 // happen is the connection carrying on unpaced).
 func TestCountFunc_PacingFailureClosesConnection(t *testing.T) {
-	tracker := NewConnTracker(0)
+	tracker := NewConnTracker()
 	lim := rate.NewLimiter(rate.Limit(1), 1)
 	tracker.SetSpeedLimitFunc(func(string) *rate.Limiter { return lim })
 
@@ -113,7 +113,7 @@ func TestCountFunc_PacingFailureClosesConnection(t *testing.T) {
 // G1-R3 P0-04-R2, CountFunc level: successful pacing leaves the
 // connection open.
 func TestCountFunc_SuccessKeepsConnectionOpen(t *testing.T) {
-	tracker := NewConnTracker(0)
+	tracker := NewConnTracker()
 	lim := rate.NewLimiter(rate.Limit(1_000_000_000), 1<<20)
 	tracker.SetSpeedLimitFunc(func(string) *rate.Limiter { return lim })
 

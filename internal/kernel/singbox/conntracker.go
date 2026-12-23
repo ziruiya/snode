@@ -5,7 +5,6 @@ import (
 	"io"
 	"maps"
 	"net"
-	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -24,13 +23,6 @@ import (
 	"github.com/ziruiya/xboard-node/internal/log3"
 	"github.com/ziruiya/xboard-node/internal/nlog"
 )
-
-// ipPool caches ipSnapshot maps to reduce allocations.
-var ipPool = sync.Pool{
-	New: func() interface{} {
-		return make(map[string]struct{}, 16)
-	},
-}
 
 // ─── Per-user statistics ────────────────────────────────────────────────────
 
@@ -97,38 +89,6 @@ func (u *userStats) removeConn(sourceIP string) {
 	u.mu.Unlock()
 }
 
-// distinctIPs returns the number of distinct IPs currently connected.
-func (u *userStats) distinctIPs() int {
-	u.mu.Lock()
-	n := len(u.ips)
-	u.mu.Unlock()
-	return n
-}
-
-// ipSnapshot returns a pooled copy of the current IP set.
-func (u *userStats) ipSnapshot() map[string]struct{} {
-	cp := ipPool.Get().(map[string]struct{})
-	for k := range cp {
-		delete(cp, k)
-	}
-	u.mu.Lock()
-	for ip := range u.ips {
-		cp[ip] = struct{}{}
-	}
-	u.mu.Unlock()
-	return cp
-}
-
-// releaseIPSnapshot returns the snapshot to pool.
-// Large maps are discarded to prevent memory bloat.
-func releaseIPSnapshot(m map[string]struct{}) {
-	// Discard large maps to prevent pool memory bloat
-	if len(m) > 64 {
-		return
-	}
-	ipPool.Put(m)
-}
-
 // aliveIPList returns the set of alive IPs as a boolean map (for reporting).
 func (u *userStats) aliveIPList() map[string]bool {
 	u.mu.Lock()
@@ -189,7 +149,7 @@ type connRef struct {
 	conn io.Closer
 }
 
-func NewConnTracker(_ int) *ConnTracker {
+func NewConnTracker() *ConnTracker {
 	return &ConnTracker{
 		traffic:       new(trafficCounters),
 		users:         make(map[int]*userStats),
@@ -228,7 +188,10 @@ func (t *ConnTracker) SetDeviceLimitFunc(fn func(uuid string) (int, bool)) {
 
 // SetUserMap replaces the UUID→userID mapping and ensures per-user stats
 // structs exist for all users. Old users that are no longer present keep
-// their stats until their connections drain.
+// their stats until their connections drain; once drained, a later
+// SetUserMap call reclaims the stats struct (and its shared traffic
+// counter when it holds no unreported bytes) instead of accumulating
+// one entry per historical user for the life of the process.
 func (t *ConnTracker) SetUserMap(m map[string]int) {
 	t.usersMu.Lock()
 	var revoked []io.Closer
@@ -246,6 +209,30 @@ func (t *ConnTracker) SetUserMap(m map[string]int) {
 		if _, ok := t.users[uid]; !ok {
 			t.users[uid] = &userStats{userTraffic: t.traffic.forUser(uid), ips: make(map[string]int)}
 		}
+	}
+	present := make(map[int]struct{}, len(m))
+	for _, uid := range m {
+		present[uid] = struct{}{}
+	}
+	for uid, us := range t.users {
+		if _, ok := present[uid]; ok {
+			continue
+		}
+		us.mu.Lock()
+		drained := us.connCount == 0
+		us.mu.Unlock()
+		if !drained {
+			continue
+		}
+		delete(t.users, uid)
+		// The shared traffic counter is the cumulative accounting
+		// record: reclaim it only when it holds no bytes, otherwise
+		// keep it so totals() still reports the user's traffic.
+		t.traffic.mu.Lock()
+		if counter, ok := t.traffic.users[uid]; ok && counter.upload.Load() == 0 && counter.download.Load() == 0 {
+			delete(t.traffic.users, uid)
+		}
+		t.traffic.mu.Unlock()
 	}
 	t.usersMu.Unlock()
 	for _, conn := range revoked {
@@ -283,56 +270,17 @@ func (t *ConnTracker) ClearGlobalDevices() {
 
 // RoutedConnection wraps a TCP conn to count bytes per-user, track IPs,
 // and optionally rate-limit. Gate-keeps device limits at connection time.
-func reflectionString(v reflect.Value, names ...string) string {
-	if !v.IsValid() {
-		return ""
-	}
-	if v.Kind() == reflect.Pointer {
-		if v.IsNil() {
-			return ""
-		}
-		v = v.Elem()
-	}
-	if v.Kind() != reflect.Struct {
-		return ""
-	}
-	for _, name := range names {
-		f := v.FieldByName(name)
-		if f.IsValid() && f.Kind() == reflect.String {
-			return f.String()
-		}
-	}
-	return ""
-}
-
+// metadataDomain and metadataProtocol read the sniffed fields of
+// adapter.InboundContext directly: it is a concrete struct, so field
+// access is compile-time checked. (Previously these were extracted by
+// reflection on field-name strings; an upstream rename would have
+// silently yielded "" and misclassified the destlog fact source.)
 func metadataDomain(metadata adapter.InboundContext) string {
-	v := reflect.ValueOf(metadata)
-	if v.Kind() == reflect.Pointer {
-		if v.IsNil() {
-			return ""
-		}
-		v = v.Elem()
-	}
-	f := v.FieldByName("Domain")
-	if f.IsValid() && f.Kind() == reflect.String {
-		return strings.TrimSuffix(strings.ToLower(f.String()), ".")
-	}
-	return ""
+	return strings.TrimSuffix(strings.ToLower(metadata.Domain), ".")
 }
 
 func metadataProtocol(metadata adapter.InboundContext) string {
-	v := reflect.ValueOf(metadata)
-	if v.Kind() == reflect.Pointer {
-		if v.IsNil() {
-			return ""
-		}
-		v = v.Elem()
-	}
-	f := v.FieldByName("Protocol")
-	if f.IsValid() && f.Kind() == reflect.String {
-		return strings.ToLower(f.String())
-	}
-	return ""
+	return strings.ToLower(metadata.Protocol)
 }
 
 func (t *ConnTracker) registerDestlog(uid int, metadata adapter.InboundContext) log3.Observation {
@@ -343,13 +291,11 @@ func (t *ConnTracker) registerDestlog(uid int, metadata adapter.InboundContext) 
 	destIP := ""
 	port := 0
 	dest := metadata.Destination
-	fqdn := reflectionString(reflect.ValueOf(dest), "Fqdn", "FQDN", "Domain")
-	if fqdn != "" {
-		destDomain = strings.ToLower(strings.TrimSuffix(fqdn, "."))
+	if dest.Fqdn != "" {
+		destDomain = strings.ToLower(strings.TrimSuffix(dest.Fqdn, "."))
 	}
 	if metadata.Destination.Addr.IsValid() {
 		destIP = metadata.Destination.Addr.String()
-		port = int(metadata.Destination.Port)
 	}
 	port = int(metadata.Destination.Port)
 	obs := log3.Observation{Window: time.Now(), UserID: uid, DestDomain: destDomain, DestIP: destIP, DestPort: port, Sessions: 1, EvidenceQuality: 1}
@@ -692,6 +638,7 @@ func (t *ConnTracker) CloseByID(id string) bool {
 	if !ok {
 		return false
 	}
+	setTrackedPolicyClose(conn.conn)
 	conn.conn.Close()
 	return true
 }
@@ -1048,7 +995,9 @@ func (c *trackedConn) Close() error {
 		if c.us != nil {
 			c.us.removeConn(c.sourceIP)
 		}
-		c.tracker.removeConnRef(c.connID)
+		if c.tracker != nil {
+			c.tracker.removeConnRef(c.connID)
+		}
 	})
 	return c.closeErr
 }
@@ -1268,7 +1217,9 @@ func (c *trackedPacketConn) Close() error {
 		if c.us != nil {
 			c.us.removeConn(c.sourceIP)
 		}
-		c.tracker.removeConnRef(c.connID)
+		if c.tracker != nil {
+			c.tracker.removeConnRef(c.connID)
+		}
 	})
 	return c.closeErr
 }

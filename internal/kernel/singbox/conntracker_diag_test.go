@@ -85,7 +85,7 @@ func TestTrackedCloseKeepsM1SetupFailureAndForensicReasonIndependent(t *testing.
 			if session == nil {
 				t.Fatal("collector did not create diagnostic session")
 			}
-			tracked := &trackedConn{diagnostic: session, Conn: &testConn{}, tracker: NewConnTracker(0)}
+			tracked := &trackedConn{diagnostic: session, Conn: &testConn{}, tracker: NewConnTracker()}
 			if tt.policyClose {
 				tracked.policyClose.Store(true)
 			}
@@ -154,7 +154,7 @@ func TestTrackedCloseKeepsM1SetupFailureAndForensicReasonIndependent(t *testing.
 }
 
 func TestDeviceGateRejectionUsesPolicyCloseFlagPath(t *testing.T) {
-	tracker := NewConnTracker(0)
+	tracker := NewConnTracker()
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
 	tracker.SetDeviceLimitFunc(func(string) (int, bool) {
 		return 1, true
@@ -174,7 +174,7 @@ func TestDeviceGateRejectionUsesPolicyCloseFlagPath(t *testing.T) {
 }
 
 func TestPacingConvergenceMarksPolicyAndNormalCloseKeepsEstablished(t *testing.T) {
-	tracker := NewConnTracker(0)
+	tracker := NewConnTracker()
 	tracker.SetUserMap(map[string]int{"u": 7})
 	lim := rate.NewLimiter(rate.Limit(1), 0)
 	tracker.SetSpeedLimitFunc(func(string) *rate.Limiter { return lim })
@@ -202,7 +202,7 @@ func TestPacingConvergenceMarksPolicyAndNormalCloseKeepsEstablished(t *testing.T
 }
 
 func TestCloseByUUIDMarksAllTrackedConnectionsPolicy(t *testing.T) {
-	tracker := NewConnTracker(0)
+	tracker := NewConnTracker()
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
 	tcp := tracker.RoutedConnection(context.Background(), &testConn{}, testInboundContext("uuid-1", "1.1.1.1"), nil, nil).(*trackedConn)
 	packetBase, packetPeer := net.Pipe()
@@ -229,7 +229,7 @@ func TestCloseByUUIDMarksAllTrackedConnectionsPolicy(t *testing.T) {
 // setup-failed flag that Close passes to diagnostics.Session.Close.
 
 func TestTrackedConnHandshakeFailureMarksConnectError(t *testing.T) {
-	tracker := NewConnTracker(0)
+	tracker := NewConnTracker()
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
 	base := &testConn{}
 	wrapped := tracker.RoutedConnection(context.Background(), base, testInboundContext("uuid-1", "1.1.1.1"), nil, nil)
@@ -258,7 +258,7 @@ func TestTrackedConnHandshakeFailureMarksConnectError(t *testing.T) {
 }
 
 func TestTrackedConnHandshakeSuccessKeepsConnectErrorClear(t *testing.T) {
-	tracker := NewConnTracker(0)
+	tracker := NewConnTracker()
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
 	base := &testConn{}
 	wrapped := tracker.RoutedConnection(context.Background(), base, testInboundContext("uuid-1", "1.1.1.1"), nil, nil)
@@ -281,7 +281,7 @@ func TestTrackedConnHandshakeSuccessKeepsConnectErrorClear(t *testing.T) {
 }
 
 func TestTrackedPacketConnHandshakeFailureMarksConnectError(t *testing.T) {
-	tracker := NewConnTracker(0)
+	tracker := NewConnTracker()
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
 	udp, peer := net.Pipe()
 	defer peer.Close()
@@ -307,7 +307,7 @@ func TestTrackedPacketConnHandshakeFailureMarksConnectError(t *testing.T) {
 }
 
 func TestTrackedPacketConnHandshakeSuccessKeepsConnectErrorClear(t *testing.T) {
-	tracker := NewConnTracker(0)
+	tracker := NewConnTracker()
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
 	udp, peer := net.Pipe()
 	defer peer.Close()

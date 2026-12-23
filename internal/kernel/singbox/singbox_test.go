@@ -75,7 +75,7 @@ func testInboundContext(uuid, ip string) adapter.InboundContext {
 }
 
 func TestConnTrackerRoutedConnectionTracksTrafficAndAliveIPs(t *testing.T) {
-	tracker := NewConnTracker(0)
+	tracker := NewConnTracker()
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
 	base := &testConn{reads: [][]byte{[]byte("hello")}}
 
@@ -117,7 +117,7 @@ func TestConnTrackerRoutedConnectionTracksTrafficAndAliveIPs(t *testing.T) {
 }
 
 func TestConnTrackerRoutedConnectionRejectsWhenDeviceLimitExceeded(t *testing.T) {
-	tracker := NewConnTracker(0)
+	tracker := NewConnTracker()
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
 	tracker.SetDeviceLimitFunc(func(uuid string) (int, bool) {
 		if uuid != "uuid-1" {
@@ -143,7 +143,7 @@ func TestConnTrackerRoutedConnectionRejectsWhenDeviceLimitExceeded(t *testing.T)
 }
 
 func TestConnTrackerCheckDeviceGateMergesFreshGlobalDevices(t *testing.T) {
-	tracker := NewConnTracker(0)
+	tracker := NewConnTracker()
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
 	us := tracker.users[1]
 	us.addConn("1.1.1.1")
@@ -164,7 +164,7 @@ func TestConnTrackerCheckDeviceGateMergesFreshGlobalDevices(t *testing.T) {
 }
 
 func TestConnTrackerCloseByIDClosesTrackedConnection(t *testing.T) {
-	tracker := NewConnTracker(0)
+	tracker := NewConnTracker()
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
 	base := &testConn{}
 	wrapped := tracker.RoutedConnection(context.Background(), base, testInboundContext("uuid-1", "1.1.1.1"), nil, nil)
@@ -181,7 +181,7 @@ func TestConnTrackerCloseByIDClosesTrackedConnection(t *testing.T) {
 }
 
 func TestConnTrackerRateLimitHonorsContextCancellation(t *testing.T) {
-	tracker := NewConnTracker(0)
+	tracker := NewConnTracker()
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
 	// The lookup contract is a SHARED per-user bucket (as
 	// SpeedTracker.GetLimiter provides): connections resolve the

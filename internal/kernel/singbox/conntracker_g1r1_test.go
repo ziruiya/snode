@@ -22,7 +22,7 @@ import (
 func TestTrackedConn_GovernanceLifecycleOnExistingConnection(t *testing.T) {
 	l := limiter.New()
 	st := limiter.NewSpeedTracker(l)
-	tracker := NewConnTracker(0)
+	tracker := NewConnTracker()
 	tracker.SetSpeedLimitFunc(st.GetLimiter)
 
 	setUsers := func(users []model.UserSpec) {
@@ -178,7 +178,7 @@ func TestWaitForTokens_BurstShrinksMidWait(t *testing.T) {
 // G1-R2 P0-04-R1: trackedConn.Write must deliver the FULL buffer in
 // burst-sized chunks — never a short count with a nil error.
 func TestTrackedConn_WriteCompletesOverBurst(t *testing.T) {
-	tracker := NewConnTracker(0)
+	tracker := NewConnTracker()
 	shared := rate.NewLimiter(rate.Limit(10_000_000), 65536)
 	tracker.SetSpeedLimitFunc(func(string) *rate.Limiter { return shared })
 	base := &testConn{}

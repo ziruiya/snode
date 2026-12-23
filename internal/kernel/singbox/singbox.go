@@ -222,7 +222,7 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 	}
 
 	// Fresh tracker on full restart.
-	tracker := NewConnTracker(0)
+	tracker := NewConnTracker()
 	tracker.traffic = &s.traffic
 	tracker.diagnostics = s.diagnostics
 	tracker.destlog = s.destlog

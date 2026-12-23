@@ -209,7 +209,7 @@ func TestFIXN5_CustomRuleMatchDimensionsAreANDed(t *testing.T) {
 }
 
 func TestFIXN5_UDPPacketZeroCopyDirection(t *testing.T) {
-	tracker := NewConnTracker(0)
+	tracker := NewConnTracker()
 	us := &userStats{userTraffic: &userTraffic{}}
 	pc := &trackedPacketConn{
 		tracker: tracker,
@@ -248,7 +248,7 @@ func TestFIXN5_DestlogBytesCountedExactlyOnce(t *testing.T) {
 		t.Fatalf("NewRing: %v", err)
 	}
 	agg := log3.NewAggregator(ring, 1, 1)
-	tracker := NewConnTracker(0)
+	tracker := NewConnTracker()
 	tracker.destlog = agg
 	obs := log3.Observation{
 		Window:          time.Now(),
