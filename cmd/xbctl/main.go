@@ -383,6 +383,9 @@ func run(args []string) error {
 	}
 	switch args[0] {
 	case "status":
+		if len(args) > 1 {
+			return fmt.Errorf("status takes no arguments, got %v", args[1:])
+		}
 		return runStatus()
 	case "list":
 		return runList(args[1:])
@@ -391,8 +394,11 @@ func run(args []string) error {
 	case "service":
 		return runService(args[1:])
 	case "logs", "log":
-		return runService([]string{"logs"})
+		return runService(append([]string{"logs"}, args[1:]...))
 	case "health":
+		if len(args) > 1 {
+			return fmt.Errorf("health takes no arguments, got %v", args[1:])
+		}
 		return runHealth()
 	case "bind":
 		return runBind(args[1:])
@@ -411,6 +417,9 @@ func run(args []string) error {
 	case "uninstall":
 		return runUninstall(args[1:])
 	case "version", "-v", "--version":
+		if len(args) > 1 {
+			return fmt.Errorf("version takes no arguments, got %v", args[1:])
+		}
 		fmt.Printf("sctl %s (built %s)\n", version, buildTime)
 		return nil
 	case "config":
@@ -460,6 +469,10 @@ func runStatus() error {
 	ver := "unknown"
 	if meta, err := loadInstallMetaCompat(); err == nil {
 		ver = meta.Version
+	} else {
+		// F-N-02-07: a failed meta load must not silently read as
+		// "unknown version" — say why on stderr.
+		fmt.Fprintf(os.Stderr, "warning: install meta unavailable: %v\n", err)
 	}
 	fmt.Printf("  version:  %s\n", ver)
 
@@ -475,8 +488,9 @@ func runStatus() error {
 	// Instance list
 	rows, err := collectInstanceRows()
 	if err != nil {
-		fmt.Printf("  (no instances found: %v)\n", err)
-		return nil
+		// F-N-02-07: scripts read the exit code; an unreadable
+		// instance set is a failure, not a healthy empty node.
+		return fmt.Errorf("collect instances: %w", err)
 	}
 	return printRows(rows, "text")
 }
@@ -491,7 +505,10 @@ func validOutput(output string) error {
 }
 
 func runList(args []string) error {
-	output := parseOutput(args)
+	output, err := parseOutputStrict(args)
+	if err != nil {
+		return err
+	}
 	if err := validOutput(output); err != nil {
 		return err
 	}
@@ -516,7 +533,10 @@ func runInstance(args []string) error {
 		return errors.New("usage: sctl instance get <id> [--output text|json]")
 	}
 	id := args[1]
-	output := parseOutput(args[2:])
+	output, err := parseOutputStrict(args[2:])
+	if err != nil {
+		return err
+	}
 	if err := validOutput(output); err != nil {
 		return err
 	}
@@ -726,7 +746,7 @@ func runBind(args []string) error {
 		}
 		return removeBinding(panel, 0, machineID, "")
 	case "remove":
-		if len(rest) == 0 {
+		if len(rest) != 1 {
 			return errors.New("usage: sctl bind remove <instance-id>")
 		}
 		return removeBinding("", 0, 0, rest[0])
@@ -932,13 +952,6 @@ func runUpgrade(args []string) error {
 		return fmt.Errorf("replace sctl: %w (node binary rolled back)", err)
 	}
 
-	// Recreate /usr/bin/sctl symlink and drop the legacy one.
-	_ = os.Remove(legacyCLISymlink)
-	_ = os.Remove(defaultCLISymlink)
-	if err := os.Symlink(defaultCLIPath, defaultCLISymlink); err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: recreate %s symlink: %v\n", defaultCLISymlink, err)
-	}
-
 	// Restart service
 	fmt.Println("Restarting service...")
 	daemonReloadWarn()
@@ -952,6 +965,15 @@ func runUpgrade(args []string) error {
 	// failure.
 	if !waitForHealthz(15 * time.Second) {
 		return rollback("service did not become healthy")
+	}
+
+	// F-N-02-13: only swap the CLI symlinks once the new binaries
+	// have proven healthy — swapping earlier left the legacy link
+	// deleted on the rollback path, a state unlike pre-upgrade.
+	_ = os.Remove(legacyCLISymlink)
+	_ = os.Remove(defaultCLISymlink)
+	if err := os.Symlink(defaultCLIPath, defaultCLISymlink); err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: recreate %s symlink: %v\n", defaultCLISymlink, err)
 	}
 
 	// Clean up backups (F-N-01-17: leftovers are reported, not silent).
@@ -1127,6 +1149,7 @@ func runUninstall(args []string) error {
 			warnings = append(warnings, fmt.Sprintf("remove %s: %v", defaultMetaPath, err))
 		}
 		fmt.Printf("Config preserved under %s\n", defaultInstallRoot)
+		fmt.Fprintf(os.Stderr, "Warning: %s was preserved and still contains live instance tokens; use --purge or remove it before handing this machine over\n", defaultCredentialsPath)
 	}
 
 	if len(warnings) > 0 {
@@ -1268,6 +1291,7 @@ func fetchExpectedSHA256(artifact, version string) (string, error) {
 // parseSHA256SUMS extracts the digest for artifact from sha256sum-format
 // manifest text ("<hex>  <name>" or "<hex> *<name>" per line).
 func parseSHA256SUMS(manifest, artifact string) (string, error) {
+	found := ""
 	for _, line := range strings.Split(manifest, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) != 2 {
@@ -1281,9 +1305,17 @@ func parseSHA256SUMS(manifest, artifact string) (string, error) {
 		if err != nil || len(raw) != sha256.Size {
 			return "", fmt.Errorf("malformed sha256 for %s in checksums manifest", artifact)
 		}
-		return sum, nil
+		if found != "" {
+			// F-N-02-18: duplicate entries are ambiguous — which
+			// digest wins must never depend on line order.
+			return "", fmt.Errorf("duplicate sha256 entries for %s in checksums manifest", artifact)
+		}
+		found = sum
 	}
-	return "", fmt.Errorf("no sha256 entry for %s in checksums manifest", artifact)
+	if found == "" {
+		return "", fmt.Errorf("no sha256 entry for %s in checksums manifest", artifact)
+	}
+	return found, nil
 }
 
 // verifyFileSHA256 reports whether the file at path matches the expected
@@ -1394,15 +1426,30 @@ func runCommandTimeout(timeout time.Duration, name string, args ...string) error
 }
 
 func parseOutput(args []string) string {
+	out, _ := parseOutputStrict(args)
+	return out
+}
+
+// parseOutputStrict is parseOutput with operator errors surfaced
+// (F-N-02-19): unknown args and a value-less --output are errors,
+// never a silent fall back to text.
+func parseOutputStrict(args []string) (string, error) {
+	out := "text"
 	for i := 0; i < len(args); i++ {
-		if args[i] == "--output" && i+1 < len(args) {
-			return args[i+1]
-		}
-		if strings.HasPrefix(args[i], "--output=") {
-			return strings.TrimPrefix(args[i], "--output=")
+		switch {
+		case args[i] == "--output":
+			if i+1 >= len(args) {
+				return "", errors.New("missing value for --output")
+			}
+			out = args[i+1]
+			i++
+		case strings.HasPrefix(args[i], "--output="):
+			out = strings.TrimPrefix(args[i], "--output=")
+		default:
+			return "", fmt.Errorf("unknown arg: %s", args[i])
 		}
 	}
-	return "text"
+	return out, nil
 }
 
 func parseRemoveNodeArgs(args []string) (string, int, error) {
@@ -1478,6 +1525,14 @@ func parsePositiveInt(raw string, field string) (int, error) {
 }
 
 func removeBinding(panelURL string, nodeID int, machineID int, instanceID string) error {
+	// F-N-02-21: an unmigrated legacy-layout install must behave
+	// like the upgrade path (which migrates first), not fail with
+	// a bare read error on the new path.
+	if !fileExists(defaultConfigPath) && fileExists(legacyConfigPath) {
+		if err := migrateLegacyInstallIfPresent(); err != nil {
+			return fmt.Errorf("migrate legacy install before remove: %w", err)
+		}
+	}
 	releaseLock, err := acquireOpLock(opLockPath(defaultMetaPath))
 	if err != nil {
 		return err
@@ -1736,10 +1791,6 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 	if p.HealthPort != 0 {
 		out.HealthPort = p.HealthPort
 	}
-	if p.Log3 != (config.Log3Config{}) {
-		log3 := p.Log3
-		out.Log3 = &log3
-	}
 	if p.Node.PushInterval != 0 || p.Node.PullInterval != 0 || p.Node.TrackInterval != 0 || p.Node.DeviceReportInterval != 0 {
 		out.Node = &fileNodeConfig{
 			PushInterval:         p.Node.PushInterval,
@@ -1810,10 +1861,6 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 			// bind/unbind rewrites erased standalone mode entirely.
 			fi.Standalone = inst.Standalone
 		}
-		if inst.Log3 != (config.Log3Config{}) {
-			log3 := inst.Log3
-			fi.Log3 = &log3
-		}
 		if inst.IsMachineMode() && inst.Machine != nil {
 			fi.Machine = &fileMachineConfig{
 				MachineID:           inst.Machine.MachineID,
@@ -1829,9 +1876,6 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 		}
 		if log3ConfigNonZero(inst.Log3) {
 			fi.Log3 = &inst.Log3
-		}
-		if inst.Standalone != nil {
-			fi.Standalone = inst.Standalone
 		}
 		if inst.WS.StatusInterval != 0 || inst.WS.HandshakeTimeout != 0 || inst.WS.BackoffInitial != 0 || inst.WS.BackoffMax != 0 || inst.WS.DiscoveryInterval != 0 {
 			fi.WS = &inst.WS
@@ -1852,8 +1896,25 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 	if err := yaml.Unmarshal(data, &check); err != nil {
 		return fmt.Errorf("validate marshalled config: %w", err)
 	}
-	if got := len(normalizeRootInstances(&check)); got != len(instances) {
-		return fmt.Errorf("validate marshalled config: instance count %d, want %d; refusing to write", got, len(instances))
+	gotInstances := normalizeRootInstances(&check)
+	if len(gotInstances) != len(instances) {
+		return fmt.Errorf("validate marshalled config: instance count %d, want %d; refusing to write", len(gotInstances), len(instances))
+	}
+	// F-N-02-30: count alone lets field-level loss through. Compare
+	// the identity/addressing fields of every instance as written.
+	for i, want := range instances {
+		got := gotInstances[i]
+		if got.Panel.URL != want.Panel.URL || got.Panel.NodeID != want.Panel.NodeID ||
+			got.HealthPort != want.HealthPort || got.Panel.TokenEnv != want.Panel.TokenEnv ||
+			got.Kernel.Type != want.Kernel.Type {
+			return fmt.Errorf("validate marshalled config: instance %d fields differ after marshal (url/node/health/token_env/kernel); refusing to write", i)
+		}
+		if (got.Machine == nil) != (want.Machine == nil) {
+			return fmt.Errorf("validate marshalled config: instance %d machine presence differs after marshal; refusing to write", i)
+		}
+		if got.Machine != nil && want.Machine != nil && got.Machine.MachineID != want.Machine.MachineID {
+			return fmt.Errorf("validate marshalled config: instance %d machine id differs after marshal; refusing to write", i)
+		}
 	}
 	return writeFileAtomicWithBackup(path, data, 0o600)
 }
@@ -1999,17 +2060,21 @@ func collectInstanceRows() ([]instanceRow, error) {
 	return collectRowsFromConfig()
 }
 
+// sameRowIDs reports whether meta rows and config rows agree.
+// F-N-02-32: comparing only the ID multiset let a meta whose
+// panel/mode/target/health fields had gone stale pass as truth;
+// every displayed field is compared now.
 func sameRowIDs(a, b []instanceRow) bool {
 	if len(a) != len(b) {
 		return false
 	}
-	ids := make(map[string]int, len(a))
+	counts := make(map[instanceRow]int, len(a))
 	for _, r := range a {
-		ids[r.ID]++
+		counts[r]++
 	}
 	for _, r := range b {
-		ids[r.ID]--
-		if ids[r.ID] < 0 {
+		counts[r]--
+		if counts[r] < 0 {
 			return false
 		}
 	}
@@ -2039,7 +2104,7 @@ func collectRowsFromMeta() ([]instanceRow, error) {
 }
 
 func collectRowsFromConfig() ([]instanceRow, error) {
-	root, err := config.LoadRoot(defaultConfigPath)
+	root, err := config.LoadRoot(resolveExistingPath(defaultConfigPath, legacyConfigPath))
 	if err != nil {
 		return nil, err
 	}
@@ -2087,35 +2152,46 @@ func printRows(rows []instanceRow, output string) error {
 	for _, row := range rows {
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", row.ID, row.Mode, row.Panel, row.Target, row.Service, row.Health)
 	}
-	tw.Flush()
+	// F-N-02-34: a failed flush means a truncated table; it is an
+	// error, not a successful list.
+	if err := tw.Flush(); err != nil {
+		return err
+	}
 	_, err := fmt.Print(buf.String())
 	return err
 }
 
 func systemctlState() string {
-	cmd := exec.Command("systemctl", "is-active", serviceName)
+	// F-N-02-35: bound the call — a hung systemd must not hang
+	// every read-only sctl command forever.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "systemctl", "is-active", serviceName)
 	// F-N-01-61: stdout only — merging stderr into the output lets a
 	// systemctl error message pose as the service state.
-	out, err := cmd.Output()
+	out, _ := cmd.Output()
 	state := strings.TrimSpace(string(out))
 	if state != "" {
 		return state
 	}
-	if err != nil {
-		return "unknown"
-	}
-	return state
+	return "unknown"
 }
 
 // waitForHealthz polls the configured health endpoint until it answers
-// 200 or the timeout elapses. When no health port is configured there is
-// nothing to probe and it reports success.
+// 200 or the timeout elapses. When no health port is configured it
+// falls back to requiring an active systemd service (F-N-02-14).
 func waitForHealthz(timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
 	for {
 		switch healthStatus() {
-		case "ok", "disabled":
+		case "ok":
 			return true
+		case "disabled":
+			// F-N-02-14: no health port configured is not liveness
+			// evidence. Accept only an actually-active service.
+			if systemctlState() == "active" {
+				return true
+			}
 		}
 		if time.Now().After(deadline) {
 			return false
@@ -2135,10 +2211,17 @@ func instanceAwareHealth() string {
 	// path cannot preserve must not make health report a false
 	// "disabled" (NU-2 登记③).
 	port := 0
-	if root, err := loadRootConfigLenient(defaultConfigPath); err == nil {
+	cfgPath := resolveExistingPath(defaultConfigPath, legacyConfigPath)
+	if root, err := loadRootConfigLenient(cfgPath); err == nil {
 		if p, err := effectiveHealthPort(root); err == nil {
 			port = p
+		} else {
+			// F-N-02-36: a present-but-unreadable config must not be
+			// indistinguishable from an absent one.
+			fmt.Fprintf(os.Stderr, "warning: effective health port from %s: %v\n", cfgPath, err)
 		}
+	} else if _, statErr := os.Stat(cfgPath); statErr == nil {
+		fmt.Fprintf(os.Stderr, "warning: load config %s for health check: %v\n", cfgPath, err)
 	}
 	if port == 0 {
 		// Fall back to install-meta (written in config order).
@@ -2156,7 +2239,12 @@ func instanceAwareHealth() string {
 // returns "ok" only for the node's own JSON status document.
 func probeHealthz(port int) string {
 	url := fmt.Sprintf("http://127.0.0.1:%d/healthz", port)
-	client := &http.Client{Timeout: 3 * time.Second}
+	// F-N-02-37: never follow redirects — the health verdict must
+	// come from the local listener itself, not wherever a 302
+	// points (including off-box).
+	client := &http.Client{Timeout: 3 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
 	resp, err := client.Get(url)
 	if err != nil {
 		return "down"
@@ -2223,6 +2311,12 @@ func runConfig(args []string) error {
 	}
 	switch args[0] {
 	case "init":
+		// F-N-02-38: config init writes files at caller-chosen
+		// paths; it gets the same root gate as bind/upgrade/
+		// uninstall. health-port below is read-only and stays open.
+		if err := ensureRoot("config init"); err != nil {
+			return err
+		}
 		return runConfigInit(args[1:])
 	case "health-port":
 		return runConfigHealthPort(args[1:])
@@ -2325,6 +2419,9 @@ func runConfigInit(args []string) error {
 			if err != nil {
 				return fmt.Errorf("invalid --gogc: %w", err)
 			}
+			if v < 0 {
+				return fmt.Errorf("invalid --gogc %d: must be >= 0", v)
+			}
 			gogc = v
 		case "--install-root":
 			i++
@@ -2362,6 +2459,9 @@ func runConfigInit(args []string) error {
 	// service start, after the config is already on disk.
 	if u, err := url.Parse(panelURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return fmt.Errorf("invalid --panel-url %q: want an http(s) URL with a host", panelURL)
+	}
+	if gomemlimit != "" && !validGoMemLimit(gomemlimit) {
+		return fmt.Errorf("invalid --gomemlimit %q: want a size like 256MiB or 1GiB", gomemlimit)
 	}
 	if kernelType != "" && kernelType != "singbox" && kernelType != "xray" {
 		return fmt.Errorf("invalid --kernel %q: want singbox or xray", kernelType)
@@ -2438,9 +2538,13 @@ func runConfigInit(args []string) error {
 
 	// Serialise against concurrent bind/unbind/upgrade operations
 	// for the whole read-modify-write cycle (F-N-01-42).
-	lockAnchor := configOut
+	// F-N-02-41: anchor the lock on the READ source (configIn):
+	// that is the tree other sctl operations (removeBinding on the
+	// default paths) also guard; anchoring on a separate --output
+	// directory gave split-path callers a different lock entirely.
+	lockAnchor := configIn
 	if lockAnchor == "" {
-		lockAnchor = configIn
+		lockAnchor = configOut
 	}
 	if lockAnchor == "" {
 		lockAnchor = defaultConfigPath
@@ -2563,6 +2667,14 @@ func runConfigInit(args []string) error {
 	return nil
 }
 
+var goMemLimitPattern = regexp.MustCompile(`^\d+(\.\d+)?(B|KiB|MiB|GiB|TiB|KB|MB|GB|TB)?$`)
+
+// validGoMemLimit validates a GOMEMLIMIT value up front
+// (F-N-02-39) instead of letting the service fail at start.
+func validGoMemLimit(v string) bool {
+	return goMemLimitPattern.MatchString(strings.TrimSpace(v))
+}
+
 // preserveInstanceFields fills zero-valued fields of next from the
 // stored instance prev (F-N-01-77): re-binding an existing instance must
 // not reset configuration the operator did not pass this time.
@@ -2610,6 +2722,12 @@ func mergeCredentials(srcPath, dstPath, key, value string) error {
 	// variables into the env file.
 	if strings.ContainsAny(value, "\r\n") {
 		return fmt.Errorf("credential value for %s contains a newline", key)
+	}
+	// F-N-02-43: systemd EnvironmentFile parsing truncates at
+	// whitespace and treats # as a comment start; such a token
+	// would be stored in a form that parses back differently.
+	if strings.ContainsAny(value, " \t#") {
+		return fmt.Errorf("credential value for %s contains a space, tab or '#', which EnvironmentFile parsing would truncate", key)
 	}
 	var lines []string
 	if srcPath != "" {
@@ -2707,10 +2825,17 @@ func writeInstallMetaVersioned(path string, root *config.RootConfig, ver, latest
 func runConfigHealthPort(args []string) error {
 	cfgPath := defaultConfigPath
 	for i := 0; i < len(args); i++ {
-		if args[i] == "--config" && i+1 < len(args) {
-			i++
-			cfgPath = args[i]
+		// F-N-02-44: unknown args and a value-less --config are
+		// operator errors — install.sh must not silently get the
+		// default file's port for a mistyped invocation.
+		if args[i] != "--config" {
+			return fmt.Errorf("unknown health-port arg: %s", args[i])
 		}
+		if i+1 >= len(args) {
+			return errors.New("missing value for --config")
+		}
+		i++
+		cfgPath = args[i]
 	}
 	root, err := loadRootConfigLenient(cfgPath)
 	if err != nil {
@@ -2822,9 +2947,34 @@ func migrateLegacyInstallIfPresent() error {
 // loadInstallMetaCompat reads install meta from the new path,
 // falling back to the legacy path so old meta fields stay readable
 // before migration has run.
+// resolveExistingPath returns primary when it exists, else the
+// legacy fallback when that exists, else primary (F-N-02-21/33:
+// read paths must agree with the meta compat fallback instead of
+// each consulting a different layout).
+func resolveExistingPath(primary, legacy string) string {
+	if _, err := os.Stat(primary); err == nil {
+		return primary
+	}
+	if _, err := os.Stat(legacy); err == nil {
+		return legacy
+	}
+	return primary
+}
+
 func loadInstallMetaCompat() (*installMeta, error) {
-	if meta, err := loadInstallMeta(defaultMetaPath); err == nil {
+	return loadInstallMetaCompatAt(defaultMetaPath, legacyMetaPath)
+}
+
+// loadInstallMetaCompatAt falls back to the legacy meta ONLY when
+// the new one is absent (F-N-02-46): a corrupt new meta is an
+// error, not a licence to display the pre-migration instance set.
+func loadInstallMetaCompatAt(newPath, legacyPath string) (*installMeta, error) {
+	meta, err := loadInstallMeta(newPath)
+	if err == nil {
 		return meta, nil
 	}
-	return loadInstallMeta(legacyMetaPath)
+	if os.IsNotExist(err) {
+		return loadInstallMeta(legacyPath)
+	}
+	return nil, err
 }
