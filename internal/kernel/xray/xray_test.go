@@ -141,16 +141,35 @@ func TestXrayUpdateDispatcherLimitsPropagatesDeviceMetadata(t *testing.T) {
 }
 
 func TestXraySetSpeedLimitFuncUsesPatchedCorePath(t *testing.T) {
+	// The previous version of this test registered the callback on a
+	// kernel with no instance and no users, so the callback could
+	// never be invoked and the "not consulted" assertion was
+	// vacuously true. Drive the real path instead: a running
+	// instance with the bandwidth feature and a governed user.
+	inst := new(xrayCore.Instance)
+	bm := featurebandwidth.New()
+	if err := inst.AddFeature(bm); err != nil {
+		t.Fatalf("Instance.AddFeature(bandwidth) error = %v", err)
+	}
 	x := New(config.KernelConfig{Type: "xray"})
-	called := false
+	x.instance = inst
+	x.users = []model.UserSpec{{ID: 1, UUID: "uuid-1", SpeedLimit: 8}}
 
-	x.SetSpeedLimitFunc(func(string) *rate.Limiter {
-		called = true
-		return rate.NewLimiter(rate.Limit(1), 1)
+	called := 0
+	shared := rate.NewLimiter(rate.Limit(1), 1)
+	x.SetSpeedLimitFunc(func(uuid string) *rate.Limiter {
+		called++
+		if uuid != "uuid-1" {
+			t.Fatalf("unexpected uuid: %s", uuid)
+		}
+		return shared
 	})
 
-	if called {
-		t.Fatal("patched xray path should not consult external speed-limit callbacks")
+	if called != 1 {
+		t.Fatalf("speed-limit callback consulted %d times, want 1", called)
+	}
+	if got := bm.GetUserLimiter(userEmail(1)); got != shared {
+		t.Fatal("expected bandwidth feature to receive the callback's limiter")
 	}
 
 	mu, err := toMemoryUser("vless", &model.NodeSpec{Protocol: "vless"}, model.UserSpec{ID: 1, UUID: "11111111-1111-1111-1111-111111111111", SpeedLimit: 8})
@@ -162,7 +181,6 @@ func TestXraySetSpeedLimitFuncUsesPatchedCorePath(t *testing.T) {
 	}
 }
 
-
 func TestXrayCapabilities(t *testing.T) {
 	x := New(config.KernelConfig{Type: "xray"})
 	caps := x.Capabilities()
@@ -173,7 +191,6 @@ func TestXrayCapabilities(t *testing.T) {
 		t.Fatalf("unexpected force-close xray capabilities: %+v", caps)
 	}
 }
-
 
 func TestXrayUpdateBandwidthLimitsWritesPatchedCoreFeature(t *testing.T) {
 	inst := new(xrayCore.Instance)
@@ -189,7 +206,6 @@ func TestXrayUpdateBandwidthLimitsWritesPatchedCoreFeature(t *testing.T) {
 		t.Fatal("expected patched bandwidth feature to receive user limiter")
 	}
 }
-
 
 func TestXrayUpdateBandwidthLimitsUsesSpeedLimitFunc(t *testing.T) {
 	inst := new(xrayCore.Instance)
@@ -213,7 +229,6 @@ func TestXrayUpdateBandwidthLimitsUsesSpeedLimitFunc(t *testing.T) {
 	}
 }
 
-
 func TestXrayUpdateBandwidthLimitsFallsBackToUserSpeed(t *testing.T) {
 	inst := new(xrayCore.Instance)
 	bm := featurebandwidth.New()
@@ -228,7 +243,6 @@ func TestXrayUpdateBandwidthLimitsFallsBackToUserSpeed(t *testing.T) {
 		t.Fatal("expected fallback limiter derived from user speed")
 	}
 }
-
 
 func TestXrayUpdateUsersLimitOnlyRefreshesDispatcherAndBandwidth(t *testing.T) {
 	x := New(config.KernelConfig{Type: "xray"})

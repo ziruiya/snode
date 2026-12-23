@@ -23,8 +23,11 @@ type SpeedTracker struct {
 	uuidMap  map[string]int        // UUID → userID
 	bpsUsers map[int]struct{}      // userIDs governed via speed_limit_bps
 
-	// Fast-path: when no users have a speed limit, GetLimiter returns nil
-	// immediately without any map lookup.
+	// Fast-path flag: true while at least one current user spec
+	// carries a speed limit. Maintained from the specs themselves
+	// (UpdateBuckets) and by GetLimiter when it creates a bucket —
+	// NOT from the bucket count, since buckets are built lazily and
+	// a limited user may not have one yet.
 	hasLimits atomic.Bool
 
 	// Optional callback for logging. Guarded by logMu: SetLogCallback
@@ -33,8 +36,15 @@ type SpeedTracker struct {
 	logFunc SpeedTrackerLogCallback
 }
 
-// NewSpeedTracker creates a bucket manager for per-user bandwidth throttling.
+// NewSpeedTracker creates a bucket manager for per-user bandwidth
+// throttling. A nil Limiter is replaced with an empty one: every
+// method dereferences the limiter, so accepting nil here would
+// only defer the failure to a panic inside UpdateBuckets,
+// GetLimiter or StableLimiter.
 func NewSpeedTracker(l *Limiter) *SpeedTracker {
+	if l == nil {
+		l = New()
+	}
 	return &SpeedTracker{
 		limiter:  l,
 		buckets:  make(map[int]*rate.Limiter),
@@ -105,19 +115,32 @@ func (t *SpeedTracker) UpdateBuckets() {
 				delete(t.buckets, id)
 			}
 		}
-		// Removed users' handles go unlimited before being dropped:
-		// a still-referenced handle must never keep throttling a
-		// user who no longer exists.
-		for id, h := range t.handles {
+		// Removed users' handles are dropped WITHOUT being set
+		// unlimited: a handle captured by a still-live connection
+		// keeps the user's last governed rate for the remainder of
+		// that connection. Setting it to Inf first (the previous
+		// behaviour) un-throttled exactly the connections of a user
+		// who had just been removed, for as long as they survived.
+		for id := range t.handles {
 			if _, ok := activeIDs[id]; !ok {
-				applyHandleLimit(h, 0)
 				delete(t.handles, id)
 			}
 		}
 
 		t.uuidMap = newUUIDMap
 		t.bpsUsers = newBpsUsers
-		t.hasLimits.Store(len(t.buckets) > 0)
+		// hasLimits mirrors the current SPECS: a user whose limit
+		// exists but whose bucket has not been lazily created yet
+		// still counts. Deriving it from len(buckets) reported
+		// false for exactly those users.
+		anyLimited := false
+		for _, user := range currentUsers {
+			if user.EffectiveSpeedBps() > 0 {
+				anyLimited = true
+				break
+			}
+		}
+		t.hasLimits.Store(anyLimited)
 	}()
 
 	// Read the callback under its lock, invoke it after release:
@@ -133,17 +156,16 @@ func (t *SpeedTracker) UpdateBuckets() {
 }
 
 // bucketBurst is the single burst rule for governance/plan buckets:
-// at least one second of traffic, at least 64KiB, and never more than
-// four seconds of traffic.
+// exactly one second of traffic at the governed rate. A fixed
+// minimum burst (the previous 64KiB floor) contradicts the cap for
+// slow users — at 1024 B/s it allowed roughly 64 seconds of traffic
+// in a single burst — so the burst now scales with the rate at
+// every magnitude and never exceeds four seconds of traffic.
 func bucketBurst(bytesPerSec int64) int {
-	burst := int(bytesPerSec)
-	if burst < 64*1024 {
-		burst = 64 * 1024
+	if bytesPerSec <= 0 {
+		return 1
 	}
-	if cap4s := int(bytesPerSec) * 4; cap4s > 64*1024 && burst > cap4s {
-		burst = cap4s
-	}
-	return burst
+	return int(bytesPerSec)
 }
 
 // GetLimiter returns the rate limiter for the given user UUID, or nil if
@@ -157,6 +179,10 @@ func bucketBurst(bytesPerSec int64) int {
 // SetLimit). A bucket created from a stale spec can therefore never be
 // registered after the new state has been committed.
 func (t *SpeedTracker) GetLimiter(user string) *rate.Limiter {
+	// Fast path: no current user spec carries a speed limit.
+	if !t.hasLimits.Load() {
+		return nil
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	uid, exists := t.uuidMap[user]
@@ -211,22 +237,33 @@ func applyHandleLimit(h *rate.Limiter, bytesPerSec int64) {
 func (t *SpeedTracker) StableLimiter(user string) *rate.Limiter {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	uid, exists := t.uuidMap[user]
-	if !exists {
+	// Resolve against the limiter's CURRENT user set, not uuidMap:
+	// uuidMap is only refreshed by UpdateBuckets, so in the window
+	// between Limiter.UpdateUsers and the next UpdateBuckets a
+	// removed or re-credentialed user could still obtain a handle
+	// (at Inf or at the old rate) from the stale map, and that
+	// handle would then be cached.
+	t.limiter.mu.RLock()
+	var (
+		uid        int
+		u          model.UserSpec
+		userExists bool
+	)
+	for _, cand := range t.limiter.users {
+		if cand.UUID == user && user != "" {
+			uid, u, userExists = cand.ID, cand, true
+			break
+		}
+	}
+	t.limiter.mu.RUnlock()
+	if !userExists {
 		return nil
 	}
 	if h, ok := t.handles[uid]; ok {
 		return h
 	}
-	t.limiter.mu.RLock()
-	u, userExists := t.limiter.users[uid]
-	t.limiter.mu.RUnlock()
-	var bytesPerSec int64
-	if userExists {
-		bytesPerSec = u.EffectiveSpeedBps()
-	}
 	h := rate.NewLimiter(rate.Inf, 1<<30)
-	applyHandleLimit(h, bytesPerSec)
+	applyHandleLimit(h, u.EffectiveSpeedBps())
 	t.handles[uid] = h
 	return h
 }

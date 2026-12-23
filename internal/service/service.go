@@ -1606,10 +1606,11 @@ func (s *Service) buildMetrics(status monitor.Status) map[string]interface{} {
 		"connected": wsConnected,
 	}
 
-	// Limiter metrics.
-	lm := s.limiter.SnapshotMetrics()
+	// Limiter metrics. (No device-limit-event count: rejections
+	// happen inside the kernels and are logged there; the limiter
+	// package's former counter was never incremented and reported
+	// a permanent, misleading zero — see limiter.go.)
 	m["limits"] = map[string]interface{}{
-		"device_limit_events": lm.DeviceLimitEvents,
 		"speed_limited_users": s.speedTracker.LimitedUserCount(),
 	}
 	if s.destRing != nil {

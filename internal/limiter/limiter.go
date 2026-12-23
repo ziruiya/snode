@@ -2,9 +2,9 @@ package limiter
 
 import (
 	"sync"
-	"sync/atomic"
 
 	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/xboard-node/internal/nlog"
 )
 
 // Limiter enforces per-user device limits and detects removed users.
@@ -15,8 +15,6 @@ type Limiter struct {
 	// uuidDeviceLimit provides O(1) UUID→device-limit lookup for the
 	// kernel gate-keeping hot path (called per new connection).
 	uuidDeviceLimit map[string]int
-
-	deviceLimitEvents atomic.Uint64
 }
 
 func New() *Limiter {
@@ -32,8 +30,24 @@ func (l *Limiter) UpdateUsers(users []model.UserSpec) []int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
+	// Duplicate IDs or duplicate UUIDs in one update are a caller
+	// bug: silently overwriting would drop one user's device limit
+	// from the UUID index with no trace. The first occurrence wins
+	// and every duplicate is logged.
 	newUsers := make(map[int]model.UserSpec, len(users))
+	seenUUIDs := make(map[string]int, len(users))
 	for _, u := range users {
+		if _, dup := newUsers[u.ID]; dup {
+			nlog.Core().Warn("limiter: UpdateUsers duplicate user ID ignored (first occurrence wins)", "id", u.ID)
+			continue
+		}
+		if u.UUID != "" {
+			if otherID, dup := seenUUIDs[u.UUID]; dup && otherID != u.ID {
+				nlog.Core().Warn("limiter: UpdateUsers duplicate UUID ignored (first occurrence wins)", "uuid", u.UUID, "kept_id", otherID, "dropped_id", u.ID)
+				continue
+			}
+			seenUUIDs[u.UUID] = u.ID
+		}
 		newUsers[u.ID] = u
 	}
 
@@ -59,19 +73,12 @@ func (l *Limiter) UpdateUsers(users []model.UserSpec) []int {
 	return removed
 }
 
-// LimiterMetrics holds aggregated limiter statistics.
-type LimiterMetrics struct {
-	// DeviceLimitEvents is the total number of times a user exceeded
-	// the configured device limit (since process start).
-	DeviceLimitEvents uint64
-}
-
-// SnapshotMetrics returns a snapshot of limiter metrics.
-func (l *Limiter) SnapshotMetrics() LimiterMetrics {
-	return LimiterMetrics{
-		DeviceLimitEvents: l.deviceLimitEvents.Load(),
-	}
-}
+// Note: there is deliberately no device-limit-event counter here.
+// Rejections happen inside the kernels (e.g. the xray dispatcher's
+// device-limit check, which logs each rejection); this package never
+// observes them, and the counter that used to be reported from here
+// was never incremented — a permanently-zero metric is worse than
+// none, so it was removed rather than left to mislead.
 
 // GetDeviceLimitByUUID returns the device limit for a user identified by UUID.
 // Returns (limit, true) if a device limit is set, (0, false) otherwise.

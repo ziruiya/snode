@@ -16,9 +16,9 @@ import (
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/uuid"
 	xrayCore "github.com/xtls/xray-core/core"
+	featurebandwidth "github.com/xtls/xray-core/features/bandwidth"
 	"github.com/xtls/xray-core/features/inbound"
 	"github.com/xtls/xray-core/features/stats"
-	featurebandwidth "github.com/xtls/xray-core/features/bandwidth"
 	"github.com/xtls/xray-core/infra/conf/serial"
 	xrayProxy "github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/shadowsocks"
@@ -33,8 +33,8 @@ import (
 	"github.com/ziruiya/xboard-node/internal/config"
 	"github.com/ziruiya/xboard-node/internal/kernel"
 	"github.com/ziruiya/xboard-node/internal/kernel/geodata"
-	"github.com/ziruiya/xboard-node/internal/nlog"
 	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/xboard-node/internal/nlog"
 )
 
 const (
@@ -76,10 +76,9 @@ type Xray struct {
 	speedLimitFunc  func(string) *rate.Limiter
 	// stableSpeedLimitFunc, when set, is preferred over
 	// speedLimitFunc: it returns persistent per-user handles whose
-	// limit mirrors the current spec, which is what the patched
+	// limit mirrors the current spec, which is what the
 	// dispatcher's capture-at-dispatch writer needs in order to
-	// observe governance transitions on existing connections
-	// (G1-R1 P0-01).
+	// observe governance transitions on existing connections.
 	stableSpeedLimitFunc func(string) *rate.Limiter
 
 	// running is set after a successful Start and cleared before shutdown.
@@ -108,9 +107,13 @@ func (x *Xray) Capabilities() kernel.Capabilities {
 }
 
 func (x *Xray) Protocols() []string {
+	// Must mirror the inbound builders in config.go (buildInbound):
+	// hysteria (v2) is served through the full-config path, and
+	// socks/http inbounds are built there as well. Delta user updates
+	// for protocols without a UserManager fall back to a restart.
 	return []string{
 		"vmess", "vless", "trojan", "shadowsocks",
-		"hysteria",
+		"hysteria", "socks", "http",
 	}
 }
 
@@ -294,18 +297,22 @@ func (x *Xray) GetUserTraffic(_ context.Context) (traffic map[int][2]int64, aliv
 	return traffic, aliveIPs, connCount, nil
 }
 
+// errForceCloseUnsupported is returned by the force-close methods:
+// this kernel cannot terminate individual live connections, and a
+// caller that does not check Capabilities (ForceCloseConnection /
+// ForceCloseUser are false) must see a failure instead of a false
+// success. User removal goes through RemoveUsers.
+var errForceCloseUnsupported = errors.New("xray: force-closing connections is not supported by this kernel")
+
 func (x *Xray) CloseConnection(_ context.Context, _ string) error {
-	// No-op: xray doesn't support force-closing individual connections.
-	// User removal goes through RemoveUsers which removes the inbound user.
-	return nil
+	return errForceCloseUnsupported
 }
 
 func (x *Xray) CloseUserConnections(_ context.Context, _ string) error {
-	// No-op: handled by RemoveUsers at the xray core level.
-	return nil
+	return errForceCloseUnsupported
 }
 
-// SetSpeedLimitFunc wires xray's patched bandwidth feature to the shared
+// SetSpeedLimitFunc wires the kernel bandwidth feature to the shared
 // per-user limiter callback used by the service layer. Unlike the old no-op
 // behavior, xray now consumes this callback to support dynamic speed updates.
 func (x *Xray) SetSpeedLimitFunc(fn func(string) *rate.Limiter) {
@@ -326,15 +333,40 @@ func (x *Xray) SetStableSpeedLimitFunc(fn func(string) *rate.Limiter) {
 	x.updateBandwidthLimits(nil)
 }
 
+// The three device-limit hooks below cannot take effect on this
+// kernel: device limits are gate-kept by LimitDispatcher from the
+// user specs themselves (updateDispatcherLimits), and this kernel
+// keeps no cross-node global device table. They were previously
+// silent no-ops, so the service layer believed panel device state
+// had been applied when it had not; each now logs once per process.
+var (
+	deviceLimitFuncIgnoredOnce    sync.Once
+	globalDevicesIgnoredOnce      sync.Once
+	clearGlobalDevicesIgnoredOnce sync.Once
+)
+
 // SetDeviceLimitFunc is a no-op for xray — device limits are already
 // gate-kept by LimitDispatcher.checkDeviceLimit at Dispatch time.
-func (x *Xray) SetDeviceLimitFunc(_ func(string) (int, bool)) {}
+func (x *Xray) SetDeviceLimitFunc(_ func(string) (int, bool)) {
+	deviceLimitFuncIgnoredOnce.Do(func() {
+		nlog.Core().Warn("xray: SetDeviceLimitFunc ignored; device limits are gate-kept internally from user specs")
+	})
+}
 
-// UpdateGlobalDevices is a no-op for xray — xray handles device limits differently.
-func (x *Xray) UpdateGlobalDevices(_ map[int][]string) {}
+// UpdateGlobalDevices is a no-op for xray — it keeps no global
+// (cross-node) device table, so panel device syncs do not apply.
+func (x *Xray) UpdateGlobalDevices(_ map[int][]string) {
+	globalDevicesIgnoredOnce.Do(func() {
+		nlog.Core().Warn("xray: UpdateGlobalDevices ignored; this kernel keeps no global device table, cross-node device sync is not applied")
+	})
+}
 
-// ClearGlobalDevices is a no-op for xray.
-func (x *Xray) ClearGlobalDevices() {}
+// ClearGlobalDevices is a no-op for xray (no global device table).
+func (x *Xray) ClearGlobalDevices() {
+	clearGlobalDevicesIgnoredOnce.Do(func() {
+		nlog.Core().Warn("xray: ClearGlobalDevices ignored; this kernel keeps no global device table")
+	})
+}
 
 // ─── User management (non-disruptive where possible) ────────────────────────
 
@@ -364,7 +396,7 @@ func (x *Xray) AddUsers(users []model.UserSpec) (int, error) {
 		if old, exists := userMap[u.ID]; !exists {
 			toAdd = append(toAdd, u)
 		} else if old.UUID != u.UUID {
-			// NODE-013: a credential rotation must revoke the old
+			// A credential rotation must revoke the old
 			// identity before adding the new one — both share the
 			// same ID-derived email, so a bare AddUser collides.
 			rotated = append(rotated, u)
@@ -381,7 +413,7 @@ func (x *Xray) AddUsers(users []model.UserSpec) (int, error) {
 		x.users = merged
 		x.mu.Unlock()
 		x.updateDispatcherLimits(merged)
-	x.updateBandwidthLimits(merged)
+		x.updateBandwidthLimits(merged)
 		return 0, nil
 	}
 
@@ -409,7 +441,7 @@ func (x *Xray) AddUsers(users []model.UserSpec) (int, error) {
 // first (same ID-derived email), then new and rotated users are
 // added through the same all-or-nothing seam as UpdateUsers.
 //
-// NODE-013 (residual): the previous implementation warned and
+// The previous implementation warned and
 // continued on revoke/build/add failures, then advanced the snapshot
 // anyway — the old credential could keep authenticating while
 // bookkeeping claimed the new set. Here any failure is returned and
@@ -494,7 +526,7 @@ func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
 // bookkeeping keeps matching the credential that may still
 // authenticate, and the caller can fall back to a full rebuild, which
 // converges kernel and snapshot together (same口径 as UpdateUsers /
-// applyAddUsersUM under NODE-013).
+// applyAddUsersUM).
 func (x *Xray) applyRemoveUsersUM(um xrayProxy.UserManager, users, kept []model.UserSpec) (int, error) {
 	ctx := context.Background()
 	actualRemoved := 0
@@ -561,7 +593,7 @@ func (x *Xray) UpdateUsers(users []model.UserSpec) (added, removed int, err erro
 	x.mu.Unlock()
 
 	if err := applyUserSyncUM(context.Background(), um, proto, nc, toAdd, toRemove); err != nil {
-		// NODE-013: do NOT advance the in-memory snapshot when the
+		// Do NOT advance the in-memory snapshot when the
 		// running kernel's credential set was not actually driven to
 		// the target state — the snapshot would claim the new set
 		// while the old credentials keep authenticating. Returning an
@@ -586,7 +618,7 @@ var _ kernel.Kernel = (*Xray)(nil)
 // removals first, then additions (order matters for UUID changes on
 // the same ID — UserDiff lists a rotated user in both sets, and the
 // old credential, filed under the same ID-derived email, must be gone
-// before the new one can be added, NODE-013). Any failure is returned
+// before the new one can be added. Any failure is returned
 // so the caller can refuse to advance its snapshot and fall back to a
 // full restart instead of silently keeping stale credentials valid.
 func applyUserSyncUM(ctx context.Context, um xrayProxy.UserManager, proto string, nc *model.NodeSpec, toAdd, toRemove []model.UserSpec) error {
@@ -714,13 +746,13 @@ func toMemoryUser(proto string, nc *model.NodeSpec, u model.UserSpec) (*protocol
 	return mu, nil
 }
 
-// parseCipherType maps a cipher name string to the xray CipherType enum.
-//
-// F-N-18-08: "none"/"plain" are refused — they would create a
-// shadowsocks account with no encryption at all (CipherType_NONE).
-// Unknown names keep the historical AES_256_GCM fallback; that
-// silent fallback is tracked separately as F-N-18-09 and is out of
-// this batch's scope.
+// parseCipherType maps a cipher name string to the xray CipherType
+// enum. "none"/"plain" are refused (F-N-18-08, R2-P2-027): they would
+// create a shadowsocks account with no encryption at all. Any other
+// unknown cipher is likewise a panel configuration error and is
+// reported as such (F-N-18-09, R2-P3-029): silently falling back to a
+// default cipher would mask the misconfiguration and serve different
+// encryption than the panel configured.
 func parseCipherType(cipher string) (shadowsocks.CipherType, error) {
 	switch cipher {
 	case "aes-128-gcm":
@@ -734,7 +766,7 @@ func parseCipherType(cipher string) (shadowsocks.CipherType, error) {
 	case "none", "plain":
 		return shadowsocks.CipherType_NONE, fmt.Errorf("shadowsocks cipher %q refused: no encryption", cipher)
 	default:
-		return shadowsocks.CipherType_AES_256_GCM, nil
+		return shadowsocks.CipherType_UNKNOWN, fmt.Errorf("xray: unknown shadowsocks cipher %q", cipher)
 	}
 }
 
@@ -898,7 +930,7 @@ func (x *Xray) collectStats(mgr stats.Manager, users []model.UserSpec) {
 	}
 }
 
-// updateBandwidthLimits configures the patched xray-core bandwidth feature
+// updateBandwidthLimits configures the kernel bandwidth feature
 // with per-user speed limits in bytes per second.
 //
 // F-N-18-10: the update is serialised against Start/Stop via
@@ -970,7 +1002,7 @@ func (x *Xray) updateBandwidthLimitsLocked(users []model.UserSpec) {
 
 // updateDispatcherLimits configures the LimitDispatcher with per-user
 // device-limit admission metadata only. Speed limits are enforced by the
-// patched xray-core bandwidth feature.
+// kernel bandwidth feature.
 func (x *Xray) updateDispatcherLimits(users []model.UserSpec) {
 	x.mu.Lock()
 	ld := x.limitDispatcher
