@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"sort"
 	"strconv"
 	"sync"
 	"testing"
@@ -372,10 +371,4 @@ func TestBrowseStateRoundTripAndPrune(t *testing.T) {
 	if loaded.PanelHits == nil || *loaded.PanelHits {
 		t.Fatal("panel hits mode lost")
 	}
-	keys := make([]string, 0, len(loaded.Exported))
-	for k := range loaded.Exported {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	_ = keys
 }

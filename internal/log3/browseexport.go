@@ -6,10 +6,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -119,6 +121,19 @@ func SortLiteRows(rows []LiteRow) {
 	})
 }
 
+// fingerprintDestEscaper makes the fingerprint line encoding
+// injective (F-N-19-04): a Dest containing '|' or a newline used to
+// let two different row sets produce the same fingerprint input.
+// Dests without those characters (every domain and IP literal the
+// lite-row mapping can produce) are unchanged, so fingerprints for
+// all legitimate row sets stay byte-identical to the panel's.
+var fingerprintDestEscaper = strings.NewReplacer(
+	`\`, `\\`,
+	"|", `\|`,
+	"\n", `\n`,
+	"\r", `\r`,
+)
+
 // BrowseFingerprint hashes a sorted lite row set exactly like the
 // panel: one "u|d|k|f|l|n" line per row joined by "\n" (no trailing
 // newline), sha256 hex. The empty set hashes the empty string.
@@ -128,7 +143,7 @@ func BrowseFingerprint(rows []LiteRow) string {
 		if i > 0 {
 			b.WriteByte('\n')
 		}
-		fmt.Fprintf(&b, "%d|%s|%d|%d|%d|%d", r.UserID, r.Dest, r.Kind, r.First, r.Last, r.Hits)
+		fmt.Fprintf(&b, "%d|%s|%d|%d|%d|%d", r.UserID, fingerprintDestEscaper.Replace(r.Dest), r.Kind, r.First, r.Last, r.Hits)
 	}
 	sum := sha256.Sum256([]byte(b.String()))
 	return hex.EncodeToString(sum[:])
@@ -151,6 +166,15 @@ func loadBrowseState(path string, now time.Time) *browseState {
 	st := &browseState{Version: browseStateVersion, StartedAt: now.Unix(), Exported: map[string]string{}, Disputed: map[string]string{}}
 	data, err := os.ReadFile(path)
 	if err != nil {
+		// A missing state file is the normal first-run case; any
+		// other read failure (permissions, transient IO) silently
+		// discarding every exported-hour record was invisible
+		// (F-N-19-03), unlike the corrupt-JSON path below which
+		// M-3443 already made visible.
+		if !errors.Is(err, os.ErrNotExist) {
+			nlog.Core().Warn("browse exporter state read failed; starting from a fresh state",
+				"path", path, "error", err.Error())
+		}
 		return st
 	}
 	var loaded browseState
@@ -213,15 +237,19 @@ func (st *browseState) save(path string) error {
 }
 
 // prune drops bookkeeping older than the ring retention window.
+// Keys that do not parse as an hour unix timestamp can never become
+// valid bookkeeping again, so they are dropped unconditionally
+// (F-N-19-02): keeping them let a corrupt state file accumulate
+// entries without bound.
 func (st *browseState) prune(now time.Time) {
 	cutoff := now.Add(-Retention - time.Hour).Unix()
 	for key := range st.Exported {
-		if h, err := strconv.ParseInt(key, 10, 64); err == nil && h < cutoff {
+		if h, err := strconv.ParseInt(key, 10, 64); err != nil || h < cutoff {
 			delete(st.Exported, key)
 		}
 	}
 	for key := range st.Disputed {
-		if h, err := strconv.ParseInt(key, 10, 64); err == nil && h < cutoff {
+		if h, err := strconv.ParseInt(key, 10, 64); err != nil || h < cutoff {
 			delete(st.Disputed, key)
 		}
 	}
@@ -274,8 +302,34 @@ func (c *BrowseClient) SetHTTPClient(h *http.Client) {
 	c.mu.Unlock()
 }
 
+// validateBrowseBaseURL refuses to send the machine token and
+// per-user browse records over plaintext HTTP (F-N-19-05). Plain
+// HTTP is accepted only for loopback panel endpoints (local
+// development and tests); every other base URL must be https.
+func validateBrowseBaseURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("browse export base URL is unparseable: %w", err)
+	}
+	switch u.Scheme {
+	case "https":
+		return nil
+	case "http":
+		if u.Hostname() == "localhost" {
+			return nil
+		}
+		if ip := net.ParseIP(u.Hostname()); ip != nil && ip.IsLoopback() {
+			return nil
+		}
+	}
+	return fmt.Errorf("browse export base URL must use https (loopback http only): %q", raw)
+}
+
 func (c *BrowseClient) post(ctx context.Context, payload browseBatchPayload) (browseAck, int, error) {
 	var ack browseAck
+	if err := validateBrowseBaseURL(c.baseURL); err != nil {
+		return ack, 0, err
+	}
 	payload.MachineID = c.machineID
 	payload.Token = c.token
 	payload.NodeID = c.nodeID
@@ -710,6 +764,17 @@ func (e *BrowseExporter) handleRepairs(ctx context.Context) error {
 		e.noteAck(ack)
 		if err != nil {
 			return err
+		}
+		// post returns a nil error for dispute acks, so without
+		// this check an unrepairable report the panel did not
+		// note was silently swallowed and the panel-side repair
+		// request could never close (F-N-19-06). The panel
+		// answers a noted report with status "repair_noted"
+		// (BrowseLogIngest); anything else means the report did
+		// not land, and the still-pending panel request will
+		// resurface it on a later ack.
+		if ack.Status != "repair_noted" {
+			return fmt.Errorf("access log repair-unavailable unexpected ack %q for hours %v", ack.Status, unavailable)
 		}
 	}
 	return nil

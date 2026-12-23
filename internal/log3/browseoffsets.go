@@ -124,6 +124,10 @@ func mergeBrowseOffsetsFile(dir string, hour int64, entries map[string][2]int) e
 func collectBrowseOffset(dst map[int64]map[string][2]int, row Row) {
 	hourTime, err := time.Parse(time.RFC3339, row.WindowStartUTC)
 	if err != nil {
+		// Offset loss must be visible (F-N-19-08), matching the
+		// M-3425 rule established in loadBrowseOffsets.
+		nlog.Core().Warn("browse offset dropped for row with unparseable window start",
+			"window_start_utc", row.WindowStartUTC, "error", err.Error())
 		return
 	}
 	hour := hourTime.Unix()
@@ -155,6 +159,10 @@ func applyBrowseOffsets(dir string, rows []Row) {
 	for i := range rows {
 		hourTime, err := time.Parse(time.RFC3339, rows[i].WindowStartUTC)
 		if err != nil {
+			// Offset join loss must be visible (F-N-19-09): the
+			// row keeps zero First/Last offsets, but not silently.
+			nlog.Core().Warn("browse offset join skipped for row with unparseable window start",
+				"window_start_utc", rows[i].WindowStartUTC, "error", err.Error())
 			continue
 		}
 		hour := hourTime.Unix()

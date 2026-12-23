@@ -337,7 +337,12 @@ func (c *FreezeClient) process(ctx context.Context, cmd FreezeCommand) error {
 	}
 	commandKey := strconv.Itoa(cmd.CommandID)
 	if err := c.ring.PinSlice(commandKey, cmd.UserIDs, start, end); err != nil {
-		return errors.Join(fmt.Errorf("pin freeze slice: %w", err), c.failAck(ctx, cmd, err.Error()))
+		// The ack detail is a fixed string (F-N-19-11): the raw
+		// internal error can carry local paths and implementation
+		// detail to the panel. The full error stays local (the
+		// joined return value and this log line).
+		nlog.Core().Warn("freeze pin slice failed", "command_id", cmd.CommandID, "err", err)
+		return errors.Join(fmt.Errorf("pin freeze slice: %w", err), c.failAck(ctx, cmd, "pin freeze slice failed"))
 	}
 	finish := func(payload interface{}) error {
 		if err := c.ackTerminal(ctx, cmd, payload); err != nil {
@@ -354,7 +359,8 @@ func (c *FreezeClient) process(ctx context.Context, cmd FreezeCommand) error {
 	if !hasPayload {
 		rows, err := c.ring.ReadSlice(cmd.UserIDs, start, end)
 		if err != nil {
-			return finish(map[string]interface{}{"status": "failed", "detail": err.Error()})
+			nlog.Core().Warn("freeze read slice failed", "command_id", cmd.CommandID, "err", err)
+			return finish(map[string]interface{}{"status": "failed", "detail": "read freeze slice failed"})
 		}
 		if rows == nil {
 			rows = make([]Row, 0)
@@ -366,11 +372,13 @@ func (c *FreezeClient) process(ctx context.Context, cmd FreezeCommand) error {
 		}
 		payloadBytes, err = json.Marshal(payload)
 		if err != nil {
-			return finish(map[string]interface{}{"status": "failed", "detail": err.Error()})
+			nlog.Core().Warn("freeze payload encode failed", "command_id", cmd.CommandID, "err", err)
+			return finish(map[string]interface{}{"status": "failed", "detail": "encode freeze payload failed"})
 		}
 		payloadBytes, err = c.ring.StorePinPayload(commandKey, start, end, payloadBytes)
 		if err != nil {
-			return errors.Join(fmt.Errorf("persist freeze payload: %w", err), finish(map[string]interface{}{"status": "failed", "detail": err.Error()}))
+			nlog.Core().Warn("freeze payload persist failed", "command_id", cmd.CommandID, "err", err)
+			return errors.Join(fmt.Errorf("persist freeze payload: %w", err), finish(map[string]interface{}{"status": "failed", "detail": "persist freeze payload failed"}))
 		}
 	}
 	var reply SliceReply
@@ -378,14 +386,13 @@ func (c *FreezeClient) process(ctx context.Context, cmd FreezeCommand) error {
 	for attempt := 0; attempt < 3; attempt++ {
 		reply = SliceReply{}
 		status, err := c.doRaw(ctx, http.MethodPost, "/api/v2/diagnostics/dest/slices", payloadBytes, true, &reply)
-		if err == nil && status >= 200 && status < 300 && reply.ExistingSlice && reply.SliceID != 0 && reply.HashOK {
-			return finish(map[string]interface{}{"status": "uploaded", "slice_id": reply.SliceID})
-		}
-		if err == nil && status >= 200 && status < 300 && !reply.ExistingSlice && reply.SliceID != 0 && reply.HashOK {
-			// SliceID is required on this branch too (NU-6
-			// M-3405): a fresh upload acked with hash_ok but
-			// no slice id recorded a successful freeze under
-			// slice_id 0, which the panel cannot reference.
+		// Existing and fresh uploads share one acceptance rule
+		// (F-N-19-12; the two branches were identical): a 2xx
+		// reply with a nonzero slice id and hash_ok. SliceID is
+		// required on both (NU-6 M-3405): an ack with hash_ok
+		// but no slice id would record a successful freeze under
+		// slice_id 0, which the panel cannot reference.
+		if err == nil && status >= 200 && status < 300 && reply.SliceID != 0 && reply.HashOK {
 			return finish(map[string]interface{}{"status": "uploaded", "slice_id": reply.SliceID})
 		}
 		if err != nil {
@@ -403,9 +410,16 @@ func (c *FreezeClient) process(ctx context.Context, cmd FreezeCommand) error {
 			}
 		}
 	}
+	// The ack detail stays generic (F-N-19-11): a transport
+	// error's text can carry internal endpoints and paths. The
+	// hash-mismatch case is a panel-originated fact, not internal
+	// detail, and keeps its specific wording.
 	detail := "upload failed"
 	if finalErr != nil {
-		detail = finalErr.Error()
+		nlog.Core().Warn("freeze slice upload failed", "command_id", cmd.CommandID, "err", finalErr)
+		if finalErr.Error() == "panel hash mismatch" {
+			detail = "panel hash mismatch"
+		}
 	}
 	return finish(map[string]interface{}{"status": "failed", "detail": detail})
 }
