@@ -11,6 +11,13 @@ import "net/http"
 
 // UserAgent is the neutral outbound User-Agent for all HTTP clients
 // in this repository.
+//
+// FROZEN (F-N-12-22): the single shared, version-pinned string is the
+// FP-N-16 design itself - one generic, widely deployed browser shape
+// for the whole fleet, carrying no product or upstream name. Per-node
+// variation or chasing the current Chrome release would need a fleet
+// policy decision (and a release-tracking process); the uniformity
+// being recognisable is the accepted cost of the neutral-UA design.
 const UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 // Apply sets the neutral User-Agent on req, replacing any existing one.

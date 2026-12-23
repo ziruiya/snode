@@ -182,7 +182,8 @@ func NewCollector(src Source, generation uint64) *Collector {
 func (c *Collector) Generation() uint64 { return c.generation }
 
 // Collect builds the full report set. A failing section is omitted, never
-// fabricated; Collect itself only errors if nothing at all could be built.
+// fabricated. Collect has no error return: when nothing at all could be
+// built it still returns the machine-level row (see below).
 func (c *Collector) Collect() []NodeReport {
 	now := c.now().UTC()
 	var reports []NodeReport

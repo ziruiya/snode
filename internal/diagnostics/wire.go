@@ -5,8 +5,13 @@ import "time"
 const windowSize = 5 * time.Minute
 
 type Report struct {
-	Type                string        `json:"type"`
-	MachineID           int           `json:"machine_id"`
+	Type      string `json:"type"`
+	MachineID int    `json:"machine_id"`
+	// FROZEN (F-N-12-04): Token travels in the ingest body because the
+	// panel machine-auth contract reads machine_id+token from the body
+	// for every agent channel (diagnostics, health, log3 alike). Moving
+	// it to a header is a panel-side contract change; the node side
+	// cannot move it unilaterally without breaking ingest auth.
 	Token               string        `json:"token"`
 	NodeID              int           `json:"node_id"`
 	Generation          uint64        `json:"agent_generation"`
@@ -22,8 +27,11 @@ type Report struct {
 // ForensicReport is the IF-06 forensic envelope. Estimates leave the
 // process; their source sketches and the per-window salt stay in memory.
 type ForensicReport struct {
-	Type                         string    `json:"type"`
-	MachineID                    int       `json:"machine_id"`
+	Type      string `json:"type"`
+	MachineID int    `json:"machine_id"`
+	// FROZEN (F-N-12-05): same panel body-token contract as Report.Token
+	// above; sharding multiplies copies only within the authenticated
+	// ingest body the panel already requires.
 	Token                        string    `json:"token"`
 	NodeID                       int       `json:"node_id"`
 	Generation                   uint64    `json:"agent_generation"`

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"time"
@@ -68,10 +69,12 @@ func (c *Channel) post(ctx context.Context, col *Collector) {
 	payload := Payload{MachineID: c.machine, Token: c.token, Reports: col.Collect()}
 	body, err := payload.Marshal()
 	if err != nil {
+		nlog.Core().Debug("health post marshal failed", "error", err.Error())
 		return
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
 	if err != nil {
+		nlog.Core().Debug("health post request failed", "error", err.Error())
 		return
 	}
 	httpua.Apply(req)
@@ -81,6 +84,10 @@ func (c *Channel) post(ctx context.Context, col *Collector) {
 		nlog.Core().Debug("health post failed", "error", err.Error())
 		return
 	}
+	// Drain (bounded) before Close so the connection can be reused by
+	// the transport instead of being rebuilt every cycle
+	// (MaxIdleConns=1); the panel error detail, if any, is in the body.
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusOK {
 		nlog.Core().Debug("health post rejected", "status", resp.StatusCode)

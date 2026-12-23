@@ -125,9 +125,7 @@ func TestRDRework_PERS_T2_RealAccumulationCleanRestart(t *testing.T) {
 		ch.dropForensic()
 	}
 	rdWaitFor(t, "durable 15", func() bool {
-		_, u := ch.forensicWatermarkSnapshot()
 		d, _ := ch.forensicWatermarkSnapshot()
-		_ = u
 		return d == 15
 	})
 	cancel()
@@ -1260,7 +1258,12 @@ func TestRDRework_F5_C_SessionTableFullRealDegradation(t *testing.T) {
 		state := c.addForensicSession(&Session{})
 		if state != nil {
 			registered++
-		} else {
+		}
+		if i == 8 {
+			// Capture the 9th session result itself (F-N-12-03):
+			// assigning it only inside the nil branch made the
+			// ninth != nil check below vacuous, since that branch
+			// only runs when the result is nil.
 			ninth = state
 		}
 	}

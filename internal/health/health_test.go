@@ -3,6 +3,7 @@ package health
 import (
 	"encoding/json"
 	"net"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -27,7 +28,8 @@ func (f *fakeSource) DriftReason() string { return "" }
 
 func TestCollectRoundTripAndGeneration(t *testing.T) {
 	// M-13 semantics: an applied config alone is NOT liveness. With no
-	// listen address there is no measurement: Alive=false, ConfigApplied=true.
+	// listen address there is no measurement: Alive stays nil (UNKNOWN,
+	// per M-13-R1 below), ConfigApplied=true.
 	src := &fakeSource{instances: []InstanceInfo{{NodeID: 7, ConfigApplied: true, AppliedVersion: 3, ConfigRevision: 9}}}
 	c := NewCollector(src, 5)
 	reports := c.Collect()
@@ -86,9 +88,12 @@ func TestUDPDimensionSeparateFromTCP(t *testing.T) {
 	if lc.TCPOk != nil {
 		t.Fatalf("UDP inbound must not report a TCP dimension")
 	}
-	// A bound UDP socket that never replies: indeterminate, not false.
-	if lc.UDPOk != nil && *lc.UDPOk {
-		t.Fatalf("silent UDP must not be reported healthy")
+	// A bound UDP socket that never replies: indeterminate (nil), not
+	// false and not true (F-N-12-15). Silence proves nothing about a UDP
+	// service, so udpLoopback must return nil; pinning only "not true"
+	// would let an implementation that fabricates false pass.
+	if lc.UDPOk != nil {
+		t.Fatalf("silent UDP must be indeterminate (nil), got %v", *lc.UDPOk)
 	}
 }
 
@@ -109,7 +114,7 @@ func TestLegConsecutiveFailsCountAndReset(t *testing.T) {
 		}
 	}
 	// Target comes up: counter resets.
-	up, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", intStr(port)))
+	up, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 	if err != nil {
 		t.Fatal(err)
 	}

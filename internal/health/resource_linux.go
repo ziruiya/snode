@@ -66,14 +66,27 @@ func readResource() *Resource {
 	}
 	var fs syscall.Statfs_t
 	if err := syscall.Statfs("/", &fs); err == nil && fs.Blocks > 0 {
-		v := 1 - float64(fs.Bavail)/float64(fs.Blocks)
-		r.DiskUseRatio = &v
+		// Disk use is measured against Bfree, not Bavail (F-N-12-20):
+		// Bavail already excludes the root-reserved blocks, so
+		// 1-Bavail/Blocks counts the reserve as used and systematically
+		// overstates usage. Bfree keeps the reserve on the free side.
+		r.DiskUseRatio = diskUseRatio(fs.Blocks, fs.Bfree)
 		if fs.Files > 0 {
 			iv := 1 - float64(fs.Ffree)/float64(fs.Files)
 			r.InodeUseRatio = &iv
 		}
 	}
 	return r
+}
+
+// diskUseRatio returns used/total with the root reserve counted as
+// free: (blocks-bfree)/blocks. Nil when total is zero.
+func diskUseRatio(blocks, bfree uint64) *float64 {
+	if blocks == 0 {
+		return nil
+	}
+	v := 1 - float64(bfree)/float64(blocks)
+	return &v
 }
 
 // parseSNMP extracts Tcp RetransSegs and Udp InErrors from the

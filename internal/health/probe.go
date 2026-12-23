@@ -3,6 +3,7 @@ package health
 import (
 	"crypto/tls"
 	"net"
+	"strconv"
 	"time"
 )
 
@@ -17,6 +18,13 @@ func listenCheck(inst InstanceInfo) *ListenCheck {
 	d := net.Dialer{Timeout: 2 * time.Second}
 	if inst.TLS {
 		conn, err := tls.DialWithDialer(&d, "tcp", inst.ListenAddr, &tls.Config{
+			// FROZEN (F-N-12-16): InsecureSkipVerify is deliberate here.
+			// This is a loopback liveness handshake only: the agent has no
+			// trust anchor for its own inbound cert (self-managed per-node
+			// certs), and identity is checked by real clients on the
+			// external path. A local process squatting the port can fake
+			// THIS signal, but Alive is one report dimension among several
+			// and never gates the data plane (H0 is report-only).
 			InsecureSkipVerify: true, // loopback liveness only; identity is checked by real clients
 			MinVersion:         tls.VersionTLS12,
 		})
@@ -39,6 +47,13 @@ func listenCheck(inst InstanceInfo) *ListenCheck {
 	return out
 }
 
+// FROZEN (F-N-12-17): the probe payload is a single 0x00 byte by design.
+// It is the minimal datagram that elicits an ICMP port-unreachable from
+// an unbound port while giving a listening UDP service nothing parseable
+// to act on; a larger or randomised payload would be fed to real UDP
+// protocol parsers (QUIC/Hysteria) for no liveness benefit. The constant
+// shape being recognisable to a passive observer is accepted.
+//
 // udpLoopback sends one datagram and reports false only on a definitive
 // ICMP port-unreachable (connection refused on a connected UDP socket);
 // silence is indeterminate (nil).
@@ -71,7 +86,7 @@ func udpLoopback(addr string) *bool {
 // via probes covers protocol truth). RTT is measured on the connect.
 func probeLeg(leg LegTarget) *LegCheck {
 	out := &LegCheck{TargetPort: leg.TargetPort, ExpectedPort: leg.ExpectedPort}
-	addr := net.JoinHostPort(leg.TargetHost, intStr(leg.TargetPort))
+	addr := net.JoinHostPort(leg.TargetHost, strconv.Itoa(leg.TargetPort))
 	start := time.Now()
 	out.ProbeKind = "tcp_connect"
 	conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
@@ -86,24 +101,10 @@ func probeLeg(leg LegTarget) *LegCheck {
 	return out
 }
 
+// intStr formats an int for composite map keys (kept for the
+// R2-P2-021 leg-dedup key in health.go and its tests; R2-P3-023
+// removed it as unused in its own tree, the merged tree still
+// has callers).
 func intStr(i int) string {
-	if i == 0 {
-		return "0"
-	}
-	neg := i < 0
-	if neg {
-		i = -i
-	}
-	var b [8]byte
-	pos := len(b)
-	for i > 0 {
-		pos--
-		b[pos] = byte('0' + i%10)
-		i /= 10
-	}
-	if neg {
-		pos--
-		b[pos] = '-'
-	}
-	return string(b[pos:])
+	return strconv.Itoa(i)
 }
