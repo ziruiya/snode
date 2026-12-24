@@ -1357,6 +1357,14 @@ perform_uninstall() {
         # token must not linger on a retired node. Config is preserved,
         # but the token must be supplied again on reinstall.
         rm -f "$CREDENTIALS_FILE"
+        # Backup snapshots embed a copy of credentials.env (snapshot_files
+        # includes it), so they must not survive an uninstall either
+        # (F-NO-01-31, selection 1): delete the whole BACKUP_DIR, which is
+        # installer-owned state, not user data. Config itself is preserved.
+        if ! rm -rf "$BACKUP_DIR"; then
+            log_error "Failed to remove backup snapshots under ${BACKUP_DIR}"
+            return 1
+        fi
         log_info "Credentials removed; config preserved under ${INSTALL_ROOT}"
     fi
     log_info "Uninstall complete"
