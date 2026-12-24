@@ -2,9 +2,11 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,8 +27,19 @@ type reloadReceipt struct {
 
 type stateMachineKernel struct {
 	*fakeKernel
-	reloads  int
-	reject   bool
+	// mu guards reloads/reject/failErr/receipts (F-N-27-09, extended
+	// by the train merge to the R2-P3-036 receipts): Reload can run
+	// on the async pull goroutine while the test goroutine asserts,
+	// and the previous fixture's -race safety rested on the current
+	// tests happening to be serial, unlike schedRecordingKernel
+	// which deliberately synchronizes the same bookkeeping.
+	mu      sync.Mutex
+	reloads int
+	reject  bool
+	// failErr, when non-nil, is returned verbatim by Reload
+	// (F-N-27-10: a general Reload failure, distinct from the
+	// ErrReloadKeepsRunning sentinel that reject mode produces).
+	failErr  error
 	receipts []reloadReceipt
 }
 
@@ -143,7 +156,6 @@ func cloneReceiptAnyValue(value any) any {
 }
 
 func (k *stateMachineKernel) Reload(candidate *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
-	k.reloads++
 	receipt := reloadReceipt{
 		users: slices.Clone(users),
 		tls: kernel.TLSCert{
@@ -154,8 +166,18 @@ func (k *stateMachineKernel) Reload(candidate *model.NodeSpec, users []model.Use
 	if candidate != nil {
 		receipt.candidate = deepCopyNodeSpecForReceipt(candidate)
 	}
+	// Merge ruling (R2-P3-038 review): the receipts append lives in
+	// the same mu critical section as the counter and the mode
+	// snapshot, so a reader can never observe one without the other.
+	k.mu.Lock()
+	k.reloads++
 	k.receipts = append(k.receipts, receipt)
-	if k.reject {
+	reject, failErr := k.reject, k.failErr
+	k.mu.Unlock()
+	if failErr != nil {
+		return failErr
+	}
+	if reject {
 		return kernel.ErrReloadKeepsRunning
 	}
 	return nil
@@ -163,6 +185,8 @@ func (k *stateMachineKernel) Reload(candidate *model.NodeSpec, users []model.Use
 
 // lastReloadReceipt returns the most recent Reload receipt, if any.
 func (k *stateMachineKernel) lastReloadReceipt() (reloadReceipt, bool) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
 	if len(k.receipts) == 0 {
 		return reloadReceipt{}, false
 	}
@@ -191,6 +215,32 @@ func requireLastReload(t *testing.T, s *Service, k *stateMachineKernel, wantCand
 	}
 }
 
+// reloadReceipts returns a copy of the recorded Reload receipts.
+func (k *stateMachineKernel) reloadReceipts() []reloadReceipt {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return slices.Clone(k.receipts)
+}
+
+// reloadCount reads the Reload counter under the fixture mutex.
+func (k *stateMachineKernel) reloadCount() int {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.reloads
+}
+
+func (k *stateMachineKernel) setReject(reject bool) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.reject = reject
+}
+
+func (k *stateMachineKernel) setFailErr(err error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.failErr = err
+}
+
 func stateMachineService(t *testing.T, running bool) (*Service, *stateMachineKernel) {
 	t.Helper()
 	k := &stateMachineKernel{fakeKernel: &fakeKernel{running: running}}
@@ -210,6 +260,25 @@ func stateMachineService(t *testing.T, running bool) (*Service, *stateMachineKer
 	}
 	t.Cleanup(func() { s.cancelPendingApply() })
 	return s, k
+}
+
+// checkEq is the F-N-27-15 diagnostic assertion: one field per call,
+// with the actual and wanted values in the failure message. It
+// replaces the file's multi-clause compound t.Fatal blocks, where a
+// single parameterless message could not say WHICH of up to eight
+// state clauses had diverged.
+func checkEq[T comparable](t *testing.T, field string, got, want T) {
+	t.Helper()
+	if got != want {
+		t.Fatalf("%s = %v, want %v", field, got, want)
+	}
+}
+
+func checkSliceEq[T comparable](t *testing.T, field string, got, want []T) {
+	t.Helper()
+	if !slices.Equal(got, want) {
+		t.Fatalf("%s = %v, want %v", field, got, want)
+	}
 }
 
 type validatorStore struct {
@@ -248,17 +317,34 @@ func stateMachineSnapshot(t *testing.T, s *Service, snapshot controlplane.Snapsh
 
 func deliverStateMachineTimer(t *testing.T, s *Service) *pendingConfigApply {
 	t.Helper()
+	// F-N-27-11: capture the armed snapshot's identity first, refuse
+	// to start from a channel that already holds a leftover, and
+	// verify the delivered snapshot is exactly the armed one — the
+	// previous helper returned whatever came off the channel, so a
+	// stale snapshot from an earlier step could be handed to
+	// handleDebouncedApply and pass on count coincidences.
+	ch := s.debouncedApplyChannel()
+	if n := len(ch); n != 0 {
+		leftover := <-ch
+		t.Fatalf("channel already holds %d leftover snapshot(s); first leftover epoch=%d port=%d is not this step's delivery",
+			n, leftover.epoch, leftover.candidate.ServerPort)
+	}
 	s.applyMu.Lock()
 	if s.pendingApply == nil || s.applyTimer == nil {
 		s.applyMu.Unlock()
 		t.Fatal("expected an armed config apply")
 	}
-	epoch := s.pendingApply.epoch
+	want := s.pendingApply
+	epoch := want.epoch
 	s.applyTimer.Stop()
 	s.applyMu.Unlock()
 	s.firePendingApply(epoch)
 	select {
-	case pending := <-s.debouncedApplyChannel():
+	case pending := <-ch:
+		if pending != want {
+			t.Fatalf("timer delivered epoch=%d port=%d, want the armed snapshot epoch=%d port=%d",
+				pending.epoch, pending.candidate.ServerPort, want.epoch, want.candidate.ServerPort)
+		}
 		return pending
 	default:
 		t.Fatal("timer failed to deliver the queued apply")
@@ -279,17 +365,38 @@ func TestConfigStateMachineDebounceCommitsOnlyAfterApply(t *testing.T) {
 		}
 	}
 	stateMachineSnapshot(t, s, next)
-	if v.config != "old" || v.users != "old-users" || k.reloads != 1 || *s.appliedConfigRevision != 1 ||
-		*s.appliedUserRevision != 1 || s.polledConfigRevision != 0 || s.polledUserRevision != 0 {
-		t.Fatal("queueing published config or users before the kernel apply")
-	}
+	// Nothing may be published before the kernel apply.
+	checkEq(t, "validator config before apply", v.config, "old")
+	checkEq(t, "validator users before apply", v.users, "old-users")
+	checkEq(t, "reloads before apply", k.reloadCount(), 1)
+	checkEq(t, "appliedConfigRevision before apply", *s.appliedConfigRevision, uint64(1))
+	checkEq(t, "appliedUserRevision before apply", *s.appliedUserRevision, uint64(1))
+	checkEq(t, "polledConfigRevision before apply", s.polledConfigRevision, uint64(0))
+	checkEq(t, "polledUserRevision before apply", s.polledUserRevision, uint64(0))
 	pending := deliverStateMachineTimer(t, s)
 	s.handleDebouncedApply(pending)
+	// F-N-27-12: lock the state after the FIRST delivery before
+	// simulating the duplicate, so the second call's disposition is
+	// distinguishable from a silent no-op for the wrong reason.
+	checkEq(t, "validator config after apply", v.config, "new")
+	checkEq(t, "validator users after apply", v.users, "new-users")
+	checkSliceEq(t, "config commits after apply", v.configCommits, []string{"new"})
+	checkEq(t, "reloads after apply", k.reloadCount(), 2)
+	checkEq(t, "appliedConfigRevision after apply", *s.appliedConfigRevision, uint64(2))
+	checkEq(t, "appliedUserRevision after apply", *s.appliedUserRevision, uint64(2))
+	checkEq(t, "polledConfigRevision after apply", s.polledConfigRevision, uint64(2))
+	checkEq(t, "polledUserRevision after apply", s.polledUserRevision, uint64(3))
+	staleBefore := s.reloadStaleDropped.Load()
 	s.handleDebouncedApply(pending)
-	if v.config != "new" || v.users != "new-users" || !slices.Equal(v.configCommits, []string{"new"}) ||
-		k.reloads != 2 || *s.appliedConfigRevision != 2 || *s.appliedUserRevision != 2 ||
-		s.polledConfigRevision != 2 || s.polledUserRevision != 3 {
-		t.Fatal("successful delayed apply did not publish exactly the queued identity")
+	if got := s.reloadStaleDropped.Load(); got != staleBefore+1 {
+		t.Fatalf("duplicate delivery: stale_dropped = %d, want %d (dropped by the epoch gate, not a silent no-op)", got, staleBefore+1)
+	}
+	checkEq(t, "reloads after duplicate delivery", k.reloadCount(), 2)
+	checkSliceEq(t, "config commits after duplicate delivery", v.configCommits, []string{"new"})
+	checkEq(t, "appliedConfigRevision after duplicate delivery", *s.appliedConfigRevision, uint64(2))
+	checkEq(t, "appliedUserRevision after duplicate delivery", *s.appliedUserRevision, uint64(2))
+	if s.hasPendingConfig() {
+		t.Fatal("duplicate delivery left a pending snapshot behind")
 	}
 	requireLastReload(t, s, k, next.Config, next.Users)
 }
@@ -298,27 +405,96 @@ func TestConfigStateMachineDelayedFailureForcesFullPoll(t *testing.T) {
 	s, k := stateMachineService(t, true)
 	v := validatorStore{config: "old"}
 	next := v.snapshot(1001, 2, "retry")
-	k.reject = true
+	k.setReject(true)
 	stateMachineSnapshot(t, s, next)
 	s.handleDebouncedApply(deliverStateMachineTimer(t, s))
-	if v.config != "old" || len(v.configCommits) != 0 || !s.configFullSyncNeeded || *s.appliedConfigRevision != 1 {
-		t.Fatal("failed delayed apply advanced state or lost the full poll requirement")
-	}
+	checkEq(t, "validator config after failed apply", v.config, "old")
+	checkEq(t, "config commits after failed apply", len(v.configCommits), 0)
+	checkEq(t, "configFullSyncNeeded after failed apply", s.configFullSyncNeeded, true)
+	checkEq(t, "appliedConfigRevision after failed apply", *s.appliedConfigRevision, uint64(1))
 
-	k.reject = false
+	k.setReject(false)
 	var full bool
 	stateMachinePull(t, s, batch1aPollSource{poll: func(ctx context.Context) (controlplane.Snapshot, error) {
 		full = controlplane.IsFullPoll(ctx)
 		return next, nil
 	}})
-	if !full || !s.configFullSyncNeeded || v.config != "old" {
-		t.Fatal("retry was conditional or cleared the requirement while still queued")
-	}
+	checkEq(t, "retry was a full poll", full, true)
+	checkEq(t, "configFullSyncNeeded while retry queued", s.configFullSyncNeeded, true)
+	checkEq(t, "validator config while retry queued", v.config, "old")
 	s.handleDebouncedApply(deliverStateMachineTimer(t, s))
-	if s.configFullSyncNeeded || v.config != "retry" || *s.appliedConfigRevision != 2 || k.reloads != 3 {
-		t.Fatal("successful full poll did not apply, commit, and clear the requirement")
-	}
+	checkEq(t, "configFullSyncNeeded after successful retry", s.configFullSyncNeeded, false)
+	checkEq(t, "validator config after successful retry", v.config, "retry")
+	checkEq(t, "appliedConfigRevision after successful retry", *s.appliedConfigRevision, uint64(2))
+	checkEq(t, "reloads after successful retry", k.reloadCount(), 3)
 	requireLastReload(t, s, k, next.Config, []model.UserSpec{{ID: 1, UUID: "a"}})
+}
+
+// TestConfigStateMachineDelayedGenericFailureConverges covers the
+// OTHER Reload failure path of applyConfigNow (F-N-27-10): a general
+// (non-sentinel) error means the previous kernel may be partially
+// torn down, so production stops it and starts a fresh kernel with
+// the new state — unlike ErrReloadKeepsRunning, which keeps the old
+// kernel and restores the user state (TestConfigStateMachineDelayedFailureForcesFullPoll).
+func TestConfigStateMachineDelayedGenericFailureConverges(t *testing.T) {
+	t.Run("restart_succeeds_and_commits", func(t *testing.T) {
+		s, k := stateMachineService(t, true)
+		v := validatorStore{config: "old"}
+		next := v.snapshot(1001, 2, "new")
+		k.setFailErr(errors.New("kernel exploded mid-reload"))
+		stateMachineSnapshot(t, s, next)
+		startsBefore := k.startCalls
+		s.handleDebouncedApply(deliverStateMachineTimer(t, s))
+		checkEq(t, "validator config after restart convergence", v.config, "new")
+		checkSliceEq(t, "config commits after restart convergence", v.configCommits, []string{"new"})
+		if k.startCalls != startsBefore+1 {
+			t.Fatalf("kernel start calls = %d, want %d (exactly one restart)", k.startCalls, startsBefore+1)
+		}
+		if !k.IsRunning() {
+			t.Fatal("kernel not running after the restart fallback")
+		}
+		if s.configFullSyncNeeded {
+			t.Fatal("successful restart left a full-sync requirement behind")
+		}
+		checkEq(t, "appliedConfigRevision after restart convergence", *s.appliedConfigRevision, uint64(2))
+		checkEq(t, "reloads after restart convergence", k.reloadCount(), 2)
+	})
+
+	t.Run("restart_failure_forces_full_poll_and_retry_converges", func(t *testing.T) {
+		s, k := stateMachineService(t, true)
+		v := validatorStore{config: "old"}
+		next := v.snapshot(1001, 2, "retry")
+		k.setFailErr(errors.New("kernel exploded mid-reload"))
+		k.startErr = errors.New("kernel cannot start")
+		stateMachineSnapshot(t, s, next)
+		s.handleDebouncedApply(deliverStateMachineTimer(t, s))
+		checkEq(t, "validator config after failed restart", v.config, "old")
+		checkEq(t, "config commits after failed restart", len(v.configCommits), 0)
+		checkEq(t, "configFullSyncNeeded after failed restart", s.configFullSyncNeeded, true)
+		checkEq(t, "appliedConfigRevision after failed restart", *s.appliedConfigRevision, uint64(1))
+		k.setFailErr(nil)
+		k.startErr = nil
+		var full bool
+		stateMachinePull(t, s, batch1aPollSource{poll: func(ctx context.Context) (controlplane.Snapshot, error) {
+			full = controlplane.IsFullPoll(ctx)
+			return next, nil
+		}})
+		// Mechanism (verified in applyConfig/applyPullResult): the
+		// failed restart STOPPED the kernel, so the retry does not
+		// queue at all — applyConfig's not-running branch applies
+		// immediately via Start during the pull itself, and
+		// finishPull clears the full-sync requirement on the spot.
+		// This is where the generic path observably diverges from
+		// the ErrReloadKeepsRunning path above, whose kernel is
+		// still running and whose retry stays queued until delivery.
+		checkEq(t, "retry was a full poll", full, true)
+		checkEq(t, "validator config after full-poll retry", v.config, "retry")
+		checkEq(t, "configFullSyncNeeded after full-poll retry", s.configFullSyncNeeded, false)
+		checkEq(t, "appliedConfigRevision after full-poll retry", *s.appliedConfigRevision, uint64(2))
+		checkEq(t, "hasPendingConfig after full-poll retry", s.hasPendingConfig(), false)
+		checkEq(t, "reloads after full-poll retry", k.reloadCount(), 2)
+		checkEq(t, "kernel start calls after full-poll retry", k.startCalls, 2)
+	})
 }
 
 func TestConfigStateMachineContinuousOverwriteCommitsOnlyLatest(t *testing.T) {
@@ -335,11 +511,11 @@ func TestConfigStateMachineContinuousOverwriteCommitsOnlyLatest(t *testing.T) {
 			stateMachineSnapshot(t, s, b)
 			s.handleDebouncedApply(stale)
 			s.handleDebouncedApply(deliverStateMachineTimer(t, s))
-			if !slices.Equal(v.configCommits, []string{"EB"}) || s.lastConfigHash != computeConfigHash(b.Config) || k.reloads != 2 {
-				t.Fatalf("expected only B to apply and commit, commits=%v reloads=%d", v.configCommits, k.reloads)
-			}
+			checkSliceEq(t, "config commits (only B may apply)", v.configCommits, []string{"EB"})
+			checkEq(t, "lastConfigHash (only B applied)", s.lastConfigHash, computeConfigHash(b.Config))
+			checkEq(t, "reloads (only B applied)", k.reloadCount(), 2)
 			requireLastReload(t, s, k, b.Config, []model.UserSpec{{ID: 1, UUID: "a"}})
-			for _, receipt := range k.receipts[1:] {
+			for _, receipt := range k.reloadReceipts()[1:] {
 				if receipt.candidate != nil && receipt.candidate.ServerPort == a.Config.ServerPort {
 					t.Fatalf("superseded config A reached the kernel: %+v", receipt.candidate)
 				}
@@ -377,22 +553,23 @@ func TestConfigStateMachineFullPollWSInterleave(t *testing.T) {
 				s.handleWSEvent(context.Background(), ws)
 			}
 			s.handleDebouncedApply(stale)
-			if *s.appliedConfigRevision != 1 || s.wsConfigBaseline != 0 || len(v.configCommits) != 0 || !s.wsResyncPending {
-				t.Fatal("queueing or stale delivery published a validator or revision, or cleared resync")
-			}
+			checkEq(t, "appliedConfigRevision after stale delivery", *s.appliedConfigRevision, uint64(1))
+			checkEq(t, "wsConfigBaseline after stale delivery", s.wsConfigBaseline, uint64(0))
+			checkEq(t, "config commits after stale delivery", len(v.configCommits), 0)
+			checkEq(t, "wsResyncPending after stale delivery", s.wsResyncPending, true)
 			s.handleDebouncedApply(deliverStateMachineTimer(t, s))
-			if *s.appliedConfigRevision != 3 || s.wsConfigBaseline != 1 || len(v.configCommits) != 0 ||
-				s.lastConfigHash != computeConfigHash(ws.Config) || k.reloads != 2 {
-				t.Fatal("WS did not apply exactly once with zero validator commits")
-			}
+			checkEq(t, "appliedConfigRevision after WS apply", *s.appliedConfigRevision, uint64(3))
+			checkEq(t, "wsConfigBaseline after WS apply", s.wsConfigBaseline, uint64(1))
+			checkEq(t, "config commits after WS apply", len(v.configCommits), 0)
+			checkEq(t, "lastConfigHash after WS apply", s.lastConfigHash, computeConfigHash(ws.Config))
+			checkEq(t, "reloads after WS apply", k.reloadCount(), 2)
 			requireLastReload(t, s, k, ws.Config, []model.UserSpec{{ID: 1, UUID: "a"}})
 
 			// An HTTP copy of the already applied WS config can commit its own
 			// validator without touching the kernel.
 			stateMachineSnapshot(t, s, v.snapshot(1002, 3, "ws-copy"))
-			if !slices.Equal(v.configCommits, []string{"ws-copy"}) || k.reloads != 2 {
-				t.Fatal("HTTP reconciliation did not commit the unchanged WS config")
-			}
+			checkSliceEq(t, "config commits after HTTP reconciliation", v.configCommits, []string{"ws-copy"})
+			checkEq(t, "reloads after HTTP reconciliation", k.reloadCount(), 2)
 		})
 	}
 
@@ -403,9 +580,9 @@ func TestConfigStateMachineFullPollWSInterleave(t *testing.T) {
 			Config: &model.NodeSpec{Protocol: "vless", ServerPort: 1001}})
 		s.handleWSEvent(ctx, controlplane.Event{Type: controlplane.EventSyncDevices, Session: 2})
 		s.handleDebouncedApply(deliverStateMachineTimer(t, s))
-		if *s.appliedConfigRevision != 1 || s.wsConfigBaseline != 0 || k.reloads != 1 {
-			t.Fatal("obsolete WS session applied its queued config")
-		}
+		checkEq(t, "appliedConfigRevision for obsolete WS session", *s.appliedConfigRevision, uint64(1))
+		checkEq(t, "wsConfigBaseline for obsolete WS session", s.wsConfigBaseline, uint64(0))
+		checkEq(t, "reloads for obsolete WS session", k.reloadCount(), 1)
 		requireLastReload(t, s, k, &model.NodeSpec{Protocol: "vless", ServerPort: 1000}, []model.UserSpec{{ID: 1, UUID: "a"}})
 	})
 }
@@ -425,13 +602,20 @@ func TestConfigStateMachinePostSuccess304DoesNotReapply(t *testing.T) {
 	stateMachinePull(t, s, source)
 	s.handleDebouncedApply(deliverStateMachineTimer(t, s))
 	stateMachinePull(t, s, source)
-	if !slices.Equal(sent, []string{"old", "new"}) || k.reloads != 2 ||
-		s.hasPendingConfig() || *s.appliedConfigRevision != 2 {
-		t.Fatalf("304 did not retain the applied config, sent validators=%v reloads=%d", sent, k.reloads)
-	}
+	checkSliceEq(t, "sent validators across 304", sent, []string{"old", "new"})
+	checkEq(t, "reloads across 304", k.reloadCount(), 2)
+	checkEq(t, "hasPendingConfig after 304", s.hasPendingConfig(), false)
+	checkEq(t, "appliedConfigRevision after 304", *s.appliedConfigRevision, uint64(2))
 	requireLastReload(t, s, k, next.Config, []model.UserSpec{{ID: 1, UUID: "a"}})
 }
 
+// Scope note (F-N-27-14): this test models a restart as a FRESH
+// Service struct whose kernel has never started, re-pulling the
+// latest snapshot through the Start path — the strongest restart
+// model this fixture layer supports. It does not drive a real
+// Service.Run stop/start cycle (no runEvents loop is stopped and
+// rebuilt), so state loss/recovery behaviour unique to the live
+// loop remains outside this test's coverage and is not claimed here.
 func TestConfigStateMachineRestartWhilePendingConverges(t *testing.T) {
 	first, _ := stateMachineService(t, true)
 	second, k := stateMachineService(t, false)
@@ -450,11 +634,29 @@ func TestConfigStateMachineRestartWhilePendingConverges(t *testing.T) {
 	if !first.hasPendingConfig() || v.config != "old" {
 		t.Fatal("the original service did not leave a pending, uncommitted config")
 	}
+	// The old service's shutdown half: cancelling must disarm the
+	// timer and clear the slot, so nothing from the pre-restart
+	// service can fire into the post-restart one.
 	first.cancelPendingApply()
+	if first.hasPendingConfig() {
+		t.Fatal("cancelled pre-restart service still holds a pending config")
+	}
+	first.applyMu.Lock()
+	timerArmed := first.applyTimer != nil
+	first.applyMu.Unlock()
+	if timerArmed {
+		t.Fatal("cancelled pre-restart service left its debounce timer armed")
+	}
+	if k.IsRunning() {
+		t.Fatal("fresh service's kernel is already running before its first apply")
+	}
 	stateMachinePull(t, second, source)
-	if !slices.Equal(sent, []string{"old", "old"}) || !slices.Equal(v.configCommits, []string{"latest"}) ||
-		second.lastConfigHash != computeConfigHash(latest.Config) || k.startCalls != 1 {
-		t.Fatal("fresh service did not fetch and apply the latest config")
+	checkSliceEq(t, "sent validators across restart", sent, []string{"old", "old"})
+	checkSliceEq(t, "config commits across restart", v.configCommits, []string{"latest"})
+	checkEq(t, "fresh service lastConfigHash", second.lastConfigHash, computeConfigHash(latest.Config))
+	checkEq(t, "fresh service kernel start calls", k.startCalls, 1)
+	if !k.IsRunning() {
+		t.Fatal("fresh service's kernel not running after the Start-path apply")
 	}
 }
 
@@ -472,13 +674,26 @@ func TestConfigStateMachineQueuedConfigDoesNotDelayIndependentUsers(t *testing.T
 		}
 	}
 	stateMachineSnapshot(t, s, next)
-	if v.config != "old" || v.users != "new-users" || *s.appliedConfigRevision != 1 || *s.appliedUserRevision != 2 {
-		t.Fatal("independent user validator and revision did not commit while config was queued")
-	}
+	checkEq(t, "validator config while config queued", v.config, "old")
+	checkEq(t, "validator users while config queued", v.users, "new-users")
+	checkEq(t, "appliedConfigRevision while config queued", *s.appliedConfigRevision, uint64(1))
+	checkEq(t, "appliedUserRevision while config queued", *s.appliedUserRevision, uint64(2))
+	// F-N-27-13 kernel side: this snapshot's user set is
+	// byte-identical to the applied set (only its ETag/revision
+	// advanced), so production correctly makes NO UpdateUsers call
+	// — the kernel-side facts to lock are that no spurious user
+	// push happens while the config is queued and that the config
+	// itself has not reloaded yet. (The companion test
+	// QueuedUsersCannotUndoNewerWSUsers covers the case where a
+	// genuinely changed user set must reach the kernel exactly
+	// once.)
+	checkEq(t, "kernel UpdateUsers calls while config queued", k.updateCalls, 0)
+	checkEq(t, "kernel reloads while config queued", k.reloadCount(), 1)
 	s.handleDebouncedApply(deliverStateMachineTimer(t, s))
-	if v.config != "new" || userCommits != 1 {
-		t.Fatal("deferred config committed the independently applied users again")
-	}
+	checkEq(t, "validator config after deferred apply", v.config, "new")
+	checkEq(t, "user commits after deferred apply", userCommits, 1)
+	checkEq(t, "reloads after deferred apply", k.reloadCount(), 2)
+	checkEq(t, "UpdateUsers calls after deferred apply", k.updateCalls, 0)
 	requireLastReload(t, s, k, next.Config, next.Users)
 }
 
@@ -496,10 +711,18 @@ func TestConfigStateMachineQueuedUsersCannotUndoNewerWSUsers(t *testing.T) {
 	stateMachineSnapshot(t, s, next)
 	users := []model.UserSpec{{ID: 1, UUID: "rotated"}}
 	s.handleWSEvent(context.Background(), controlplane.Event{Type: controlplane.EventSyncUsers, Users: users, StateRevision: revision(3)})
+	// F-N-27-13: the WS user set must have reached the kernel
+	// (exactly one UpdateUsers call) before the deferred config is
+	// handled; the deferred Reload then carries that newer set, so
+	// no second UpdateUsers may appear and exactly one Reload fires.
+	checkEq(t, "kernel UpdateUsers calls after WS users", k.updateCalls, 1)
 	s.handleDebouncedApply(deliverStateMachineTimer(t, s))
-	if v.config != "new" || v.users != "old-users" || *s.appliedUserRevision != 3 || s.lastUserHash != computeUserHash(users) {
-		t.Fatal("deferred config restored or committed obsolete users")
-	}
+	checkEq(t, "validator config after deferred apply", v.config, "new")
+	checkEq(t, "validator users after deferred apply", v.users, "old-users")
+	checkEq(t, "appliedUserRevision after deferred apply", *s.appliedUserRevision, uint64(3))
+	checkEq(t, "lastUserHash after deferred apply", s.lastUserHash, computeUserHash(users))
+	checkEq(t, "reloads after deferred apply", k.reloadCount(), 2)
+	checkEq(t, "UpdateUsers calls after deferred apply", k.updateCalls, 1)
 	requireLastReload(t, s, k, next.Config, users)
 }
 
@@ -521,26 +744,23 @@ func TestConfigStateMachineSkippedUsersForceAuthoritativeResync(t *testing.T) {
 	}
 
 	stateMachineSnapshot(t, s, next)
-	if !s.hasPendingConfig() || v.config != "old" || userCommitted {
-		t.Fatal("combined snapshot did not remain pending without committing either validator")
-	}
+	checkEq(t, "hasPendingConfig for combined snapshot", s.hasPendingConfig(), true)
+	checkEq(t, "validator config for combined snapshot", v.config, "old")
+	checkEq(t, "user committed for combined snapshot", userCommitted, false)
 
 	s.handleWSEvent(context.Background(), controlplane.Event{
 		Type: controlplane.EventSyncUsers, Users: latestUsers, StateRevision: revision(3),
 	})
-	if s.lastUserHash != computeUserHash(latestUsers) {
-		t.Fatal("newer local users were not applied while the combined snapshot was pending")
-	}
+	checkEq(t, "lastUserHash after newer local users", s.lastUserHash, computeUserHash(latestUsers))
 
 	s.handleDebouncedApply(deliverStateMachineTimer(t, s))
-	if v.config != "new-config" || !slices.Equal(v.configCommits, []string{"new-config"}) ||
-		userCommitted || !s.userFullSyncNeeded || s.configFullSyncNeeded {
-		t.Fatalf("config/user convergence state = config %q commits=%v user committed %v resync=%v config-resync=%v",
-			v.config, v.configCommits, userCommitted, s.userFullSyncNeeded, s.configFullSyncNeeded)
-	}
-	if s.lastUserHash != computeUserHash(latestUsers) || k.updateCalls != 1 {
-		t.Fatal("the skipped stale users were applied over the newer local snapshot")
-	}
+	checkEq(t, "validator config after convergence", v.config, "new-config")
+	checkSliceEq(t, "config commits after convergence", v.configCommits, []string{"new-config"})
+	checkEq(t, "user committed after convergence", userCommitted, false)
+	checkEq(t, "userFullSyncNeeded after convergence", s.userFullSyncNeeded, true)
+	checkEq(t, "configFullSyncNeeded after convergence", s.configFullSyncNeeded, false)
+	checkEq(t, "lastUserHash after convergence", s.lastUserHash, computeUserHash(latestUsers))
+	checkEq(t, "UpdateUsers calls after convergence", k.updateCalls, 1)
 	requireLastReload(t, s, k, next.Config, latestUsers)
 
 	var fullPoll bool
@@ -557,11 +777,12 @@ func TestConfigStateMachineSkippedUsersForceAuthoritativeResync(t *testing.T) {
 		fullPoll = controlplane.IsFullPoll(ctx)
 		return authoritative, nil
 	}})
-	if !fullPoll || s.userFullSyncNeeded || !userCommitted || v.users != "latest-users" ||
-		s.lastUserHash != computeUserHash(latestUsers) || k.updateCalls != 1 {
-		t.Fatalf("authoritative user resync failed: full=%v pending=%v committed=%v etag=%q users=%v updates=%d",
-			fullPoll, s.userFullSyncNeeded, userCommitted, v.users, s.lastUsers, k.updateCalls)
-	}
+	checkEq(t, "authoritative resync was a full poll", fullPoll, true)
+	checkEq(t, "userFullSyncNeeded after authoritative resync", s.userFullSyncNeeded, false)
+	checkEq(t, "user committed after authoritative resync", userCommitted, true)
+	checkEq(t, "validator users after authoritative resync", v.users, "latest-users")
+	checkEq(t, "lastUserHash after authoritative resync", s.lastUserHash, computeUserHash(latestUsers))
+	checkEq(t, "UpdateUsers calls after authoritative resync", k.updateCalls, 1)
 }
 
 // TestStateMachineKernelReloadReceiptDeepCopyIsolation is the regression
