@@ -26,7 +26,7 @@ import (
 )
 
 func TestGenerationLeaseProcess(t *testing.T) {
-	if path := os.Getenv("XBOARD_LEASE_TEST_CONFIG"); path != "" {
+	if path := os.Getenv("SNODE_LEASE_TEST_CONFIG"); path != "" {
 		flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ExitOnError)
 		os.Args = []string{os.Args[0], "-c", path}
 		main()
@@ -135,7 +135,7 @@ func TestGenerationLeaseProcess(t *testing.T) {
 
 	command := func(ctx context.Context) *exec.Cmd {
 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestGenerationLeaseProcess$")
-		cmd.Env = append(os.Environ(), "XBOARD_LEASE_TEST_CONFIG="+path)
+		cmd.Env = append(os.Environ(), "SNODE_LEASE_TEST_CONFIG="+path)
 		return cmd
 	}
 	start := func() func() {
