@@ -6,7 +6,6 @@ import (
 	"reflect"
 	"slices"
 	"testing"
-	"time"
 
 	"github.com/ziruiya/xboard-node/internal/config"
 	"github.com/ziruiya/xboard-node/internal/controlplane"
@@ -15,13 +14,23 @@ import (
 
 func assertWSUsers(t *testing.T, s *Service, wantRevision uint64, wantUsers []model.UserSpec) {
 	t.Helper()
-	if s.appliedUserRevision == nil || *s.appliedUserRevision != wantRevision {
-		t.Fatalf("expected applied users revision %d and users %v, got users %v", wantRevision, wantUsers, s.lastUsers)
+	// F-N-28-15: a revision mismatch must report the ACTUAL applied
+	// revision (the old message printed wantRevision and the users,
+	// sending debugging in the wrong direction), and BOTH sides are
+	// sorted by ID before comparison — the old code sorted only the
+	// got side and silently required callers to pass want pre-sorted.
+	if s.appliedUserRevision == nil {
+		t.Fatalf("applied user revision is nil, want %d; users = %v", wantRevision, s.lastUsers)
+	}
+	if *s.appliedUserRevision != wantRevision {
+		t.Fatalf("applied user revision = %d, want %d; users = %v", *s.appliedUserRevision, wantRevision, s.lastUsers)
 	}
 	gotUsers := slices.Clone(s.lastUsers)
 	slices.SortFunc(gotUsers, func(a, b model.UserSpec) int { return cmp.Compare(a.ID, b.ID) })
-	if !reflect.DeepEqual(gotUsers, wantUsers) {
-		t.Fatalf("users = %v, want %v", s.lastUsers, wantUsers)
+	sortedWant := slices.Clone(wantUsers)
+	slices.SortFunc(sortedWant, func(a, b model.UserSpec) int { return cmp.Compare(a.ID, b.ID) })
+	if !reflect.DeepEqual(gotUsers, sortedWant) {
+		t.Fatalf("users = %v, want %v", gotUsers, sortedWant)
 	}
 }
 
@@ -48,11 +57,9 @@ func TestUserDeltaGapRejectedAndRecoveredBySnapshot(t *testing.T) {
 	if k.updateCalls != before || !s.wsResyncPending {
 		t.Fatalf("gap changed kernel update count to %d or missed resync (pending=%v)", k.updateCalls, s.wsResyncPending)
 	}
-	select {
-	case <-polled:
-	case <-time.After(time.Second):
-		t.Fatal("full reconciliation was not started")
-	}
+	// F-N-28-16: channel-synchronized wait with a deadlock-only
+	// bound (see waitForSignal), not a 1-second wall-clock oracle.
+	waitForSignal(t, polled, "full reconciliation was not started")
 
 	recovered := []model.UserSpec{{ID: 3, UUID: "snapshot"}}
 	s.handleWSEvent(ctx, controlplane.Event{

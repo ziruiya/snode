@@ -12,8 +12,16 @@ import (
 	"github.com/ziruiya/xboard-node/internal/model"
 )
 
+// batch1aPollSource is a poll-only controlplane.Source fixture.
+//
+// F-N-28-13: it previously embedded a nil controlplane.Source
+// interface and only overrode SupportsPolling/Poll, so any code path
+// that reached for Initial/Discover/Metrics/SupportsDiscovery would
+// have nil-dereference panicked — the fixture only worked because
+// the code under test happened not to call them. Every interface
+// method is now implemented explicitly: unused ones fail loudly
+// with an error instead of panicking.
 type batch1aPollSource struct {
-	controlplane.Source
 	poll func(context.Context) (controlplane.Snapshot, error)
 }
 
@@ -22,12 +30,33 @@ func (b batch1aPollSource) Poll(ctx context.Context) (controlplane.Snapshot, err
 	return b.poll(ctx)
 }
 
+var errBatch1aNotImplemented = errors.New("batch1aPollSource: method not implemented by poll-only fixture")
+
+func (b batch1aPollSource) Initial(context.Context, func() map[string]interface{}, chan<- controlplane.Event, chan<- controlplane.StatusChange) (controlplane.Bootstrap, error) {
+	return controlplane.Bootstrap{}, errBatch1aNotImplemented
+}
+
+func (b batch1aPollSource) Discover(context.Context, func() map[string]interface{}, chan<- controlplane.Event, chan<- controlplane.StatusChange) (controlplane.PushClient, error) {
+	return nil, errBatch1aNotImplemented
+}
+
+func (b batch1aPollSource) Metrics() controlplane.APIMetrics { return controlplane.APIMetrics{} }
+
+func (b batch1aPollSource) SupportsDiscovery() bool { return false }
+
+// batch1aWaitBound bounds waits that are synchronized by channels
+// (a result is either delivered or the code under test is wedged).
+// F-N-28-14: the previous 3-second wall-clock bound made shared-CPU
+// CI jitter a failure oracle. The bound is now far beyond any
+// scheduling delay and only trips on a genuine deadlock.
+const batch1aWaitBound = 30 * time.Second
+
 func receiveBatch1APoll(t *testing.T, s *Service) pullResult {
 	t.Helper()
 	select {
 	case result := <-s.pullResults:
 		return result
-	case <-time.After(3 * time.Second):
+	case <-time.After(batch1aWaitBound):
 		t.Fatal("REST pull never delivered a result")
 		return pullResult{}
 	}
@@ -63,7 +92,7 @@ func TestBatch1ARejectsRESTUsersAfterWSCommit(t *testing.T) {
 	s.pullViaAPIAsync(ctx)
 	select {
 	case <-started:
-	case <-time.After(3 * time.Second):
+	case <-time.After(batch1aWaitBound):
 		t.Fatal("REST pull did not start")
 	}
 	s.handleWSEvent(ctx, controlplane.Event{Type: controlplane.EventSyncUsers, Users: []model.UserSpec{}})

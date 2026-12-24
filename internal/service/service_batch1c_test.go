@@ -11,6 +11,41 @@ import (
 
 func revision(n uint64) *uint64 { return &n }
 
+// waitForSignal waits for a channel that the code under test closes
+// when it reaches the awaited step. The bound only trips on a
+// genuine deadlock: F-N-28-16/F-N-28-18 — the previous 1-second
+// wall-clock bounds made slow-CI scheduling delay a failure oracle.
+func waitForSignal(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(30 * time.Second):
+		t.Fatal(what)
+	}
+}
+
+// revisionValue dereferences a revision pointer with a readable
+// assertion failure instead of a nil-pointer panic (F-N-28-17: a
+// panic masks the real assertion point when the code under test
+// regresses to an empty state).
+func revisionValue(t *testing.T, p *uint64) uint64 {
+	t.Helper()
+	if p == nil {
+		t.Fatal("revision pointer is nil")
+	}
+	return *p
+}
+
+// firstUser returns the first user with a readable assertion
+// failure instead of an index-out-of-range panic (F-N-28-17).
+func firstUser(t *testing.T, s *Service) model.UserSpec {
+	t.Helper()
+	if len(s.lastUsers) == 0 {
+		t.Fatal("lastUsers is empty")
+	}
+	return s.lastUsers[0]
+}
+
 func TestUserDeltaChecksAppliedDomainAtCommit(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -43,23 +78,19 @@ func TestUserDeltaChecksAppliedDomainAtCommit(t *testing.T) {
 			s.applyPullResult(ctx, pullResult{users: users, userHash: computeUserHash(users), panelUserRevision: revision(10)})
 			before := k.updateCalls
 			s.drainMachineMailbox(ctx)
-			if *s.appliedConfigRevision != 11 {
-				t.Fatalf("user delta changed config revision to %d", *s.appliedConfigRevision)
+			if revisionValue(t, s.appliedConfigRevision) != 11 {
+				t.Fatalf("user delta changed config revision to %d", revisionValue(t, s.appliedConfigRevision))
 			}
 			if tc.want {
-				if k.updateCalls != before+1 || len(s.lastUsers) != 2 || *s.appliedUserRevision != tc.state || s.wsResyncPending {
-					t.Fatalf("matching delta did not commit, users=%v revision=%d", s.lastUsers, *s.appliedUserRevision)
+				if k.updateCalls != before+1 || len(s.lastUsers) != 2 || revisionValue(t, s.appliedUserRevision) != tc.state || s.wsResyncPending {
+					t.Fatalf("matching delta did not commit, users=%v revision=%d", s.lastUsers, revisionValue(t, s.appliedUserRevision))
 				}
 				return
 			}
-			if k.updateCalls != before || len(s.lastUsers) != 1 || *s.appliedUserRevision != 10 || !s.wsResyncPending {
-				t.Fatalf("invalid delta changed state or missed reconcile, users=%v revision=%d", s.lastUsers, *s.appliedUserRevision)
+			if k.updateCalls != before || len(s.lastUsers) != 1 || revisionValue(t, s.appliedUserRevision) != 10 || !s.wsResyncPending {
+				t.Fatalf("invalid delta changed state or missed reconcile, users=%v revision=%d", s.lastUsers, revisionValue(t, s.appliedUserRevision))
 			}
-			select {
-			case <-polled:
-			case <-time.After(time.Second):
-				t.Fatal("full reconciliation was not started")
-			}
+			waitForSignal(t, polled, "full reconciliation was not started")
 		})
 	}
 }
@@ -91,7 +122,7 @@ func TestUserDeltaWaitsForTwoDomainReconnectBaseline(t *testing.T) {
 		Type: controlplane.EventSyncConfig, Session: 2, Config: cfg, StateRevision: revision(31),
 	})
 	s.handleWSEvent(ctx, delta)
-	if k.updateCalls != 1 || *s.appliedUserRevision != 11 || *s.appliedConfigRevision != 31 {
+	if k.updateCalls != 1 || revisionValue(t, s.appliedUserRevision) != 11 || revisionValue(t, s.appliedConfigRevision) != 31 {
 		t.Fatal("delta did not commit after both reconnect snapshots")
 	}
 }
@@ -113,12 +144,12 @@ func TestPullCommitComparesPanelRevisionsIndependently(t *testing.T) {
 			}
 		},
 	})
-	if *s.appliedConfigRevision != 31 || *s.appliedUserRevision != 10 || s.lastUsers[0].UUID != "current" {
+	if revisionValue(t, s.appliedConfigRevision) != 31 || revisionValue(t, s.appliedUserRevision) != 10 || firstUser(t, s).UUID != "current" {
 		t.Fatal("REST changed the stale user domain or missed the current config revision")
 	}
 	legacy := []model.UserSpec{{ID: 3, UUID: "legacy"}}
 	s.applyPullResult(ctx, pullResult{users: legacy, userHash: computeUserHash(legacy)})
-	if s.wsResyncPending || s.appliedUserRevision != nil || s.lastUsers[0].UUID != "legacy" {
+	if s.wsResyncPending || s.appliedUserRevision != nil || firstUser(t, s).UUID != "legacy" {
 		t.Fatal("unversioned REST snapshot failed the legacy commit path")
 	}
 }

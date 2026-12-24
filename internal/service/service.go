@@ -3,13 +3,17 @@ package service
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net"
+	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -55,6 +59,18 @@ type Service struct {
 	freezeClient   *log3pkg.FreezeClient
 	browseExporter *log3pkg.BrowseExporter
 	destlogStop    chan struct{}
+
+	// F-N-28-02: construction-time background workers (freeze client,
+	// browse exporter, destlog flush) run under bgCancel and are
+	// released by Close, so a Service that is constructed but never
+	// Run still has a deterministic teardown path.
+	bgCancel        context.CancelFunc
+	destlogStopOnce sync.Once
+	// F-N-28-04: in machine mode, when the initial snapshot carries no
+	// config yet, the ready callback is deferred until the first
+	// config has actually been applied to the kernel.
+	bootstrapPending bool
+	deferredReady    func()
 
 	lastConfig *model.NodeSpec
 	lastUsers  []model.UserSpec
@@ -271,20 +287,26 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 		destlogStop:      make(chan struct{}),
 	}
 	if destRing != nil && cfg.Panel.MachineID > 0 && cfg.Panel.Token != "" && !cfg.Log3.Disabled {
+		// F-N-28-02: these workers start at construction time; bind
+		// them to a context Close cancels instead of
+		// context.Background(), which nothing could ever stop for a
+		// Service whose Run is never called.
+		bgCtx, bgCancel := context.WithCancel(context.Background())
+		s.bgCancel = bgCancel
 		s.freezeClient = log3pkg.NewFreezeClient(cfg.Panel.URL, cfg.Panel.Token, cfg.Panel.MachineID, cfg.Panel.NodeID, 1, destRing)
 		poll := cfg.Log3.PollEverySeconds
 		if poll <= 0 {
 			poll = 30
 		}
 		s.freezeClient.SetPollInterval(time.Duration(poll) * time.Second)
-		s.freezeClient.Start(context.Background())
+		s.freezeClient.Start(bgCtx)
 		if cfg.Log3.BrowseLogExport && destAgg != nil {
 			hits := true
 			if cfg.Log3.BrowseLogHits != nil {
 				hits = *cfg.Log3.BrowseLogHits
 			}
 			s.browseExporter = log3pkg.NewBrowseExporter(cfg.Panel.URL, cfg.Panel.Token, cfg.Panel.MachineID, cfg.Panel.NodeID, destRing, destAgg, hits)
-			s.browseExporter.Start(context.Background())
+			s.browseExporter.Start(bgCtx)
 		}
 		go func() {
 			t := time.NewTicker(5 * time.Minute)
@@ -315,6 +337,26 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 		s.tracker.EnablePersistence(filepath.Join(dir, name))
 	}
 	return s
+}
+
+// Close releases the background workers started at construction time
+// (F-N-28-02): the freeze client, the browse exporter and the destlog
+// flush goroutine. RunWithReady defers it; callers that construct a
+// Service without running it (or that abandon it after a failed setup)
+// must call Close themselves. Close is idempotent.
+func (s *Service) Close() {
+	if s.bgCancel != nil {
+		s.bgCancel()
+	}
+	if s.freezeClient != nil {
+		s.freezeClient.Stop()
+	}
+	if s.browseExporter != nil {
+		s.browseExporter.Stop()
+	}
+	if s.destlogStop != nil {
+		s.destlogStopOnce.Do(func() { close(s.destlogStop) })
+	}
 }
 
 func (s *Service) SetDiagnostics(collector *diagnostics.Collector) {
@@ -377,6 +419,27 @@ func normalizeIntervalSeconds(v, def int) int {
 	return v
 }
 
+// deferOrFireReady invokes ready immediately, unless the bootstrap
+// is still waiting for its first config (F-N-28-04), in which case
+// the callback is stashed until applyConfigNow applies one.
+func (s *Service) deferOrFireReady(ready func()) {
+	if s.bootstrapPending {
+		s.deferredReady = ready
+		return
+	}
+	ready()
+}
+
+// fireDeferredReady delivers a readiness signal deferred by
+// deferOrFireReady, exactly once.
+func (s *Service) fireDeferredReady() {
+	if s.deferredReady != nil {
+		ready := s.deferredReady
+		s.deferredReady = nil
+		ready()
+	}
+}
+
 func (s *Service) Run(ctx context.Context) error {
 	return s.RunWithReady(ctx, nil)
 }
@@ -393,19 +456,9 @@ func (s *Service) RunWithReady(ctx context.Context, ready func()) error {
 	}
 	defer s.cert.Stop()
 	defer s.cancelPendingApply()
-	if s.freezeClient != nil {
-		defer s.freezeClient.Stop()
-	}
-	if s.browseExporter != nil {
-		defer s.browseExporter.Stop()
-	}
-	defer func() {
-		select {
-		case <-s.destlogStop:
-		default:
-			close(s.destlogStop)
-		}
-	}()
+	// F-N-28-02: construction-time workers are released through the
+	// single idempotent Close path.
+	defer s.Close()
 
 	if s.diag != nil {
 		diagCtx, cancel := context.WithCancel(context.Background())
@@ -426,7 +479,12 @@ func (s *Service) RunWithReady(ctx context.Context, ready func()) error {
 	}
 
 	if ready != nil {
-		ready()
+		// F-N-28-04: in machine mode with no initial config, the
+		// kernel is not running anything yet — defer the ready
+		// signal until the first config is actually applied
+		// (applyConfigNow fires it) instead of announcing
+		// readiness for an empty service.
+		s.deferOrFireReady(ready)
 	}
 
 	// Set up tickers (F-N-28-03: every interval floored to its default
@@ -573,6 +631,9 @@ func (s *Service) initialSetup(ctx context.Context) error {
 			// In machine mode a shared WS client may be available before the first
 			// per-node snapshot arrives. In that case we wait for subsequent WS/REST
 			// updates instead of failing startup.
+			// F-N-28-04: nothing has been applied to the kernel, so
+			// the service must not announce readiness yet.
+			s.bootstrapPending = true
 			return nil
 		}
 		return fmt.Errorf("initial config is nil")
@@ -608,12 +669,21 @@ func (s *Service) applyRemoteOverrides(ctx context.Context, nc *model.NodeSpec) 
 		return s.applyNodeCert(ctx, nc.CertConfig)
 	}
 
-	// Legacy fields (deprecated: prefer cert_config)
+	// Legacy fields (deprecated: prefer cert_config).
+	// F-N-28-05 / contract note: the priority contract pinned by
+	// R2-P3-035 (F-N-24-30) states that when CertConfig is present it
+	// is the sole certificate source, and the deprecated fields apply
+	// only when CertConfig is absent. Retiring the legacy fields
+	// outright would break that pinned contract, so they are still
+	// honored here — but never silently: every effective legacy
+	// override is logged at Warn level so the dual-track surface is
+	// visible in node logs until the contract is formally retired.
 	if nc.AutoTLS != s.cfg.Cert.AutoTLS {
-		nlog.Core().Info("cert: auto_tls policy changed (deprecated field)", "new", nc.AutoTLS)
+		nlog.Core().Warn("cert: auto_tls policy changed via deprecated field (prefer cert_config)", "new", nc.AutoTLS)
 		s.cfg.Cert.AutoTLS = nc.AutoTLS
 	}
 	if nc.Domain != "" && nc.Domain != s.cfg.Cert.Domain {
+		nlog.Core().Warn("cert: domain changed via deprecated field (prefer cert_config)", "new", nc.Domain)
 		s.cfg.Cert.Domain = nc.Domain
 	}
 
@@ -1306,6 +1376,12 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 
 // mergeUsers overlays deltaUsers onto base (keyed by ID). New users are
 // appended, existing users have their properties overwritten.
+//
+// F-N-28-07: the result is emitted in ascending ID order — the
+// previous map-iteration order made lastUsers and the kernel's
+// UpdateUsers input nondeterministic between calls. A duplicate ID
+// inside base or delta is folded (last write wins, as before) but is
+// now logged instead of silently swallowed.
 func mergeUsers(base, delta []model.UserSpec) []model.UserSpec {
 	// Handle nil slices
 	if base == nil {
@@ -1315,16 +1391,27 @@ func mergeUsers(base, delta []model.UserSpec) []model.UserSpec {
 		return base
 	}
 
-	m := make(map[int]model.UserSpec, len(base))
-	for _, u := range base {
+	m := make(map[int]model.UserSpec, len(base)+len(delta))
+	fold := func(u model.UserSpec, source string) {
+		if _, dup := m[u.ID]; dup {
+			nlog.Core().Warn("mergeUsers: duplicate user id folded", "id", u.ID, "source", source)
+		}
 		m[u.ID] = u
+	}
+	for _, u := range base {
+		fold(u, "base")
 	}
 	for _, u := range delta {
-		m[u.ID] = u
+		fold(u, "delta")
 	}
+	ids := make([]int, 0, len(m))
+	for id := range m {
+		ids = append(ids, id)
+	}
+	sort.Ints(ids)
 	out := make([]model.UserSpec, 0, len(m))
-	for _, u := range m {
-		out = append(out, u)
+	for _, id := range ids {
+		out = append(out, m[id])
 	}
 	return out
 }
@@ -1355,6 +1442,9 @@ func subtractUsers(base, delta []model.UserSpec) []model.UserSpec {
 // unchanged-skip, the ordinary-change debounce and the security bypass.
 func (s *Service) applyConfigNow(ctx context.Context, candidate *model.NodeSpec, hash string, users []model.UserSpec) bool {
 	if hash == s.lastConfigHash && !s.configNeedsApply {
+		// The config is already the applied one; a deferred
+		// readiness signal (F-N-28-04) may be released.
+		s.fireDeferredReady()
 		return true
 	}
 	// F-N-26-26: a zero-value Service has no kernel/cert manager;
@@ -1373,10 +1463,19 @@ func (s *Service) applyConfigNow(ctx context.Context, candidate *model.NodeSpec,
 		previousUsers, previousUserHash = s.prepareUserState(users)
 	}
 	s.applyRemoteOverrides(ctx, candidate)
+	// F-N-28-08: appliedState.Config may only name a config the
+	// kernel is actually running. With zero users the kernel is
+	// stopped, so the candidate is remembered as the desired config
+	// (lastConfig/lastConfigHash below, which a later user arrival
+	// starts the kernel from via startWithCandidateUsers) but must
+	// NOT be published as applied — HealthInfo would otherwise
+	// report ConfigApplied=true for a config nothing is running.
+	kernelApplied := false
 	if len(s.lastUsers) == 0 {
 		s.kernel.Stop()
 		s.appliedMu.Lock()
 		s.appliedState.Users = nil
+		s.appliedState.Config = nil
 		s.appliedMu.Unlock()
 	} else {
 		reloaded := false
@@ -1406,10 +1505,13 @@ func (s *Service) applyConfigNow(ctx context.Context, candidate *model.NodeSpec,
 		s.appliedMu.Lock()
 		s.appliedState.Users = s.lastUsers
 		s.appliedMu.Unlock()
+		kernelApplied = true
 	}
-	s.appliedMu.Lock()
-	s.appliedState.Config = candidate
-	s.appliedMu.Unlock()
+	if kernelApplied {
+		s.appliedMu.Lock()
+		s.appliedState.Config = candidate
+		s.appliedMu.Unlock()
+	}
 	s.metricsMu.Lock()
 	s.lastConfig = candidate
 	s.metricsMu.Unlock()
@@ -1417,6 +1519,10 @@ func (s *Service) applyConfigNow(ctx context.Context, candidate *model.NodeSpec,
 	s.lastTLSHash = tlsMaterialHash(s.cert.TLSCert())
 	s.lastTLSHashSet = true
 	s.configNeedsApply = false
+	// F-N-28-04: the first real application releases any readiness
+	// signal deferred at bootstrap.
+	s.bootstrapPending = false
+	s.fireDeferredReady()
 	return true
 }
 
@@ -1477,7 +1583,25 @@ func (s *Service) pushReportSync() {
 		<-s.pushDone
 	}
 	if !s.sink.SupportsReporting() {
-		s.kernel.Stop()
+		// F-N-28-09: a non-reporting sink must not silently drop
+		// the traffic window accumulated since the last tick.
+		// Mirror the reporting path's shutdown semantics — sample,
+		// stop, sample again, and persist the pending window via
+		// QueuePending so the next start resends it — minus only
+		// the delivery itself, which this sink cannot perform.
+		// (Production services always carry a tracker; the nil
+		// guard covers partially constructed services, whose
+		// shutdown previously touched nothing but the kernel.)
+		if s.tracker != nil {
+			s.trackAndEnforce(context.Background())
+			s.kernel.Stop()
+			s.trackAndEnforce(context.Background())
+			if err := s.tracker.QueuePending(); err != nil {
+				nlog.Core().Error("failed to persist traffic queue", "error", err)
+			}
+		} else {
+			s.kernel.Stop()
+		}
 		return
 	}
 	// Sample before Stop for kernels that release live state, then sample
@@ -1540,8 +1664,17 @@ func (s *Service) sendReport(ctx context.Context, batch *tracker.Batch) bool {
 }
 
 // buildMetrics aggregates node-level metrics to be reported to the panel.
-// This includes active connections, per-core CPU, GC stats, API call stats,
-// WebSocket status, and limiter hit counts.
+// This includes active connections, API call stats, WebSocket status,
+// and limiter hit counts.
+//
+// F-N-28-10: runtime-fingerprint fields are deliberately NOT
+// reported: goroutine counts, GC pause stats, per-core CPU, load
+// averages and reload-scheduling counters passively identify the
+// node's runtime and fork generation to anyone who can read the
+// panel-side metrics or logs, and no panel function needs them.
+// (bps_supported below is kept: it is a functional capability
+// marker the panel uses to decide whether bps limits may be issued
+// to this node at all — see the comment at the field.)
 func (s *Service) buildMetrics(status monitor.Status) map[string]interface{} {
 	s.metricsMu.RLock()
 	lastUsers := s.lastUsers
@@ -1552,7 +1685,6 @@ func (s *Service) buildMetrics(status monitor.Status) map[string]interface{} {
 	online := s.tracker.CurrentOnline()
 
 	m["uptime"] = status.Uptime
-	m["goroutines"] = status.Goroutines
 
 	// Active connections (last measured during tracker.Process()).
 	m["active_connections"] = s.tracker.ActiveConnections()
@@ -1564,17 +1696,6 @@ func (s *Service) buildMetrics(status monitor.Status) map[string]interface{} {
 	m["inbound_speed"] = s.tracker.InboundSpeed()
 	m["outbound_speed"] = s.tracker.OutboundSpeed()
 
-	// Per-core CPU usage (if available).
-	if len(status.CPUPerCore) > 0 {
-		m["cpu_per_core"] = status.CPUPerCore
-	}
-
-	m["load"] = map[string]interface{}{
-		"load1":  status.Load1,
-		"load5":  status.Load5,
-		"load15": status.Load15,
-	}
-
 	// Speed Limiter metrics. bps_supported is the SB-GOV G1 capability
 	// marker: agents built before G1 never report it, which is how the
 	// panel detects nodes that would silently ignore speed_limit_bps.
@@ -1583,20 +1704,6 @@ func (s *Service) buildMetrics(status monitor.Status) map[string]interface{} {
 		"limited_users":     s.speedTracker.LimitedUserCount(),
 		"bps_supported":     true,
 		"bps_limited_users": s.speedTracker.BpsLimitedUserCount(),
-	}
-
-	// N1-12 UDP-1 (E): reload scheduling counters — skipped unchanged
-	// applies, coalesced ordinary reloads, security bypasses.
-	m["reload_scheduling"] = map[string]interface{}{
-		"skipped_unchanged": s.reloadSkippedUnchanged.Load(),
-		"coalesced":         s.reloadCoalesced.Load(),
-		"security_bypass":   s.reloadSecurityBypass.Load(),
-	}
-
-	// GC metrics.
-	m["gc"] = map[string]interface{}{
-		"num_gc":        status.NumGC,
-		"last_pause_ms": status.LastPauseMS,
 	}
 
 	// API metrics.
@@ -1650,7 +1757,21 @@ func computeConfigHash(cfg *model.NodeSpec) string {
 	h := sha256.New()
 	// We marshal the entire config to be safe. Node config updates are low-frequency,
 	// so the robustness of capturing all fields outweighs the micro-performance of manual hashing.
-	data, _ := json.Marshal(cfg)
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		// F-N-28-11: the marshal error must not be discarded. The
+		// old code hashed the empty input for EVERY unmarshalable
+		// config, so any two such configs compared equal and a real
+		// change was silently swallowed by the
+		// "hash unchanged → skip apply" path. Fall back to a
+		// value-derived digest of the Go-syntax dump: distinct
+		// configs produce distinct hashes, and the failure is
+		// logged instead of hidden.
+		nlog.Core().Error("computeConfigHash: config is not JSON-marshalable; using fallback digest", "error", err)
+		h.Write([]byte("json-marshal-error\x00"))
+		h.Write([]byte(fmt.Sprintf("%#v", cfg)))
+		return fmt.Sprintf("%x", h.Sum(nil))
+	}
 	h.Write(data)
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
@@ -1737,8 +1858,16 @@ func validateTLSRequirements(spec *model.NodeSpec, tls kernel.TLSCert, kernelTyp
 			needsCert = true
 		}
 	}
-	if needsCert && !hasUsableTLSConfig(spec, tls) {
-		return fmt.Errorf("protocol %q requires TLS certificate files", spec.Protocol)
+	if needsCert && !tls.HasCert() {
+		// F-N-28-12: presence of non-empty strings is not
+		// validation. The material the kernel will be started
+		// with is checked for actual usability (files exist and
+		// parse as PEM, credentials construct, domain present)
+		// so bad material is rejected here instead of at kernel
+		// start.
+		if err := validateCertMaterial(spec); err != nil {
+			return err
+		}
 	}
 	if spec.TLS == 2 {
 		if err := validateRealityRequirements(spec, kernelType); err != nil {
@@ -1748,28 +1877,111 @@ func validateTLSRequirements(spec *model.NodeSpec, tls kernel.TLSCert, kernelTyp
 	return nil
 }
 
-func hasUsableTLSConfig(spec *model.NodeSpec, tls kernel.TLSCert) bool {
-	if tls.HasCert() {
-		return true
-	}
+// validateCertMaterial verifies that the certificate material named
+// by spec.CertConfig is actually usable (F-N-28-12), as opposed to
+// merely non-empty:
+//   - file:    both files exist and contain parseable PEM cert/key
+//   - content: both PEM blobs parse as a certificate and a private key
+//   - http:    a domain is present (HTTP-01 needs nothing else)
+//   - dns:     domain present and the provider's credentials
+//     construct successfully (see validateDNSCertProvider)
+//   - self:    nothing external is required
+func validateCertMaterial(spec *model.NodeSpec) error {
 	if spec == nil || spec.CertConfig == nil {
-		return false
+		return fmt.Errorf("protocol %q requires TLS certificate files", spec.Protocol)
 	}
-	mode := strings.ToLower(strings.TrimSpace(spec.CertConfig.CertMode))
+	cc := spec.CertConfig
+	mode := strings.ToLower(strings.TrimSpace(cc.CertMode))
 	switch mode {
 	case "self":
-		return true
+		return nil
 	case "content":
-		return strings.TrimSpace(spec.CertConfig.CertContent) != "" && strings.TrimSpace(spec.CertConfig.KeyContent) != ""
+		if err := parseCertPEM([]byte(cc.CertContent)); err != nil {
+			return fmt.Errorf("cert_config.cert_content is not a usable PEM certificate: %w", err)
+		}
+		if err := parseKeyPEM([]byte(cc.KeyContent)); err != nil {
+			return fmt.Errorf("cert_config.key_content is not a usable PEM private key: %w", err)
+		}
+		return nil
 	case "file":
-		return strings.TrimSpace(spec.CertConfig.CertFile) != "" && strings.TrimSpace(spec.CertConfig.KeyFile) != ""
+		certPEM, err := os.ReadFile(cc.CertFile)
+		if err != nil {
+			return fmt.Errorf("cert_config.cert_file is not readable: %w", err)
+		}
+		if err := parseCertPEM(certPEM); err != nil {
+			return fmt.Errorf("cert_config.cert_file is not a usable PEM certificate: %w", err)
+		}
+		keyPEM, err := os.ReadFile(cc.KeyFile)
+		if err != nil {
+			return fmt.Errorf("cert_config.key_file is not readable: %w", err)
+		}
+		if err := parseKeyPEM(keyPEM); err != nil {
+			return fmt.Errorf("cert_config.key_file is not a usable PEM private key: %w", err)
+		}
+		return nil
 	case "http":
-		return strings.TrimSpace(spec.CertConfig.Domain) != ""
+		if strings.TrimSpace(cc.Domain) == "" {
+			return fmt.Errorf("http cert mode requires cert_config.domain")
+		}
+		return nil
 	case "dns":
-		return strings.TrimSpace(spec.CertConfig.Domain) != "" && strings.TrimSpace(spec.CertConfig.DNSProvider) != ""
+		if strings.TrimSpace(cc.Domain) == "" {
+			return fmt.Errorf("dns cert mode requires cert_config.domain")
+		}
+		return validateDNSCertProvider(cc)
 	default:
-		return false
+		return fmt.Errorf("protocol %q requires TLS certificate files", spec.Protocol)
 	}
+}
+
+// parseCertPEM requires data to hold a PEM CERTIFICATE block that
+// x509 can parse.
+func parseCertPEM(data []byte) error {
+	block, _ := pem.Decode(data)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return fmt.Errorf("no PEM CERTIFICATE block")
+	}
+	if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+		return err
+	}
+	return nil
+}
+
+// parseKeyPEM requires data to hold a PEM private-key block in any
+// of the encodings the kernels accept (PKCS#8, PKCS#1, SEC1 EC).
+func parseKeyPEM(data []byte) error {
+	block, _ := pem.Decode(data)
+	if block == nil {
+		return fmt.Errorf("no PEM block")
+	}
+	if _, err := x509.ParsePKCS8PrivateKey(block.Bytes); err == nil {
+		return nil
+	}
+	if _, err := x509.ParsePKCS1PrivateKey(block.Bytes); err == nil {
+		return nil
+	}
+	if _, err := x509.ParseECPrivateKey(block.Bytes); err == nil {
+		return nil
+	}
+	return fmt.Errorf("PEM block %q is not a parseable private key", block.Type)
+}
+
+// validateDNSCertProvider checks the DNS-01 provider exists and
+// that the supplied credentials are sufficient to construct it
+// (F-N-28-12: builders reject missing credential env vars).
+func validateDNSCertProvider(cc *config.CertConfig) error {
+	provider := strings.TrimSpace(cc.DNSProvider)
+	if provider == "" {
+		return fmt.Errorf("dns cert mode requires cert_config.dns_provider")
+	}
+	p, ok := dnsproviders.Get(provider)
+	if !ok {
+		return fmt.Errorf("unsupported cert_config.dns_provider %q (supported: %s)", provider, strings.Join(dnsproviders.CanonicalNames(), ", "))
+	}
+	if _, err := p.Build(cc.DNSEnv); err != nil {
+		return fmt.Errorf("cert_config.dns_provider %q credentials are not usable: %w", provider, err)
+	}
+	return nil
 }
 
 func validateRuntimeCertConfig(spec *model.NodeSpec) error {
@@ -1780,14 +1992,7 @@ func validateRuntimeCertConfig(spec *model.NodeSpec) error {
 	if mode != "dns" {
 		return nil
 	}
-	provider := strings.TrimSpace(spec.CertConfig.DNSProvider)
-	if provider == "" {
-		return fmt.Errorf("dns cert mode requires cert_config.dns_provider")
-	}
-	if _, ok := dnsproviders.Get(provider); !ok {
-		return fmt.Errorf("unsupported cert_config.dns_provider %q (supported: %s)", provider, strings.Join(dnsproviders.CanonicalNames(), ", "))
-	}
-	return nil
+	return validateDNSCertProvider(spec.CertConfig)
 }
 
 func validateRealityRequirements(spec *model.NodeSpec, _ string) error {
@@ -1803,7 +2008,28 @@ func validateRealityRequirements(spec *model.NodeSpec, _ string) error {
 	if serverName == "" && dest == "" {
 		return fmt.Errorf("reality tls requires tls_settings.server_name or tls_settings.dest")
 	}
+	// F-N-28-12: a Reality private key is a 32-byte X25519 key in
+	// base64 (raw or padded, URL or standard alphabet). A non-empty
+	// string of the wrong shape passes every downstream check until
+	// the kernel fails to start, so reject it here.
+	if !isRealityPrivateKey(privateKey) {
+		return fmt.Errorf("reality tls tls_settings.private_key is not a base64-encoded 32-byte key")
+	}
 	return nil
+}
+
+// isRealityPrivateKey reports whether s decodes under any standard
+// base64 variant to exactly 32 bytes.
+func isRealityPrivateKey(s string) bool {
+	for _, enc := range []*base64.Encoding{
+		base64.RawURLEncoding, base64.URLEncoding,
+		base64.RawStdEncoding, base64.StdEncoding,
+	} {
+		if raw, err := enc.DecodeString(s); err == nil && len(raw) == 32 {
+			return true
+		}
+	}
+	return false
 }
 
 func cfgKernelType(cfg *config.Config) string {

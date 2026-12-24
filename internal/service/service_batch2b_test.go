@@ -14,19 +14,51 @@ import (
 	"github.com/ziruiya/xboard-node/internal/tracker"
 )
 
+// batch2bReports is a recording controlplane Source+Sink fixture.
+//
+// F-N-28-19: it previously embedded NIL controlplane.Source and
+// controlplane.Sink interfaces and overrode only the methods this
+// batch happened to use, so any new call to the remaining interface
+// methods would nil-dereference panic — the fixture's usable
+// surface was maintained by the current shape of the code under
+// test. Every method is now implemented explicitly; ones a test
+// does not drive fail loudly with an error instead of panicking.
 type batch2bReports struct {
-	controlplane.Source
-	controlplane.Sink
 	report  func(controlplane.ReportPayload) error
 	devices []map[int][]string
 }
 
-func (*batch2bReports) SupportsReporting() bool                           { return true }
-func (*batch2bReports) Metrics() controlplane.APIMetrics                  { return controlplane.APIMetrics{} }
-func (r *batch2bReports) Report(payload controlplane.ReportPayload) error { return r.report(payload) }
+var errBatch2bNotImplemented = errors.New("batch2bReports: method not implemented by recording fixture")
+
+func (*batch2bReports) SupportsReporting() bool     { return true }
+func (*batch2bReports) SupportsDeviceReports() bool { return true }
+func (*batch2bReports) Metrics() controlplane.APIMetrics {
+	return controlplane.APIMetrics{}
+}
+func (r *batch2bReports) Report(payload controlplane.ReportPayload) error {
+	if r.report == nil {
+		return errBatch2bNotImplemented
+	}
+	return r.report(payload)
+}
 func (r *batch2bReports) ReportDevices(_ controlplane.PushClient, devices map[int][]string) {
 	r.devices = append(r.devices, devices)
 }
+
+func (*batch2bReports) Initial(context.Context, func() map[string]interface{}, chan<- controlplane.Event, chan<- controlplane.StatusChange) (controlplane.Bootstrap, error) {
+	return controlplane.Bootstrap{}, errBatch2bNotImplemented
+}
+
+func (*batch2bReports) Poll(context.Context) (controlplane.Snapshot, error) {
+	return controlplane.Snapshot{}, errBatch2bNotImplemented
+}
+
+func (*batch2bReports) Discover(context.Context, func() map[string]interface{}, chan<- controlplane.Event, chan<- controlplane.StatusChange) (controlplane.PushClient, error) {
+	return nil, errBatch2bNotImplemented
+}
+
+func (*batch2bReports) SupportsPolling() bool   { return false }
+func (*batch2bReports) SupportsDiscovery() bool { return false }
 
 type batch2bPush struct{ controlplane.PushClient }
 
@@ -49,11 +81,15 @@ func batch2bService(reports *batch2bReports) *Service {
 	return s
 }
 
+// waitBatch2B waits on a channel the code under test closes when
+// it reaches the awaited step. F-N-28-20: the bound only trips on a
+// genuine deadlock — the previous 5-second wall clock made load a
+// failure oracle.
 func waitBatch2B(t *testing.T, done <-chan struct{}) {
 	t.Helper()
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("timed out waiting for report")
 	}
 }
@@ -64,36 +100,43 @@ func TestBatch2BAsyncDeviceSnapshotIsIndependent(t *testing.T) {
 	reports := &batch2bReports{}
 	s := batch2bService(reports)
 	started, release := make(chan struct{}), make(chan struct{})
-	failures := make(chan []byte, 1)
+	// F-N-28-20: the previous version manufactured its race window
+	// by alternating kernel state 200 times and re-marshalling the
+	// in-flight payload 200 times, so coverage strength drifted
+	// with scheduler load (false green when the race was never
+	// scheduled, false red on timeout). The window is now
+	// deterministic: the report goroutine is provably blocked
+	// inside Report (started is closed, release is not) while the
+	// main goroutine replaces the live snapshot twice; the payload
+	// captured before the block is then compared once, after
+	// completion. If the payload aliased live tracker state, it
+	// would now read as the second snapshot.
+	var captured map[int][]string
 	reports.report = func(p controlplane.ReportPayload) error {
+		captured = p.Alive
 		close(started)
 		<-release
-		for i := 0; i < 200; i++ {
-			encoded, err := json.Marshal(p.Alive)
-			if err != nil || string(encoded) != `{"1":["192.0.2.1"]}` {
-				failures <- encoded
-				break
-			}
-		}
 		return nil
 	}
 	k := &liveDeviceKernel{fakeKernel: s.kernel.(*fakeKernel), alive: map[int]map[string]bool{1: {"192.0.2.1": true}}}
 	s.kernel = k
 	s.pushReportAsync(context.Background())
 	waitBatch2B(t, started)
+	// Alternate snapshots so every legacy flush would rewrite the buffer.
+	k.alive = map[int]map[string]bool{2: {"192.0.2.2": true}}
+	s.sendDeviceBatch(context.Background())
+	k.alive = map[int]map[string]bool{1: {"192.0.2.1": true}}
+	s.sendDeviceBatch(context.Background())
 	close(release)
-	for i := 0; i < 200; i++ {
-		// Alternate snapshots so every legacy flush would rewrite the buffer.
-		k.alive = map[int]map[string]bool{2: {"192.0.2.2": true}}
-		s.sendDeviceBatch(context.Background())
-		k.alive = map[int]map[string]bool{1: {"192.0.2.1": true}}
-		s.sendDeviceBatch(context.Background())
-	}
 	waitBatch2B(t, s.pushDone)
-	select {
-	case got := <-failures:
-		t.Fatalf("background REST payload changed: %s", got)
-	default:
+	if encoded, err := json.Marshal(captured); err != nil || string(encoded) != `{"1":["192.0.2.1"]}` {
+		t.Fatalf("background REST payload changed: %s (err=%v)", encoded, err)
+	}
+	// F-N-28-21: assert the length before indexing, so a shortfall
+	// fails as a readable assertion instead of an index panic that
+	// masks the real cause.
+	if len(reports.devices) < 2 {
+		t.Fatalf("WS device reports = %v, want at least 2 snapshots", reports.devices)
 	}
 	if !reflect.DeepEqual(reports.devices[0], second) || !reflect.DeepEqual(reports.devices[1], first) {
 		t.Fatalf("WS snapshots changed: %v", reports.devices[:2])

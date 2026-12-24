@@ -239,7 +239,7 @@ func TestValidateNodeRuntimeAllowsSingboxRealityWithRequiredFields(t *testing.T)
 		Protocol: "vless",
 		TLS:      2,
 		TLSSettings: map[string]any{
-			"private_key": "test-key",
+			"private_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
 			"server_name": "example.com",
 		},
 	}, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")})
