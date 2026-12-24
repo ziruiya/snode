@@ -199,6 +199,11 @@ remove_cli_link
 rm -f "$CLI_LINK_PATH"; ln -s "$CLI_PATH" "$CLI_LINK_PATH"
 remove_cli_link
 [ ! -e "$CLI_LINK_PATH" ] && [ ! -L "$CLI_LINK_PATH" ] && ok "remove_cli_link removes installer-owned symlink" || bad "remove_cli_link removes installer-owned symlink"
+rm -f "$CLI_LINK_PATH"
+install_cli_link
+[ -L "$CLI_LINK_PATH" ] && [ "$(readlink "$CLI_LINK_PATH")" = "$CLI_PATH" ] && ok "install_cli_link creates symlink when link path is absent" || bad "install_cli_link creates symlink when link path is absent"
+install_cli_link
+[ -L "$CLI_LINK_PATH" ] && [ "$(readlink "$CLI_LINK_PATH")" = "$CLI_PATH" ] && ok "install_cli_link is idempotent on its own symlink" || bad "install_cli_link is idempotent on its own symlink"
 
 # 14. perform_uninstall (non-purge) in a sandbox: config is preserved,
 #     install meta is removed, and a foreign sctl link survives.

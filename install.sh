@@ -1099,7 +1099,7 @@ install_cli_link() {
         log_warn "${CLI_LINK_PATH} exists and is not a symlink; leaving it untouched (use ${CLI_PATH} directly)"
         return 0
     fi
-    install_cli_link
+    ln -sf "$CLI_PATH" "$CLI_LINK_PATH" 2>/dev/null || true
 }
 
 remove_cli_link() {
