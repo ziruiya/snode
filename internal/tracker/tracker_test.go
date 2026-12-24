@@ -66,7 +66,13 @@ func TestProcess_UserDisappears(t *testing.T) {
 	// Tick 2: user gone
 	tr.Process(map[int][2]int64{}, nil, 0)
 
-	// Tick 3: user reappears — should count full bytes (treated as new)
+	// Tick 3: user reappears — should count full bytes (treated as new).
+	// Semantics (F-N-29-25): reappearance after an absent cycle is a
+	// NEW baseline — the user's counters restarted with the user — so
+	// the full cumulative value is genuinely new traffic. This differs
+	// from a partial rollback of a continuously present user (one
+	// counter regressing while the other advances), which must NOT be
+	// counted in full; see TestProcess_PartialRollbackNotDoubleCounted.
 	tr.Process(map[int][2]int64{1: {50, 30}}, nil, 1)
 
 	flushed := tr.FlushTraffic()

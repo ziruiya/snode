@@ -115,7 +115,17 @@ func TestApplyPullResultSyncsMailboxBaseline(t *testing.T) {
 	})
 	mb.MarkReady()
 	state := mb.DrainIfReady()
-	if s.lastUsers == nil || len(s.lastUsers) != 0 || state.HasUsers || !state.NeedsReconcile {
-		t.Fatalf("clear or reconcile lost: users=%v mailbox=%+v", s.lastUsers, state)
+	// One assertion per condition, each with its own message, so a
+	// failure names the exact property that was lost. Note the empty
+	// user set is judged by length, not nil-ness: nil vs empty slice is
+	// a representation detail, not a behavioural one.
+	if len(s.lastUsers) != 0 {
+		t.Fatalf("lastUsers = %v, want empty after REST cleared all users", s.lastUsers)
+	}
+	if state.HasUsers {
+		t.Fatalf("mailbox still reports users after REST clear: %+v", state)
+	}
+	if !state.NeedsReconcile {
+		t.Fatalf("mailbox lost the reconcile flag after REST clear: %+v", state)
 	}
 }

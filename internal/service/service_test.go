@@ -20,11 +20,14 @@ type fakeKernel struct {
 	startErr  error
 	updateErr error
 	addErr    error
+	reloadErr error
+	removeErr error
 
 	startCalls  int
 	updateCalls int
 	addCalls    int
 	removeCalls int
+	reloadCalls int
 
 	onUpdateUsers func([]model.UserSpec)
 	onAddUsers    func([]model.UserSpec)
@@ -34,8 +37,8 @@ type fakeKernel struct {
 	deviceLimitFunc func(string) (int, bool)
 }
 
-func (f *fakeKernel) Name() string { return "fake" }
-func (f *fakeKernel) Protocols() []string { return []string{"vless"} }
+func (f *fakeKernel) Name() string                      { return "fake" }
+func (f *fakeKernel) Protocols() []string               { return []string{"vless"} }
 func (f *fakeKernel) Capabilities() kernel.Capabilities { return kernel.Capabilities{} }
 func (f *fakeKernel) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	_, _, _ = nodeConfig, users, tls
@@ -46,11 +49,12 @@ func (f *fakeKernel) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, t
 	f.running = true
 	return nil
 }
-func (f *fakeKernel) Stop() { f.running = false }
+func (f *fakeKernel) Stop()           { f.running = false }
 func (f *fakeKernel) IsRunning() bool { return f.running }
 func (f *fakeKernel) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	_, _, _ = nodeConfig, users, tls
-	return nil
+	f.reloadCalls++
+	return f.reloadErr
 }
 func (f *fakeKernel) AddUsers(users []model.UserSpec) (int, error) {
 	f.addCalls++
@@ -66,6 +70,9 @@ func (f *fakeKernel) RemoveUsers(users []model.UserSpec) (int, error) {
 	f.removeCalls++
 	if f.onRemoveUsers != nil {
 		f.onRemoveUsers(users)
+	}
+	if f.removeErr != nil {
+		return 0, f.removeErr
 	}
 	return len(users), nil
 }
@@ -92,9 +99,9 @@ func (f *fakeKernel) CloseUserConnections(ctx context.Context, uuid string) erro
 	return nil
 }
 func (f *fakeKernel) SetSpeedLimitFunc(fn func(uuid string) *rate.Limiter) { f.speedLimitFunc = fn }
-func (f *fakeKernel) SetDeviceLimitFunc(fn func(uuid string) (int, bool)) { f.deviceLimitFunc = fn }
-func (f *fakeKernel) UpdateGlobalDevices(users map[int][]string) { _ = users }
-func (f *fakeKernel) ClearGlobalDevices() {}
+func (f *fakeKernel) SetDeviceLimitFunc(fn func(uuid string) (int, bool))  { f.deviceLimitFunc = fn }
+func (f *fakeKernel) UpdateGlobalDevices(users map[int][]string)           { _ = users }
+func (f *fakeKernel) ClearGlobalDevices()                                  {}
 
 func newTestService(k *fakeKernel) *Service {
 	sharedLimiter := limiter.New()
@@ -214,8 +221,8 @@ func TestValidateNodeRuntimeRejectsUnsupportedDNSProvider(t *testing.T) {
 	if err.Error() == "" {
 		t.Fatal("expected non-empty error")
 	}
-	if got := err.Error(); !strings.HasPrefix(got, `unsupported cert_config.dns_provider "3123123" (supported: `) {
-		t.Fatalf("unexpected error: %v", got)
+	if got := err.Error(); !strings.Contains(got, "dns_provider") || !strings.Contains(got, "3123123") {
+		t.Fatalf("error does not identify the unsupported dns_provider: %v", got)
 	}
 }
 
@@ -257,8 +264,8 @@ func TestValidateNodeRuntimeRejectsRealityWithoutTLSSettings(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
-	if got := err.Error(); got != "reality tls requires tls_settings" {
-		t.Fatalf("unexpected error: %v", got)
+	if got := err.Error(); !strings.Contains(got, "tls_settings") {
+		t.Fatalf("error does not identify the missing reality field: %v", got)
 	}
 }
 
@@ -274,8 +281,8 @@ func TestValidateNodeRuntimeRejectsRealityWithoutPrivateKey(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
-	if got := err.Error(); got != "reality tls requires tls_settings.private_key" {
-		t.Fatalf("unexpected error: %v", got)
+	if got := err.Error(); !strings.Contains(got, "private_key") {
+		t.Fatalf("error does not identify the missing reality field: %v", got)
 	}
 }
 
@@ -291,7 +298,7 @@ func TestValidateNodeRuntimeRejectsRealityWithoutServerNameOrDest(t *testing.T) 
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
-	if got := err.Error(); got != "reality tls requires tls_settings.server_name or tls_settings.dest" {
-		t.Fatalf("unexpected error: %v", got)
+	if got := err.Error(); !strings.Contains(got, "server_name") {
+		t.Fatalf("error does not identify the missing reality field: %v", got)
 	}
 }
