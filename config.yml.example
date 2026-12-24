@@ -1,3 +1,7 @@
+# SECURITY (F-NO-01-14): this file contains panel tokens in plaintext.
+# Once you put a real token in your copy, treat it as a credential:
+# keep it at mode 0600 (chmod 600 config.yml), owned by the service
+# user, and never commit it, paste it into tickets, or send it around.
 # Node Configuration
 # Top-level settings are inherited by all instances. Instance overrides take precedence.
 
@@ -19,9 +23,9 @@
 #       node_id: 1
 #   - panel:
 #       url: "https://panel.example.com"
-#     machine:
-#       machine_id: 2
-#       token: "machine-token-2"
+#     machine:            # machine mode: panel carries only the URL;
+#       machine_id: 2     # the token lives in this machine block, so
+#       token: "machine-token-2"   # panel.token / panel.node_id are omitted on purpose
 #     log:
 #       level: "debug"   # override for this instance only
 

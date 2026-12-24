@@ -24,7 +24,7 @@ build-all: build-linux build-linux-arm64
 
 # Run tests
 test:
-	go test -v -race -count=1 ./internal/...
+	go test -v -race -count=1 ./...
 
 # Clean build artifacts
 clean:
@@ -36,6 +36,8 @@ docker:
 
 # Install to system (single node, legacy compat)
 install: build
+	@if [ -f /usr/local/bin/snode ]; then sudo cp -a /usr/local/bin/snode /usr/local/bin/snode.prev; echo "Previous snode backed up to /usr/local/bin/snode.prev"; fi
+	@if [ -f /usr/local/bin/sctl ]; then sudo cp -a /usr/local/bin/sctl /usr/local/bin/sctl.prev; echo "Previous sctl backed up to /usr/local/bin/sctl.prev"; fi
 	sudo cp snode /usr/local/bin/
 	sudo cp sctl /usr/local/bin/
 	sudo mkdir -p /etc/snode

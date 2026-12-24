@@ -1,0 +1,21 @@
+# F-NO-01-04: keep secrets and VCS data out of the Docker build context.
+# Without this file, `COPY . .` copies .git and any stray credential
+# files into the builder stage, where they persist in build cache and
+# image history metadata.
+.git
+.git/**
+*.env
+credentials.env
+config.yml
+config.json
+singbox.json
+*.pem
+*.key
+snode
+sctl
+snode-linux-*
+sctl-linux-*
+vendor/
+.idea/
+.vscode/
+.DS_Store

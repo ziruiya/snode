@@ -8,6 +8,8 @@ WORKDIR /build
 COPY go.mod go.sum ./
 RUN go mod download
 
+# Build context is narrowed by .dockerignore (.git, credentials,
+# local configs and env files never enter the builder stage) - F-NO-01-04.
 COPY . .
 
 RUN CGO_ENABLED=0 go build -ldflags "-s -w \
@@ -23,7 +25,7 @@ RUN apk add --no-cache ca-certificates tzdata
 
 COPY --from=builder /build/snode /usr/local/bin/snode
 
-RUN mkdir -p /etc/snode
+RUN mkdir -p /etc/snode && chmod 700 /etc/snode
 
 WORKDIR /etc/snode
 

@@ -18,6 +18,7 @@ BINARY_PATH="/usr/local/bin/snode"
 SERVICE_NAME="snode.service"
 SERVICE_PATH="/etc/systemd/system/${SERVICE_NAME}"
 CLI_PATH="/usr/local/bin/sctl"
+CLI_LINK_PATH="${CLI_LINK_PATH:-/usr/bin/sctl}"
 INSTALLER_COPY_PATH="${INSTALL_ROOT}/install.sh"
 CLI_BINARY_SOURCE=""
 ALLOW_INSECURE_DOWNLOAD="${SNODE_ALLOW_INSECURE_DOWNLOAD:-0}"
@@ -378,9 +379,34 @@ usage() {
 HELP
 }
 
+require_arg_value() {
+    # F-NO-01-17: a valued option must be followed by a real value.
+    # Missing value (end of args, or the next token is another known
+    # option) is a named error, not an unbound-variable crash under
+    # set -u and not a silently swallowed option name.
+    local opt="$1"; shift
+    if [ $# -lt 1 ] || [ -z "$1" ]; then
+        log_error "Option ${opt} requires a value"
+        usage
+        exit 1
+    fi
+    case "$1" in
+        --mode|--panel|--api|--token|--node-id|--node-type|--machine-id|--kernel|--version|--binary|--sctl-binary|--xbctl-binary|--health-port|--gomemlimit|--gogc|--force-reconfigure|--purge|--yes|--help|-a|-t|-n|-T|-k|-y|-h)
+            log_error "Option ${opt} requires a value (got option-like token: $1)"
+            usage
+            exit 1
+            ;;
+    esac
+}
+
 parse_args() {
     local positional=()
     while [ $# -gt 0 ]; do
+        case "$1" in
+            --mode|--panel|-a|--api|--token|-t|--node-id|-n|--node-type|-T|--machine-id|--kernel|-k|--version|--binary|--sctl-binary|--xbctl-binary|--health-port|--gomemlimit|--gogc)
+                require_arg_value "$1" ${2+"$2"}
+                ;;
+        esac
         case "$1" in
             install|upgrade|uninstall|status|help)
                 ACTION="$1"
@@ -520,11 +546,16 @@ detect_arch() {
 }
 
 detect_os() {
+    # F-NO-01-19: never source /etc/os-release (that executes it as shell
+    # code with root privileges and pollutes this script's namespace).
+    # Parse only the ID= assignment as data.
+    OS="unknown"
     if [ -f /etc/os-release ]; then
-        . /etc/os-release
-        OS="$ID"
-    else
-        OS="unknown"
+        local parsed_id
+        parsed_id=$(grep -m1 '^ID=' /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"\'' ')
+        if [ -n "$parsed_id" ]; then
+            OS="$parsed_id"
+        fi
     fi
 }
 
@@ -561,13 +592,13 @@ install_dependencies() {
     case "$OS" in
         ubuntu|debian)
             DEBIAN_FRONTEND=noninteractive run_with_retry 10 3 apt-get update -qq
-            DEBIAN_FRONTEND=noninteractive run_with_retry 10 3 apt-get install -y -qq curl wget ca-certificates >/dev/null 2>&1
+            DEBIAN_FRONTEND=noninteractive run_with_retry 10 3 apt-get install -y -qq curl ca-certificates >/dev/null 2>&1
             ;;
         centos|rhel|rocky|almalinux|fedora)
             if command -v dnf >/dev/null 2>&1; then
-                run_with_retry 5 3 dnf install -y -q curl wget ca-certificates >/dev/null 2>&1
+                run_with_retry 5 3 dnf install -y -q curl ca-certificates >/dev/null 2>&1
             else
-                run_with_retry 5 3 yum install -y -q curl wget ca-certificates >/dev/null 2>&1
+                run_with_retry 5 3 yum install -y -q curl ca-certificates >/dev/null 2>&1
             fi
             ;;
         *)
@@ -597,6 +628,24 @@ validate_install_request() {
     fi
     if [ -z "$TOKEN" ]; then
         log_error "Token is required"
+        exit 1
+    fi
+    # F-NO-01-26: runtime knobs must be validated at the input point.
+    # Previously a non-numeric --gogc was silently dropped by the
+    # 2>/dev/null comparison in render_config, and --gomemlimit was
+    # passed through completely unchecked.
+    if [ -n "$RUNTIME_GOGC" ] && ! [[ "$RUNTIME_GOGC" =~ ^[0-9]+$ ]]; then
+        log_error "gogc must be a non-negative integer, got: ${RUNTIME_GOGC}"
+        exit 1
+    fi
+    if [ -n "$RUNTIME_GOMEMLIMIT" ] && ! [[ "$RUNTIME_GOMEMLIMIT" =~ ^[0-9]+(\.[0-9]+)?(B|KiB|MiB|GiB|TiB|KB|MB|GB|TB)?$ ]]; then
+        log_error "gomemlimit must look like 256MiB / 1GiB / 1073741824, got: ${RUNTIME_GOMEMLIMIT}"
+        exit 1
+    fi
+    # F-NO-01-36: panel URL must be an http(s) URL with a host, checked
+    # here at the input point instead of failing obscurely at connect time.
+    if ! [[ "$PANEL_URL" =~ ^https?://[^[:space:]/]+ ]]; then
+        log_error "Panel URL must be an http:// or https:// URL with a host, got: ${PANEL_URL}"
         exit 1
     fi
     if ! [[ "$HEALTH_PORT" =~ ^[0-9]+$ ]]; then
@@ -657,8 +706,16 @@ require_reconfigure_confirmation() {
     if [ "$MODE" = "machine" ]; then
         requested_id="$MACHINE_ID"
     fi
+    # F-NO-01-21: a token-only change is also an identity change and
+    # must pass the same --force-reconfigure guard. Compare values only
+    # (never log them). Skipped when either side has no plaintext token
+    # to compare (e.g. token_env indirection in the existing config).
+    local existing_token=""
+    existing_token=$(grep -m1 'token:' "$CONFIG_FILE" 2>/dev/null | sed 's/.*token:[[:space:]]*//; s/[" ]//g')
     if [ -n "$existing_panel" ] && [ "$existing_panel" != "$PANEL_URL" ]; then
         changed="panel URL (${existing_panel} -> ${PANEL_URL})"
+    elif [ -n "$existing_token" ] && [ -n "$TOKEN" ] && [ "$existing_token" != "$TOKEN" ]; then
+        changed="token (rotated)"
     elif [ "$existing_mode" != "$MODE" ]; then
         changed="mode (${existing_mode} -> ${MODE})"
     elif [ -n "$existing_id" ] && [ -n "$requested_id" ] && [ "$existing_id" != "$requested_id" ]; then
@@ -1034,6 +1091,25 @@ stop_existing_service() {
     fi
 }
 
+install_cli_link() {
+    # F-NO-01-35: /usr/bin/sctl may belong to the admin or another tool.
+    # Only replace it when it is absent, already a symlink, or already
+    # points at our CLI; never silently overwrite a foreign regular file.
+    if [ -e "$CLI_LINK_PATH" ] && [ ! -L "$CLI_LINK_PATH" ]; then
+        log_warn "${CLI_LINK_PATH} exists and is not a symlink; leaving it untouched (use ${CLI_PATH} directly)"
+        return 0
+    fi
+    install_cli_link
+}
+
+remove_cli_link() {
+    # F-NO-01-35: on uninstall, remove /usr/bin/sctl only when it is a
+    # symlink pointing at our CLI (i.e. created by this installer).
+    if [ -L "$CLI_LINK_PATH" ] && [ "$(readlink "$CLI_LINK_PATH")" = "$CLI_PATH" ]; then
+        rm -f "$CLI_LINK_PATH" 2>/dev/null || true
+    fi
+}
+
 install_staged_files() {
     stop_existing_service
     install -m 755 "$TMP_DIR/snode" "$BINARY_PATH"
@@ -1044,7 +1120,7 @@ install_staged_files() {
         install -m 755 "$0" "$INSTALLER_COPY_PATH"
     fi
     install -m 755 "$TMP_DIR/sctl" "$CLI_PATH"
-    ln -sf "$CLI_PATH" /usr/bin/sctl 2>/dev/null || true
+    install_cli_link
     install -m 644 "$TMP_DIR/${SERVICE_NAME}" "$SERVICE_PATH"
     systemctl daemon-reload
     systemctl enable "$SERVICE_NAME" > /dev/null 2>&1
@@ -1142,7 +1218,7 @@ perform_upgrade() {
     render_service
     install -m 755 "$TMP_DIR/snode" "$BINARY_PATH"
     install -m 755 "$TMP_DIR/sctl" "$CLI_PATH"
-    ln -sf "$CLI_PATH" /usr/bin/sctl 2>/dev/null || true
+    install_cli_link
     install -m 644 "$TMP_DIR/${SERVICE_NAME}" "$SERVICE_PATH"
     systemctl daemon-reload
     systemctl restart "$SERVICE_NAME"
@@ -1176,7 +1252,7 @@ perform_uninstall() {
     fi
     rm -f "$BINARY_PATH"
     rm -f "$CLI_PATH"
-    rm -f /usr/bin/sctl 2>/dev/null || true
+    remove_cli_link
     if [ "$PURGE" -eq 1 ]; then
         rm -rf "$INSTALL_ROOT"
         log_info "Removed ${INSTALL_ROOT}"
