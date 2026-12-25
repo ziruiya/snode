@@ -954,6 +954,12 @@ func buildShadowsocks(base M, nc *model.NodeSpec, users []model.UserSpec) M {
 			// material the panel also holds, so the panel can
 			// derive the same per-user passwords for client
 			// configs, while a UUID by itself no longer suffices.
+			// Dual-side deployment gate (F-N-16-25, wave7-t2c
+			// 4076f6c): the panel MUST derive client passwords
+			// with the identical formula (panel
+			// Server::generateServerPassword); this derivation
+			// must never be deployed without the panel side
+			// shipping the same formula in the same window.
 			for j := range rawBuf {
 				rawBuf[j] = 0
 			}

@@ -1,6 +1,7 @@
 package xray
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/pem"
 	"fmt"
@@ -386,7 +387,16 @@ func buildShadowsocks(base M, nc *model.NodeSpec, users []model.UserSpec) M {
 			for j := range rawBuf {
 				rawBuf[j] = 0
 			}
-			copy(rawBuf, u.UUID)
+			// SS2022 dual-side derivation (F-N-16-25, linked to
+			// F-N-13-30): userKey = base64(SHA-256(ServerKey + ":" +
+			// UUID) truncated to the method key size) — byte-identical
+			// to the sing-box derivation in this repo and to the
+			// formula the panel must ship in the same deployment
+			// window (see the wave7-t2c deployment gate). Never deploy
+			// this kernel with a panel still deriving by raw UUID
+			// truncation.
+			sum := sha256.Sum256([]byte(nc.ServerKey + ":" + u.UUID))
+			copy(rawBuf, sum[:])
 			clients = append(clients, M{
 				"password": base64.StdEncoding.EncodeToString(rawBuf),
 				"email":    userEmail(u.ID),
