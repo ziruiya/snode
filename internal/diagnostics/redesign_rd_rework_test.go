@@ -228,7 +228,7 @@ func TestRDRework_PERS_T8_ConcurrentLinearizationAndStaleRejection(t *testing.T)
 		t.Fatal(err)
 	}
 	marker := filepath.Join(dir, FirstInitMarkerName)
-	rd2Write(t, marker, "authorization")
+	rd2Write(t, marker, wave7ValidFirstInitMarker)
 	ch.AuthorizeFirstInitialization(marker)
 	cancel, done := rdRunChannel(t, ch)
 	rdWaitFor(t, "ACTIVE", func() bool { return ch.currentSubsystemState() == SubsystemActive })
@@ -283,11 +283,11 @@ func TestRDRework_PERS_T9_FirstInitThroughRunPath(t *testing.T) {
 			marker := filepath.Join(dir, FirstInitMarkerName)
 			var ch *Channel
 			if entry == "construction" {
-				rd2Write(t, marker, "deploy authorization")
+				rd2Write(t, marker, wave7ValidFirstInitMarker)
 				ch = rd2NewChannel(t, dir, 205)
 			} else {
 				ch = rd2NewChannel(t, dir, 205)
-				rd2Write(t, marker, "deploy authorization")
+				rd2Write(t, marker, wave7ValidFirstInitMarker)
 				ch.AuthorizeFirstInitialization(marker)
 			}
 			if got := ch.currentSubsystemState(); got != SubsystemActive {
@@ -299,7 +299,7 @@ func TestRDRework_PERS_T9_FirstInitThroughRunPath(t *testing.T) {
 			if _, err := os.Stat(marker); !os.IsNotExist(err) {
 				t.Fatalf("live marker still present or inaccessible: %v", err)
 			}
-			if raw, err := os.ReadFile(marker + ".consumed"); err != nil || string(raw) != "deploy authorization" {
+			if raw, err := os.ReadFile(marker + ".consumed"); err != nil || string(raw) != wave7ValidFirstInitMarker {
 				t.Fatalf("consumed authorization=%q, error=%v", raw, err)
 			}
 			rd2StopChannel(t, ch)
@@ -321,7 +321,7 @@ func TestRDRework_PERS_T9_FirstInitThroughRunPath(t *testing.T) {
 		_, before := agentForensicBudget.snapshot()
 		dir := t.TempDir()
 		marker := filepath.Join(dir, FirstInitMarkerName)
-		rd2Write(t, marker, "authorization")
+		rd2Write(t, marker, wave7ValidFirstInitMarker)
 		if err := os.Mkdir(marker+".consumed", 0700); err != nil {
 			t.Fatal(err)
 		}

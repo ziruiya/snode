@@ -11,7 +11,7 @@ import (
 func TestRD01_FirstInitRenameFailureCannotReauthorizeAfterRestart(t *testing.T) {
 	dir := t.TempDir()
 	marker := filepath.Join(dir, FirstInitMarkerName)
-	rd2Write(t, marker, "authorization")
+	rd2Write(t, marker, wave7ValidFirstInitMarker)
 
 	rename := func(old, new string) error {
 		if old == marker && new == marker+".consumed" {
@@ -29,7 +29,7 @@ func TestRD01_FirstInitRenameFailureCannotReauthorizeAfterRestart(t *testing.T) 
 		t.Fatalf("failed marker consumption state=%s, degraded=%v",
 			first.currentSubsystemState(), first.forensicPersistenceDegraded.Load())
 	}
-	if raw, err := os.ReadFile(marker); err != nil || string(raw) != "authorization" {
+	if raw, err := os.ReadFile(marker); err != nil || string(raw) != wave7ValidFirstInitMarker {
 		t.Fatalf("live marker after rename failure=%q, error=%v", raw, err)
 	}
 	if raw, err := os.ReadFile(marker + ".spending"); err != nil || len(raw) == 0 {
@@ -63,7 +63,7 @@ func TestRD4_PERS_E_ResidualMarkerCannotAuthorizeAfterRenameFailure(t *testing.T
 	conflict := marker + ".consumed"
 	const lineage = `{"value":17,"seq":8,"clean_shutdown":true,"counter_base_unverified":false}`
 	rd2Write(t, statePath, lineage)
-	rd2Write(t, marker, "authorization")
+	rd2Write(t, marker, wave7ValidFirstInitMarker)
 	if err := os.Mkdir(conflict, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +77,7 @@ func TestRD4_PERS_E_ResidualMarkerCannotAuthorizeAfterRenameFailure(t *testing.T
 	if raw, err := os.ReadFile(statePath); err != nil || string(raw) != lineage {
 		t.Fatalf("existing lineage changed: content=%q, error=%v", raw, err)
 	}
-	if raw, err := os.ReadFile(marker); err != nil || string(raw) != "authorization" {
+	if raw, err := os.ReadFile(marker); err != nil || string(raw) != wave7ValidFirstInitMarker {
 		t.Fatalf("live marker after rename failure: content=%q, error=%v", raw, err)
 	}
 	if raw, err := os.ReadFile(marker + ".spent"); err != nil || len(raw) == 0 {
@@ -116,7 +116,7 @@ func TestRD4_PERS_F_FirstInitializationMarkerGate(t *testing.T) {
 	t.Run("fresh live marker", func(t *testing.T) {
 		dir := t.TempDir()
 		marker := filepath.Join(dir, FirstInitMarkerName)
-		rd2Write(t, marker, "")
+		rd2Write(t, marker, wave7ValidFirstInitMarker)
 
 		ch := rd2NewChannel(t, dir, 239)
 		rd2CleanupChannel(t, ch)
@@ -129,14 +129,14 @@ func TestRD4_PERS_F_FirstInitializationMarkerGate(t *testing.T) {
 		rd3PathAbsent(t, marker)
 		rd3PathAbsent(t, marker+".spent")
 		rd3PathAbsent(t, marker+".spending")
-		if raw, err := os.ReadFile(marker + ".consumed"); err != nil || len(raw) != 0 {
-			t.Fatalf("consumed empty marker: content=%q, error=%v", raw, err)
+		if raw, err := os.ReadFile(marker + ".consumed"); err != nil || string(raw) != wave7ValidFirstInitMarker {
+			t.Fatalf("consumed marker content not preserved: content=%q, error=%v", raw, err)
 		}
 	})
 	t.Run("spent marker", func(t *testing.T) {
 		dir := t.TempDir()
 		marker := filepath.Join(dir, FirstInitMarkerName)
-		rd2Write(t, marker, "authorization")
+		rd2Write(t, marker, wave7ValidFirstInitMarker)
 		rd2Write(t, marker+".spent", "preexisting void record")
 
 		ch := rd2NewChannel(t, dir, 239)

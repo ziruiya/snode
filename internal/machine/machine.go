@@ -180,7 +180,11 @@ func (o *Orchestrator) RunWithGenerationReady(ctx context.Context, relayMgr *rel
 		// LOG-2 first-initialization authorization (RF-01): deployment
 		// signals a brand-new counter lineage by placing the marker file
 		// diag-forensic-first-init.authorized in the config directory
-		// before first start. ENOENT of the state file alone never
+		// before first start. The marker must carry contract-v1 content
+		// ("xboard-node-first-init/v1:<64 lowercase hex nonce>", see
+		// diagnostics.validFirstInitMarkerContent) — an empty or
+		// arbitrary-content file does not authorize (F-N-07-10).
+		// ENOENT of the state file alone never
 		// authorizes initialization; the marker is consumed only when
 		// no lineage state file exists.
 		statePath := filepath.Join(o.cfg.Kernel.ConfigDir, "diag-forensic-dropped-"+strconv.Itoa(o.cfg.Machine.MachineID))

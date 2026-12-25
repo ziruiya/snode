@@ -60,7 +60,7 @@ func rd2NewChannel(t *testing.T, dir string, machine int) *Channel {
 
 func rd2ActiveChannel(t *testing.T, dir string, machine int) *Channel {
 	t.Helper()
-	rd2Write(t, filepath.Join(dir, FirstInitMarkerName), "authorization")
+	rd2Write(t, filepath.Join(dir, FirstInitMarkerName), wave7ValidFirstInitMarker)
 	ch := rd2NewChannel(t, dir, machine)
 	if ch.currentSubsystemState() != SubsystemActive {
 		t.Fatalf("authorized channel state=%s", ch.currentSubsystemState())

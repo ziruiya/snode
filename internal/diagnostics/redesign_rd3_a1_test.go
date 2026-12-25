@@ -19,7 +19,7 @@ func rd3PathAbsent(t *testing.T, path string) {
 func rd3CheckConsumedMarker(t *testing.T, marker string) {
 	t.Helper()
 	rd3PathAbsent(t, marker)
-	if raw, err := os.ReadFile(marker + ".consumed"); err != nil || string(raw) != "authorization" {
+	if raw, err := os.ReadFile(marker + ".consumed"); err != nil || string(raw) != wave7ValidFirstInitMarker {
 		t.Fatalf("consumed marker content=%q, error=%v", raw, err)
 	}
 }
@@ -40,7 +40,7 @@ func rd3CheckUnauthorizedRestart(t *testing.T, dir string, machine int) {
 func TestRD3_PERS_A_ConsumedBeforeWriteFailure(t *testing.T) {
 	dir := t.TempDir()
 	marker := filepath.Join(dir, FirstInitMarkerName)
-	rd2Write(t, marker, "authorization")
+	rd2Write(t, marker, wave7ValidFirstInitMarker)
 	type markerObservation struct {
 		liveErr     error
 		consumedErr error
@@ -95,7 +95,7 @@ func TestRD3_PERS_B_ExistingLineageNeutralizesLiveMarker(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			rd2Write(t, marker, "authorization")
+			rd2Write(t, marker, wave7ValidFirstInitMarker)
 			if kind == "rename conflict" {
 				if err := os.Mkdir(marker+".consumed", 0700); err != nil {
 					t.Fatal(err)
@@ -144,7 +144,7 @@ func TestRD3_PERS_C_NormalFirstInitialization(t *testing.T) {
 	}
 	rd3PathAbsent(t, ch.forensicState)
 	marker := filepath.Join(dir, FirstInitMarkerName)
-	rd2Write(t, marker, "authorization")
+	rd2Write(t, marker, wave7ValidFirstInitMarker)
 	ch.AuthorizeFirstInitialization(marker)
 	if got := ch.currentSubsystemState(); got != SubsystemActive {
 		t.Fatalf("authorized startup state=%s", got)
@@ -158,7 +158,7 @@ func TestRD3_PERS_C_NormalFirstInitialization(t *testing.T) {
 func TestRD3_PERS_D_RenameFailureDisablesFirstInitialization(t *testing.T) {
 	dir := t.TempDir()
 	marker := filepath.Join(dir, FirstInitMarkerName)
-	rd2Write(t, marker, "authorization")
+	rd2Write(t, marker, wave7ValidFirstInitMarker)
 	if err := os.Mkdir(marker+".consumed", 0700); err != nil {
 		t.Fatal(err)
 	}

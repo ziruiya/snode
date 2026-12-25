@@ -14,7 +14,7 @@ func rd5ResidualMarker(t *testing.T, dir string) (statePath, marker string) {
 	statePath = filepath.Join(dir, "diag-forensic-dropped-238")
 	marker = filepath.Join(dir, FirstInitMarkerName)
 	rd2Write(t, statePath, rd5Lineage)
-	rd2Write(t, marker, "authorization")
+	rd2Write(t, marker, wave7ValidFirstInitMarker)
 	for _, path := range []string{marker + ".consumed", marker + ".spent"} {
 		if err := os.Mkdir(path, 0700); err != nil {
 			t.Fatal(err)
@@ -85,7 +85,7 @@ func TestRD5_PERS_H_VoidTempOpenFailurePreservesLiveMarker(t *testing.T) {
 	if got := ch.currentSubsystemState(); got != SubsystemDegradedDisabled {
 		t.Fatalf("startup with all three paths blocked reached %s", got)
 	}
-	if raw, err := os.ReadFile(marker); err != nil || string(raw) != "authorization" {
+	if raw, err := os.ReadFile(marker); err != nil || string(raw) != wave7ValidFirstInitMarker {
 		t.Fatalf("live marker changed: content=%q, error=%v", raw, err)
 	}
 }
@@ -93,7 +93,7 @@ func TestRD5_PERS_H_VoidTempOpenFailurePreservesLiveMarker(t *testing.T) {
 func TestRD5_PERS_I_SpentMarkerDurability(t *testing.T) {
 	t.Run("I-1 existing regular file", func(t *testing.T) {
 		marker := filepath.Join(t.TempDir(), FirstInitMarkerName)
-		rd2Write(t, marker, "authorization")
+		rd2Write(t, marker, wave7ValidFirstInitMarker)
 		rd2Write(t, marker+".spent", "existing tombstone")
 		if err := writeFirstInitMarkerSpent(marker); err != nil {
 			t.Fatal(err)

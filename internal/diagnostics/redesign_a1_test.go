@@ -91,7 +91,7 @@ func TestPERS_T4DirtyMarkFailureDegradesLog2(t *testing.T) {
 	}
 	ch.forensicPersistFn = func() error { return errors.New("dirty") }
 	marker := filepath.Join(dir, FirstInitMarkerName)
-	rd2Write(t, marker, "authorization")
+	rd2Write(t, marker, wave7ValidFirstInitMarker)
 	ch.AuthorizeFirstInitialization(marker)
 	rd2CleanupChannel(t, ch)
 	if ch.currentSubsystemState() != SubsystemDegradedDisabled || !ch.forensicPersistenceDegraded.Load() {
@@ -359,7 +359,7 @@ func TestPERS_T9FirstInitializationAuthorization(t *testing.T) {
 	}
 	rd2CleanupChannel(t, ch)
 	marker := filepath.Join(dir, FirstInitMarkerName)
-	rd2Write(t, marker, "authorization")
+	rd2Write(t, marker, wave7ValidFirstInitMarker)
 	ch.AuthorizeFirstInitialization(marker)
 	if !ch.InitializeBrandNewLineage() {
 		t.Fatal("explicit authorization was not accepted")

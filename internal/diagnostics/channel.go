@@ -1340,6 +1340,40 @@ func firstInitMarkerArtifactAbsent(path string) bool {
 	return errors.Is(err, os.ErrNotExist)
 }
 
+// First-init marker content contract (F-N-07-10, wave7-t2c decided
+// contract v1). Producer: deployment tooling/operator, who places the
+// marker in the config directory before first start. Format: exactly
+// one line
+//
+//	xboard-node-first-init/v1:<nonce>
+//
+// where <nonce> is 64 lowercase hex characters (32 random bytes); a
+// single trailing newline is tolerated. The nonce is preserved in
+// the .consumed artifact so an authorization stays traceable to the
+// exact marker that granted it. Anything else — an empty file, the
+// literal VOID tombstone, arbitrary text such as "authorization", a
+// malformed or short nonce — does NOT authorize: mere existence of a
+// file at the marker path is never sufficient (the pre-contract
+// behaviour this batch replaces).
+const firstInitMarkerPrefix = "xboard-node-first-init/v1:"
+
+func validFirstInitMarkerContent(content []byte) bool {
+	s := strings.TrimSuffix(string(content), "\n")
+	if !strings.HasPrefix(s, firstInitMarkerPrefix) {
+		return false
+	}
+	nonce := s[len(firstInitMarkerPrefix):]
+	if len(nonce) != 64 {
+		return false
+	}
+	for _, c := range nonce {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 func firstInitMarkerAuthorizes(marker string) bool {
 	if !firstInitMarkerArtifactAbsent(marker+".spent") ||
 		!firstInitMarkerArtifactAbsent(marker+".spending") ||
@@ -1347,7 +1381,7 @@ func firstInitMarkerAuthorizes(marker string) bool {
 		return false
 	}
 	content, err := readBoundedStateFile(marker, maxMarkerBytes)
-	return err == nil && string(content) != firstInitMarkerVoid
+	return err == nil && validFirstInitMarkerContent(content)
 }
 
 func checkFirstInitMarkerConsumed(marker string) error {
