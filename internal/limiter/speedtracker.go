@@ -100,7 +100,7 @@ func (t *SpeedTracker) UpdateBuckets() {
 			// object, so pointer-capturing consumers (xray
 			// dispatcher) observe governance transitions —
 			// including unlimited → limited and back — on
-			// already-established connections (G1-R1 P0-01).
+			// already-established connections.
 			if h, ok := t.handles[user.ID]; ok {
 				applyHandleLimit(h, user.EffectiveSpeedBps())
 			}
@@ -172,7 +172,7 @@ func bucketBurst(bytesPerSec int64) int {
 // no limit applies. Creates limiter on-demand if not exists.
 // Thread-safe.
 //
-// G1-R1 P1-01: the spec read, bucket creation and map insertion happen
+// The spec read, bucket creation and map insertion happen
 // under ONE hold of t.mu. A concurrent UpdateBuckets either published
 // its spec before this call reads it (the bucket is then created at the
 // new rate) or runs after the insertion (and corrects the bucket via
@@ -232,7 +232,7 @@ func applyHandleLimit(h *rate.Limiter, bytesPerSec int64) {
 // captures the pointer a single time — the xray dispatcher wraps each
 // connection's writer with the limiter current at dispatch — still
 // observes every later governance transition (unlimited → limited →
-// plan → unlimited) on that same object (G1-R1 P0-01, xray leg).
+// plan → unlimited) on that same object.
 // Returns nil for unknown users.
 func (t *SpeedTracker) StableLimiter(user string) *rate.Limiter {
 	t.mu.Lock()

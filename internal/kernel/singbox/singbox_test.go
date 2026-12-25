@@ -183,7 +183,7 @@ func TestConnTrackerRateLimitHonorsContextCancellation(t *testing.T) {
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
 	// The lookup contract is a SHARED per-user bucket (as
 	// SpeedTracker.GetLimiter provides): connections resolve the
-	// limiter per operation (G1-R1 P0-01), so the double must return
+	// limiter per operation, so the double must return
 	// the same object on every call for pacing state to persist.
 	shared := rate.NewLimiter(rate.Limit(1), 1)
 	tracker.SetSpeedLimitFunc(func(uuid string) *rate.Limiter {

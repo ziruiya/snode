@@ -20,9 +20,8 @@ func (w *countingBufWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	return nil
 }
 
-// G1-R2 P0-01-R1 (xray leg, real consumer path): GPT's R1 residual
-// asked for evidence against the REAL patched dispatcher writer, not
-// just the manager's pointer.
+// Evidence against the REAL dispatcher writer (real consumer
+// path), not just the manager's pointer.
 //
 // F-N-17-25: applyBandwidthLimit itself lives in the xray-core fork
 // (app/dispatcher/default.go) and is unexported, so this test cannot

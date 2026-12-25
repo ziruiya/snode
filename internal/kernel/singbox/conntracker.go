@@ -166,7 +166,7 @@ func (t *ConnTracker) SetSpeedLimitFunc(fn func(uuid string) *rate.Limiter) {
 
 // limiterFor resolves the CURRENT limiter for a user at call time.
 //
-// G1-R1 P0-01: tracked connections resolve their limiter through this
+// Tracked connections resolve their limiter through this
 // method on EVERY rate-limit operation instead of capturing a
 // *rate.Limiter pointer at connection setup. A connection established
 // while the user was unlimited therefore starts honouring a governance
@@ -699,7 +699,7 @@ func (t *ConnTracker) removeConnRef(connID string) {
 // available, otherwise it waits — in burst-sized chunks — until the
 // bucket refills, honouring ctx cancellation.
 //
-// G1-R1 P0-04: the previous AllowN→ReserveN pattern never checked
+// The previous AllowN→ReserveN pattern never checked
 // Reservation.OK(). For a single request larger than the bucket burst
 // (routine once governance lowers the burst to 102,400 bytes),
 // ReserveN returns an invalid reservation whose Delay() is infinite,
@@ -708,7 +708,7 @@ func (t *ConnTracker) removeConnRef(connID string) {
 // valid; nothing is truncated, dropped or uncounted — the caller
 // simply blocks, exactly as the sub-burst path always did.
 //
-// G1-R2 P0-04-R1: governance is a DYNAMIC change of both limit and
+// Governance is a DYNAMIC change of both limit and
 // burst, so the burst is re-read for every chunk. If the burst
 // shrinks below the in-flight chunk size, WaitN fails immediately
 // with an over-burst error that is NOT a cancellation: the loop
@@ -760,7 +760,7 @@ func waitForTokens(ctx context.Context, lim *rate.Limiter, n int) error {
 // not enforcement, and letting the connection carry on unpaced
 // would silently void the limit. The failure is therefore logged
 // AND handed to onPacingFailure, which converges the owning
-// connection abnormally (closes it) — G1-R3 P0-04-R2. A typical
+// connection abnormally (closes it). A typical
 // trigger is WaitN refusing a wait that would exceed the context
 // deadline: it errors immediately while ctx.Err() is still nil, so
 // no amount of retrying inside waitForTokens can complete it.
@@ -794,7 +794,7 @@ type RateLimitedWriter struct {
 }
 
 // Write implements io.Writer with rate limiting. The full buffer
-// is written in burst-sized chunks (G1-R2 P0-04-R1): the previous
+// is written in burst-sized chunks: the previous
 // truncate-to-burst behaviour could return n < len(b) with a nil
 // error, violating the io.Writer contract.
 func (w *RateLimitedWriter) Write(b []byte) (int, error) {
@@ -920,7 +920,7 @@ func (c *trackedConn) HandshakeSuccess() error {
 }
 
 // currentLimiter resolves the limiter in force for this connection's
-// user right now (see ConnTracker.limiterFor, G1-R1 P0-01).
+// user right now (see ConnTracker.limiterFor).
 func (c *trackedConn) currentLimiter() *rate.Limiter {
 	if c.tracker == nil {
 		return nil
@@ -955,9 +955,9 @@ func (c *trackedConn) Read(b []byte) (int, error) {
 
 func (c *trackedConn) Write(b []byte) (int, error) {
 	// Apply rate limiting before write, resolved at call time. The
-	// full buffer is written in burst-sized chunks (G1-R2
-	// P0-04-R1): truncating to one burst and returning a short
-	// count with a nil error violated the io.Writer contract.
+	// full buffer is written in burst-sized chunks: truncating to
+	// one burst and returning a short count with a nil error
+	// violated the io.Writer contract.
 	lim := c.currentLimiter()
 	written := 0
 	for written < len(b) {
@@ -1015,14 +1015,14 @@ func (c *trackedConn) Close() error {
 
 // makeCountFunc builds a CountFunc for zero-copy byte counting via sing's
 // ReadCounter/WriteCounter unwrap interfaces. The limiter is resolved
-// per invocation (G1-R1 P0-01): a CountFunc built while the user was
+// per invocation: a CountFunc built while the user was
 // unlimited still throttles once governance activates mid-connection,
 // and stops throttling the moment it is released. Counting always
 // happens in full and first — pacing never drops or truncates bytes
-// (G1-R1 P0-04 chunked waiting lives in waitForTokens). A
-// non-cancellation pacing failure closes this connection (G1-R3
-// P0-04-R2): the CountFunc cannot return an error, so abnormal
-// convergence is the only way to stop unpaced transmission.
+// (chunked waiting lives in waitForTokens). A non-cancellation
+// pacing failure closes this connection: the CountFunc cannot
+// return an error, so abnormal convergence is the only way to stop
+// unpaced transmission.
 func (c *trackedConn) makeCountFunc(counter *atomic.Int64, upload bool) N.CountFunc {
 	return func(n int64) {
 		counter.Add(n)
@@ -1119,7 +1119,7 @@ func (c *trackedPacketConn) HandshakeSuccess() error {
 }
 
 // currentLimiter resolves the limiter in force for this connection's
-// user right now (see ConnTracker.limiterFor, G1-R1 P0-01).
+// user right now (see ConnTracker.limiterFor).
 func (c *trackedPacketConn) currentLimiter() *rate.Limiter {
 	if c.tracker == nil {
 		return nil
@@ -1237,9 +1237,9 @@ func (c *trackedPacketConn) Close() error {
 
 func (c *trackedPacketConn) makeCountFunc(counter *atomic.Int64, upload bool) N.CountFunc {
 	// Same contract as trackedConn.makeCountFunc: count in full,
-	// resolve the limiter per invocation (P0-01), pace with chunked
-	// waiting (P0-04), close the connection on a non-cancellation
-	// pacing failure (G1-R3 P0-04-R2).
+	// resolve the limiter per invocation, pace with chunked
+	// waiting, close the connection on a non-cancellation
+	// pacing failure.
 	return func(n int64) {
 		counter.Add(n)
 		// FIX-N5: record destlog bytes exactly once, mirroring the TCP

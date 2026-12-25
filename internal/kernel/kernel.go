@@ -145,7 +145,7 @@ func ComputeHash(nc *model.NodeSpec, users []model.UserSpec) string {
 // A credential rotation (same ID, different UUID) appears in BOTH
 // lists — the old identity in toRemove, the new one in toAdd — because
 // kernels that key users by an ID-derived identity (xray's email)
-// cannot replace a credential by adding over it (NODE-013): the add
+// cannot replace a credential by adding over it: the add
 // collides with the still-present old credential and the old one
 // silently stays valid.
 func UserDiff(oldUsers, newUsers []model.UserSpec) (toAdd, toRemove []model.UserSpec) {

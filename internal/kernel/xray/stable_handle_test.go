@@ -9,7 +9,7 @@ import (
 	"golang.org/x/time/rate"
 )
 
-// G1-R1 P0-01 (xray leg): the patched dispatcher's
+// The dispatcher's
 // applyBandwidthLimit captures the *rate.Limiter pointer ONCE per
 // connection (at dispatch) and wraps the connection's writer with it.
 // This test reproduces that capture against the real bandwidth

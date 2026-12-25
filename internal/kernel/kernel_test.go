@@ -6,7 +6,7 @@ import (
 	"github.com/ziruiya/xboard-node/internal/model"
 )
 
-// NODE-013: a credential rotation (same ID, new UUID) must appear in
+// A credential rotation (same ID, new UUID) must appear in
 // BOTH diff lists — kernels keyed by an ID-derived identity cannot
 // replace the credential by adding over the old one.
 func TestUserDiffRotationListsBothSides(t *testing.T) {

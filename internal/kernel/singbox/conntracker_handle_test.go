@@ -14,7 +14,7 @@ import (
 	"golang.org/x/time/rate"
 )
 
-// G1-R1 P0-01 (sing-box leg): ONE already-established tracked
+// ONE already-established tracked
 // connection must follow the full governance lifecycle —
 // unlimited → 102400 B/s → plan rate → unlimited — without being
 // recreated, because the limiter is now resolved per operation
@@ -113,7 +113,7 @@ func TestTrackedConn_GovernanceLifecycleOnExistingConnection(t *testing.T) {
 	}
 }
 
-// G1-R1 P0-04: a single count larger than the bucket burst must be
+// A single count larger than the bucket burst must be
 // paced in chunks — never an invalid (infinite) reservation, never a
 // hang, never dropped bytes.
 func TestWaitForTokens_OverBurstRequestIsChunked(t *testing.T) {
@@ -171,7 +171,7 @@ func waitUntilWaitForTokensBlocked(t *testing.T) {
 	}
 }
 
-// G1-R2 P0-04-R1: the burst can shrink mid-wait (governance
+// The burst can shrink mid-wait (governance
 // activation lowers limit AND burst). waitForTokens must re-chunk
 // against the current burst and keep pacing — the R1 version read
 // the burst once and returned the over-burst WaitN error, silently
@@ -209,7 +209,7 @@ func TestWaitForTokens_BurstShrinksMidWait(t *testing.T) {
 	}
 }
 
-// G1-R2 P0-04-R1: trackedConn.Write must deliver the FULL buffer in
+// trackedConn.Write must deliver the FULL buffer in
 // burst-sized chunks — never a short count with a nil error.
 func TestTrackedConn_WriteCompletesOverBurst(t *testing.T) {
 	tracker := NewConnTracker()
@@ -234,7 +234,7 @@ func TestTrackedConn_WriteCompletesOverBurst(t *testing.T) {
 	}
 }
 
-// G1-R2 P0-04-R1: the standalone RateLimitedWriter has the same
+// The standalone RateLimitedWriter has the same
 // full-write obligation.
 func TestRateLimitedWriter_WriteCompletesOverBurst(t *testing.T) {
 	sink := &bytes.Buffer{}
@@ -252,7 +252,7 @@ func TestRateLimitedWriter_WriteCompletesOverBurst(t *testing.T) {
 	}
 }
 
-// G1-R1 P0-04: chunked waiting honours context cancellation promptly.
+// Chunked waiting honours context cancellation promptly.
 func TestWaitForTokens_ContextCancel(t *testing.T) {
 	lim := rate.NewLimiter(rate.Limit(20000), 20000)
 	if err := waitForTokens(context.Background(), lim, 20000); err != nil {

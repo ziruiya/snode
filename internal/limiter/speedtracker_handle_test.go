@@ -9,7 +9,7 @@ import (
 	"golang.org/x/time/rate"
 )
 
-// G1-R1 P1-01: a bucket lazily created AFTER a governance state has
+// A bucket lazily created AFTER a governance state has
 // been committed must be created at the committed rate — the old
 // read-spec → unlock → create → insert sequence could register a
 // stale-rate bucket after UpdateBuckets had already run.
@@ -41,7 +41,7 @@ func TestGetLimiter_CreatesAtCommittedRate(t *testing.T) {
 	}
 }
 
-// G1-R1 P1-01 race hammer: concurrent lazy creation and bucket syncs
+// Race hammer: concurrent lazy creation and bucket syncs
 // must converge on the last committed spec (run with -race).
 func TestGetLimiter_ConcurrentWithUpdateBuckets(t *testing.T) {
 	l := New()
@@ -87,7 +87,7 @@ func TestGetLimiter_ConcurrentWithUpdateBuckets(t *testing.T) {
 	}
 }
 
-// G1-R1 P0-01 (handle semantics): the stable handle is the SAME object
+// Handle semantics: the stable handle is the SAME object
 // across every governance transition and its limit mirrors the current
 // spec — Inf while unlimited, governance bps while limited, plan rate
 // after release to a limited plan, Inf after full release.

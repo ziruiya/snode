@@ -1,6 +1,6 @@
 package xray
 
-// NODE-013 regression tests: rotating a user's UUID must revoke the
+// Regression tests: rotating a user's UUID must revoke the
 // old credential (same ID-derived email) before adding the new one,
 // and any UserManager failure must surface as an error so the caller
 // does not advance its snapshot over a kernel that still serves the
@@ -127,7 +127,7 @@ func TestApplyUserSyncUMFailureIsReturned(t *testing.T) {
 	}
 }
 
-// NODE-013 (residual): AddUsers' incremental drive must be
+// AddUsers' incremental drive must be
 // all-or-nothing. GPT's reproducer: the rotation revoke fails, the
 // new credential then collides on add — the old warn-and-continue
 // code still advanced the snapshot and reported success, leaving the
@@ -156,7 +156,7 @@ func TestAddUsersUMRotationRemoveAndAddFailureKeepsSnapshot(t *testing.T) {
 	}
 }
 
-// NODE-013 (residual): even when the revoke succeeds, a failing add
+// Even when the revoke succeeds, a failing add
 // must surface as an error and must not advance the snapshot (the
 // caller's full rebuild is what re-converges kernel and snapshot).
 func TestAddUsersUMAddFailureKeepsSnapshot(t *testing.T) {
@@ -178,7 +178,7 @@ func TestAddUsersUMAddFailureKeepsSnapshot(t *testing.T) {
 	}
 }
 
-// NODE-013 (residual), control case: a healthy rotation still goes
+// Control case: a healthy rotation still goes
 // through hitlessly and advances the snapshot to the new credential.
 func TestAddUsersUMRotationSuccessAdvancesSnapshot(t *testing.T) {
 	um := &fakeUserManager{accounts: map[string]string{userEmail(1): uuidA}}

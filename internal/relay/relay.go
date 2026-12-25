@@ -218,7 +218,7 @@ type Manager struct {
 
 	mu             sync.Mutex
 	ackMu          sync.Mutex      // serializes ack POSTs while m.mu is released (F-N-25-14)
-	flushMu        sync.Mutex      // NODE-003: serializes flushTraffic end to end
+	flushMu        sync.Mutex      // serializes flushTraffic end to end
 	stateReleased  bool            // guarded by mu; a retired manager can never write again
 	runCtx         context.Context // guarded by mu
 	state          *diskState
@@ -587,7 +587,7 @@ func (m *Manager) apply(ctx context.Context, doc *panel.RelayDocument, ackHash .
 		}
 		// Make-before-break: the new runtime binds disjoint sockets, so
 		// it can prove its sockets while the old one keeps serving. It
-		// does not forward yet (NODE-007) — serving starts at commit.
+		// does not forward yet — serving starts at commit.
 		rt, err := m.buildRuntimeLocked(sw.spec, targets[sw.spec.RuleCode])
 		if err != nil {
 			teardownStaged()
@@ -640,7 +640,7 @@ func (m *Manager) apply(ctx context.Context, doc *panel.RelayDocument, ackHash .
 		doneOverlap = append(doneOverlap, sw)
 	}
 
-	// Commit (B02 + NODE-007): the staged runtimes start serving only
+	// Commit: the staged runtimes start serving only
 	// now — until this point they held their sockets bound but
 	// forwarded nothing, so no uncommitted ruleset was ever exposed to
 	// traffic. If a staged runtime fails its serve check here, all
@@ -1094,7 +1094,7 @@ func (m *Manager) buildRule(spec panel.RelayRule, gen int64, targetIP string) (r
 				"ttl": (time.Duration(spec.UDPIdleTimeoutSec) * time.Second).String(),
 			}
 		}
-		// NODE-005: the panel publishes an independent UDP session
+		// The panel publishes an independent UDP session
 		// cap (udp_max_sessions). gost enforces a service's conn
 		// limiter on its listener Accept path — for UDP that is
 		// exactly session creation/teardown — so the UDP service
@@ -1302,7 +1302,7 @@ func (m *Manager) collectTrafficLocked() {
 			continue
 		}
 		if delta.In < 0 || delta.Out < 0 || delta.Conns < 0 {
-			// NODE-001 (defense in depth): a negative batch is
+			// Defense in depth: a negative batch is
 			// unbookable — the panel rejects it and it would poison
 			// the queue for every later batch. The startup rebase in
 			// loadState makes this unreachable in normal operation;
@@ -1338,7 +1338,7 @@ func (m *Manager) collectTrafficLocked() {
 // batches, and sends the pending queue. Batches are persisted before
 // sending; a failed send leaves them queued with their original ids.
 //
-// NODE-003: the whole flush is serialized on flushMu. The ticker flush
+// The whole flush is serialized on flushMu. The ticker flush
 // and the shutdown flush used to interleave — the network send happens
 // outside m.mu, and the older flush's unconditional queue clear could
 // delete batches a younger flush had just enqueued (and not yet sent
@@ -1393,7 +1393,7 @@ func keyOf(b panel.RelayTrafficBatch) batchKey {
 }
 
 // settleChunk removes exactly the batches of one sent chunk that the
-// panel has accounted for (SB-ER-014 / NODE-002): accepted and
+// panel has accounted for: accepted and
 // duplicate batches are booked, batches named in rejected_batches are
 // permanently refused (e.g. their rule was deleted) and dropped loudly
 // — their bytes stay counted in Reported, so this is a stats loss on
@@ -1409,7 +1409,7 @@ func keyOf(b panel.RelayTrafficBatch) batchKey {
 // from a pre-ER-014 panel): the chunk then stays fully queued and the
 // flush stops, rather than guessing which batches died.
 //
-// NODE-002 (residual): the counts adding up is not enough — every
+// The counts adding up is not enough — every
 // batch named in rejected_batches must actually belong to this chunk
 // and be named at most once. A verdict naming a foreign or duplicate
 // batch proves nothing about the batches that were sent, so it is
@@ -1573,7 +1573,7 @@ func (m *Manager) loadState() {
 		s.Reported = make(map[string]counters)
 	}
 
-	// NODE-001: Reported is a watermark over counter totals that
+	// Reported is a watermark over counter totals that
 	// included the PREVIOUS process's live services. Those counters
 	// died with that process; this process's services start from
 	// zero, so total − Reported could go negative — and the panel

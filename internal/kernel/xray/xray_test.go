@@ -6,12 +6,12 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/ziruiya/xboard-node/internal/config"
-	"github.com/ziruiya/xboard-node/internal/model"
 	appstats "github.com/xtls/xray-core/app/stats"
 	xrayCore "github.com/xtls/xray-core/core"
 	featurebandwidth "github.com/xtls/xray-core/features/bandwidth"
 	xraystats "github.com/xtls/xray-core/features/stats"
+	"github.com/ziruiya/xboard-node/internal/config"
+	"github.com/ziruiya/xboard-node/internal/model"
 	"golang.org/x/time/rate"
 )
 
@@ -140,7 +140,7 @@ func TestXrayUpdateDispatcherLimitsPropagatesDeviceMetadata(t *testing.T) {
 	}
 }
 
-func TestXraySetSpeedLimitFuncUsesPatchedCorePath(t *testing.T) {
+func TestXraySetSpeedLimitFuncUsesCorePath(t *testing.T) {
 	// The previous version of this test registered the callback on a
 	// kernel with no instance and no users, so the callback could
 	// never be invoked and the "not consulted" assertion was
@@ -192,7 +192,7 @@ func TestXrayCapabilities(t *testing.T) {
 	}
 }
 
-func TestXrayUpdateBandwidthLimitsWritesPatchedCoreFeature(t *testing.T) {
+func TestXrayUpdateBandwidthLimitsWritesCoreFeature(t *testing.T) {
 	inst := new(xrayCore.Instance)
 	bm := featurebandwidth.New()
 	if err := inst.AddFeature(bm); err != nil {
@@ -203,7 +203,7 @@ func TestXrayUpdateBandwidthLimitsWritesPatchedCoreFeature(t *testing.T) {
 	x.updateBandwidthLimits([]model.UserSpec{{ID: 1, UUID: "uuid-1", SpeedLimit: 8}})
 	lim := bm.GetUserLimiter(userEmail(1))
 	if lim == nil {
-		t.Fatal("expected patched bandwidth feature to receive user limiter")
+		t.Fatal("expected bandwidth feature to receive user limiter")
 	}
 }
 
@@ -225,7 +225,7 @@ func TestXrayUpdateBandwidthLimitsUsesSpeedLimitFunc(t *testing.T) {
 	})
 	lim := bm.GetUserLimiter(userEmail(1))
 	if lim != shared {
-		t.Fatal("expected patched bandwidth feature to consume shared limiter from callback")
+		t.Fatal("expected bandwidth feature to consume shared limiter from callback")
 	}
 }
 

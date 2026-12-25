@@ -586,9 +586,9 @@ func (s *Service) initialSetup(ctx context.Context) error {
 	// Register speed limit lookup with kernel unconditionally (before push/poll branch).
 	s.kernel.SetSpeedLimitFunc(s.speedTracker.GetLimiter)
 	// Kernels whose consumers capture the limiter pointer once per
-	// connection (xray's patched dispatcher) additionally receive the
+	// connection (xray's dispatcher) additionally receive the
 	// stable-handle lookup so governance transitions reach existing
-	// connections (G1-R1 P0-01).
+	// connections.
 	if sk, ok := s.kernel.(interface {
 		SetStableSpeedLimitFunc(func(string) *rate.Limiter)
 	}); ok {
