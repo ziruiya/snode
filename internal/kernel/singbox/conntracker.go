@@ -774,6 +774,17 @@ func paceCounted(ctx context.Context, lim *rate.Limiter, n int64, userID int, on
 	}
 }
 
+// RETAINED BY CONTRACT (F-N-14-12 sub-item, wave-7 track-3
+// adjudication): RateLimitedWriter and RateLimitedReadCloser are not
+// dead code. RateLimitedReadCloser is the fix target of F-N-14-05
+// (nil-limiter guard, closed by R2-P2-023 with regression tests), and
+// RateLimitedWriter carries the G1-R2 P0-04-R1 burst-write contract
+// pinned by TestRateLimitedWriter_WriteCompletesOverBurst. The
+// F-N-14-12 "unused types" finding is closed as wont-fix/retain:
+// neither type may be deleted without a dedicated cleanup batch that
+// simultaneously disposes of the F-N-14-05 fix and both regression
+// tests.
+
 // RateLimitedWriter wraps a Writer with non-blocking rate limiting.
 // Uses AllowN for instant checks and context-aware waiting when needed.
 type RateLimitedWriter struct {
