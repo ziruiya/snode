@@ -1766,6 +1766,19 @@ func normalizeRootInstances(root *config.RootConfig) []config.Config {
 	return nil
 }
 
+// fileToken implements the F-N-02-29 contract as revised by the
+// wave-7 track-3 adjudication (contract revision A): when a token_env
+// reference is configured, the environment is the sole credential
+// source and the inline token is never written back to config.yml, so
+// the file carries no plaintext credential copy. Without a token_env
+// reference the inline token is preserved verbatim (legacy configs).
+func fileToken(token, tokenEnv string) string {
+	if tokenEnv != "" {
+		return ""
+	}
+	return token
+}
+
 func writeRootConfig(path string, root *config.RootConfig) error {
 	instances := root.Instances
 	if len(instances) == 0 && root.Config.Panel.URL != "" {
@@ -1821,7 +1834,7 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 			ID: inst.InstanceID,
 			Panel: filePanelConfig{
 				URL:      inst.Panel.URL,
-				Token:    inst.Panel.Token,
+				Token:    fileToken(inst.Panel.Token, inst.Panel.TokenEnv),
 				TokenEnv: inst.Panel.TokenEnv,
 				NodeID:   inst.Panel.NodeID,
 				NodeType: inst.Panel.NodeType,
@@ -1865,7 +1878,7 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 		if inst.IsMachineMode() && inst.Machine != nil {
 			fi.Machine = &fileMachineConfig{
 				MachineID:           inst.Machine.MachineID,
-				Token:               inst.Machine.Token,
+				Token:               fileToken(inst.Machine.Token, inst.Machine.TokenEnv),
 				TokenEnv:            inst.Machine.TokenEnv,
 				DiagnosticsASNTable: inst.Machine.DiagnosticsASNTable,
 			}
@@ -1923,7 +1936,17 @@ func validateMarshalledConfig(data []byte, out fileRootConfig, instances []confi
 	if len(gotInstances) != len(instances) || len(checkFile.Instances) != len(out.Instances) {
 		return fmt.Errorf("validate marshalled config: instance count %d/%d, want %d; refusing to write", len(gotInstances), len(checkFile.Instances), len(instances))
 	}
-	for i, want := range instances {
+	for i, wantOrig := range instances {
+		// F-N-02-29 contract revision A: the file form omits inline
+		// tokens wherever a token_env reference is configured, so the
+		// write-back check compares against the file-form expectation.
+		want := wantOrig
+		want.Panel.Token = fileToken(want.Panel.Token, want.Panel.TokenEnv)
+		if want.Machine != nil {
+			m := *want.Machine
+			m.Token = fileToken(m.Token, m.TokenEnv)
+			want.Machine = &m
+		}
 		got := gotInstances[i]
 		if checkFile.Instances[i].ID != out.Instances[i].ID || checkFile.Instances[i].ID != want.InstanceID {
 			return fmt.Errorf("validate marshalled config: instance %d id %q differs after marshal, want %q; refusing to write", i, checkFile.Instances[i].ID, want.InstanceID)

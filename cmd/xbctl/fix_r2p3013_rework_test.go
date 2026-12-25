@@ -102,8 +102,12 @@ func TestR3013ReworkValidateRejectsCredentialAndIDLoss(t *testing.T) {
 		name   string
 		mutate func(*fileRootConfig)
 	}{
-		{"panel token dropped", func(o *fileRootConfig) { o.Instances[0].Panel.Token = "" }},
-		{"machine token dropped", func(o *fileRootConfig) { o.Instances[1].Machine.Token = "" }},
+		// "panel/machine token dropped" mutations are no longer in
+		// this list: under contract revision A (F-N-02-29, wave-7
+		// track-3) both fixture instances carry token_env, so the
+		// file form legitimately omits inline tokens. Token loss for
+		// env-less configs is pinned by
+		// TestT3ValidateRejectsTokenLossWithoutTokenEnv below.
 		{"panel token_env dropped", func(o *fileRootConfig) { o.Instances[0].Panel.TokenEnv = "" }},
 		{"machine token_env dropped", func(o *fileRootConfig) { o.Instances[1].Machine.TokenEnv = "" }},
 		{"panel node_type dropped", func(o *fileRootConfig) { o.Instances[0].Panel.NodeType = "" }},
@@ -177,6 +181,42 @@ func TestR3013ReworkValidateRejectsSubsectionLoss(t *testing.T) {
 			}
 			if err := validateMarshalledConfig(data, mutated, root.Instances, &root.Config); err == nil {
 				t.Fatalf("mutation %q must fail validation (F-N-02-30)", m.name)
+			}
+		})
+	}
+}
+
+// Contract revision A keeps the F-N-02-30 write-back guard at full
+// strength for env-less configs: there the inline token is the sole
+// credential, and dropping it must still fail validation.
+func TestT3ValidateRejectsTokenLossWithoutTokenEnv(t *testing.T) {
+	root := r3013ReworkRoot()
+	root.Instances[0].Panel.TokenEnv = ""
+	root.Instances[1].Machine.TokenEnv = ""
+	_, base := r3013ReworkWriteAndParse(t, root)
+	for _, tc := range []struct {
+		name   string
+		mutate func(*fileRootConfig)
+	}{
+		{"panel token dropped", func(o *fileRootConfig) { o.Instances[0].Panel.Token = "" }},
+		{"machine token dropped", func(o *fileRootConfig) { o.Instances[1].Machine.Token = "" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := yaml.Marshal(&base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var mutated fileRootConfig
+			if err := yaml.Unmarshal(raw, &mutated); err != nil {
+				t.Fatal(err)
+			}
+			tc.mutate(&mutated)
+			data, err := yaml.Marshal(&mutated)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := validateMarshalledConfig(data, mutated, root.Instances, &root.Config); err == nil {
+				t.Fatalf("mutation %q must fail validation", tc.name)
 			}
 		})
 	}

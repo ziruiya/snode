@@ -25,7 +25,10 @@ func TestWriteRootConfigPreservesFields(t *testing.T) {
 	}
 	inst.Panel.URL = "https://panel.example.com"
 	inst.Panel.Token = "direct-token"
-	inst.Panel.TokenEnv = "INST_TOKEN"
+	// No TokenEnv here: this case pins the legacy direct-token
+	// round-trip. With a TokenEnv reference set, contract revision A
+	// (F-N-02-29, wave-7 track-3) makes the environment the sole
+	// source and the inline token is omitted on rewrite instead.
 	inst.Panel.NodeID = 7
 	inst.Kernel = config.KernelConfig{Type: "singbox", ConfigDir: "/etc/xboard-node/instances/inst-1"}
 	inst.Standalone = &config.StandaloneConfig{Enabled: true}

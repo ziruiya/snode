@@ -253,9 +253,23 @@ func TestNU2WriteRootConfigFullRoundTrip(t *testing.T) {
 	mach.Machine = &config.MachineConfig{MachineID: 9, Token: "mtok", TokenEnv: "ENV_MACH", DiagnosticsASNTable: "/asn.mmdb"}
 	mach.Node = config.NodeConfig{DeviceReportInterval: 99, PushInterval: 98}
 
+	// F-N-02-29 contract revision A (wave-7 track-3 adjudication):
+	// token_env is the sole credential source. The tokens below are
+	// supplied through the named environment variables; the written
+	// file must carry no inline copy of either token, and the runtime
+	// loader must restore them from the environment.
+	t.Setenv("ENV_NODE", "direct-tok")
+	t.Setenv("ENV_MACH", "mtok")
 	root.Instances = []config.Config{node, mach}
 	if err := writeRootConfig(path, root); err != nil {
 		t.Fatalf("writeRootConfig: %v", err)
+	}
+	written, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read written config: %v", err)
+	}
+	if strings.Contains(string(written), "direct-tok") || strings.Contains(string(written), "mtok") {
+		t.Fatalf("written config leaks an inline token despite token_env:\n%s", written)
 	}
 	loaded, err := loadWritableRootConfig(path)
 	if err != nil {
@@ -279,8 +293,17 @@ func TestNU2WriteRootConfigFullRoundTrip(t *testing.T) {
 	if len(instances) != 2 {
 		t.Fatalf("instances = %d, want 2", len(instances))
 	}
+	// File-form reload: inline tokens are omitted by design; the
+	// TokenEnv references must survive so the runtime loader can
+	// resolve the credentials from the environment.
+	if instances[0].Panel.Token != "" || instances[0].Panel.TokenEnv != "ENV_NODE" {
+		t.Errorf("node panel file-form token/token_env = %q/%q, want omitted/ENV_NODE", instances[0].Panel.Token, instances[0].Panel.TokenEnv)
+	}
+	if instances[1].Machine == nil || instances[1].Machine.Token != "" || instances[1].Machine.TokenEnv != "ENV_MACH" {
+		t.Errorf("machine file-form token/token_env wrong: %+v", instances[1].Machine)
+	}
 	gotNode := instances[0]
-	if gotNode.Panel.Token != "direct-tok" || gotNode.Panel.NodeType != "vless" ||
+	if gotNode.Panel.Token != "" || gotNode.Panel.NodeType != "vless" || // file-form: token omitted under contract revision A (see above)
 		gotNode.HealthPort != 65531 || gotNode.WS.BackoffMax != 54 ||
 		gotNode.Cert.Domain != "node.example" || gotNode.Log3.DataDir != "/var/log3-node" ||
 		gotNode.Standalone == nil || len(gotNode.Nodes) != 1 || gotNode.Nodes[0].NodeID != 3 ||
@@ -288,7 +311,7 @@ func TestNU2WriteRootConfigFullRoundTrip(t *testing.T) {
 		t.Errorf("node instance fields lost: %+v", gotNode)
 	}
 	gotMach := instances[1]
-	if gotMach.Machine == nil || gotMach.Machine.Token != "mtok" || gotMach.Machine.DiagnosticsASNTable != "/asn.mmdb" {
+	if gotMach.Machine == nil || gotMach.Machine.Token != "" || gotMach.Machine.DiagnosticsASNTable != "/asn.mmdb" { // file-form token omitted, TokenEnv carries the credential
 		t.Errorf("machine fields lost: %+v", gotMach.Machine)
 	}
 	if gotMach.Node.DeviceReportInterval != 99 || gotMach.Node.PushInterval != 98 {

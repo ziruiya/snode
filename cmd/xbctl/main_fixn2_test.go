@@ -162,8 +162,12 @@ log3:
 		switch {
 		case inst.Panel.URL == "https://a.example":
 			sawA = true
-			if inst.Panel.Token != "tok-a" {
-				t.Errorf("instance A panel token lost, got %q", inst.Panel.Token)
+			// Contract revision A (F-N-02-29): the legacy file carried
+			// both an inline token and token_env; the rewrite scrubs
+			// the inline copy and preserves the env reference, which
+			// is now the sole credential source.
+			if inst.Panel.Token != "" || inst.Panel.TokenEnv != "ENV_A" {
+				t.Errorf("instance A token/token_env = %q/%q, want scrubbed/ENV_A", inst.Panel.Token, inst.Panel.TokenEnv)
 			}
 			if inst.Log3.DataDir != "/var/log3-a" {
 				t.Errorf("instance A log3.data_dir lost, got %q", inst.Log3.DataDir)
@@ -173,8 +177,8 @@ log3:
 			}
 		case inst.IsMachineMode():
 			sawMachine = true
-			if inst.Machine.Token != "tok-m" {
-				t.Errorf("machine token lost, got %q", inst.Machine.Token)
+			if inst.Machine.Token != "" || inst.Machine.TokenEnv != "ENV_M" {
+				t.Errorf("machine token/token_env = %q/%q, want scrubbed/ENV_M (contract revision A)", inst.Machine.Token, inst.Machine.TokenEnv)
 			}
 		case inst.Panel.NodeID == 7:
 			sawNew = true
