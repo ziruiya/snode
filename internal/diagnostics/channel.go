@@ -1037,7 +1037,7 @@ type Channel struct {
 	forensicWake                chan struct{}
 	pendingPersist              forensicPersistRequest
 	hasPendingPersist           bool
-	forensicPersistFn           func() error
+	forensicPersistFn           func(request forensicPersistRequest) error
 	forensicPersistenceDegraded atomic.Bool
 
 	persistenceMu        sync.Mutex
@@ -2037,7 +2037,11 @@ func (c *Channel) persistSnapshot(request forensicPersistRequest) error {
 	seq := c.forensicSeq
 	c.persistenceMu.Unlock()
 	if c.forensicPersistFn != nil {
-		if err := c.forensicPersistFn(); err != nil {
+		// The hook receives the request (F-N-08-11 contract, wave7-t2c):
+		// observers can distinguish a regular drop persist from the
+		// shutdown final persist (request.final), which the previous
+		// no-arg hook made indistinguishable.
+		if err := c.forensicPersistFn(request); err != nil {
 			c.forensicPersistenceDegraded.Store(true)
 			return err
 		}

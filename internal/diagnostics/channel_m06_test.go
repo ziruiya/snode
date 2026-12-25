@@ -191,7 +191,7 @@ func TestBlockedForensicPersistDoesNotStallM1(t *testing.T) {
 	release := make(chan struct{})
 	var persistMu sync.Mutex
 	persistCalls := 0
-	ch.forensicPersistFn = func() error {
+	ch.forensicPersistFn = func(forensicPersistRequest) error {
 		persistMu.Lock()
 		persistCalls++
 		persistMu.Unlock()
@@ -503,9 +503,13 @@ func TestR3BlockedPersistCancelDoesNotSecondPersist(t *testing.T) {
 	release := make(chan struct{})
 	var mu sync.Mutex
 	calls := 0
-	ch.forensicPersistFn = func() error {
+	finalCalls := 0
+	ch.forensicPersistFn = func(request forensicPersistRequest) error {
 		mu.Lock()
 		calls++
+		if request.final {
+			finalCalls++
+		}
 		mu.Unlock()
 		entered <- struct{}{}
 		<-release
@@ -537,12 +541,30 @@ func TestR3BlockedPersistCancelDoesNotSecondPersist(t *testing.T) {
 		t.Fatalf("persist calls before release=%d, want 1", beforeRelease)
 	}
 	close(release)
+	// F-N-08-11 (wave7-t2c): with the final-aware hook, the old
+	// "before or before+1" allowance is tightened to its actual
+	// contract — the cancelled drop persist must run exactly once,
+	// and the only extra call allowed is the single shutdown final
+	// persist. Wait briefly for the final call to land, then settle.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		fc := finalCalls
+		mu.Unlock()
+		if fc > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	time.Sleep(50 * time.Millisecond)
 	mu.Lock()
-	afterRelease := calls
+	afterRelease, afterFinal := calls, finalCalls
 	mu.Unlock()
-	if afterRelease != beforeRelease && afterRelease != beforeRelease+1 {
-		t.Fatalf("persist calls after release=%d, want %d or %d", afterRelease, beforeRelease, beforeRelease+1)
+	if afterFinal > 1 {
+		t.Fatalf("final persist calls=%d, want at most 1", afterFinal)
+	}
+	if afterRelease-afterFinal != beforeRelease {
+		t.Fatalf("non-final persist calls after release=%d, want exactly %d (cancelled persist must not re-run)", afterRelease-afterFinal, beforeRelease)
 	}
 	// F-N-08-12: the persisted-state assertion must not be vacuous:
 	// a read error (e.g. the state file is missing) fails the test,

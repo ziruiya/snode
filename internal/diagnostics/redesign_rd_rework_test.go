@@ -51,7 +51,7 @@ func TestRDRework_PERS_T1_OwnerSerializesAndUnfinishedNeverACKs(t *testing.T) {
 	gate := make(chan struct{})
 	entered := make(chan struct{})
 	var inFlight, peak, calls atomic.Int32
-	ch.forensicPersistFn = func() error {
+	ch.forensicPersistFn = func(forensicPersistRequest) error {
 		n := inFlight.Add(1)
 		defer inFlight.Add(-1)
 		for old := peak.Load(); n > old && !peak.CompareAndSwap(old, n); old = peak.Load() {

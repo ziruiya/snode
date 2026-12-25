@@ -22,7 +22,7 @@ func TestPERS_T1BlockedWriteMidFlightCancel(t *testing.T) {
 	release := sync.OnceFunc(func() { close(gate) })
 	t.Cleanup(release)
 	var calls atomic.Int32
-	ch.forensicPersistFn = func() error {
+	ch.forensicPersistFn = func(forensicPersistRequest) error {
 		if calls.Add(1) == 1 {
 			close(entered)
 		}
@@ -89,7 +89,7 @@ func TestPERS_T4DirtyMarkFailureDegradesLog2(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ch.forensicPersistFn = func() error { return errors.New("dirty") }
+	ch.forensicPersistFn = func(forensicPersistRequest) error { return errors.New("dirty") }
 	marker := filepath.Join(dir, FirstInitMarkerName)
 	rd2Write(t, marker, wave7ValidFirstInitMarker)
 	ch.AuthorizeFirstInitialization(marker)
@@ -183,7 +183,7 @@ func TestPERS_T7SecondOwnerForbidden(t *testing.T) {
 	}
 	entered := make(chan struct{}, 1)
 	gate := make(chan struct{})
-	first.forensicPersistFn = func() error {
+	first.forensicPersistFn = func(forensicPersistRequest) error {
 		entered <- struct{}{}
 		<-gate
 		return nil
