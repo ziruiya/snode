@@ -129,10 +129,17 @@ func (n *NodeSpec) GetProxyProtocol() bool {
 }
 
 func cloneAnyMap(src map[string]any) map[string]any {
-	// F-N-23-14: preserve the nil vs empty distinction of the source;
-	// only a nil source clones to nil.
+	// Nil/empty distinction (F-N-23-14; R2-P3-034 out-of-scope
+	// item 2, wave7-t2c, corrected wording): a nil source clones to
+	// nil, but an empty non-nil source clones to an empty non-nil
+	// collection — the same rule the deep-clone path applies to
+	// nested maps/slices, so no clone path silently collapses an
+	// explicitly-empty collection to nil.
 	if src == nil {
 		return nil
+	}
+	if len(src) == 0 {
+		return map[string]any{}
 	}
 	out := make(map[string]any, len(src))
 	for k, v := range src {
@@ -178,6 +185,9 @@ func cloneMapSlice(src []map[string]any) []map[string]any {
 	if src == nil {
 		return nil
 	}
+	if len(src) == 0 {
+		return []map[string]any{}
+	}
 	out := make([]map[string]any, 0, len(src))
 	for _, item := range src {
 		out = append(out, cloneAnyMap(item))
@@ -188,6 +198,9 @@ func cloneMapSlice(src []map[string]any) []map[string]any {
 func cloneStringSlice(src []string) []string {
 	if src == nil {
 		return nil
+	}
+	if len(src) == 0 {
+		return []string{}
 	}
 	out := make([]string, len(src))
 	copy(out, src)

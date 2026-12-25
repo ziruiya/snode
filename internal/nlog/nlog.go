@@ -191,19 +191,47 @@ func normalizeProto(p string) string {
 // ─── Logging Methods ────────────────────────────────────────────────────────
 
 func (nl *NodeLog) Debug(msg string, args ...any) {
-	logWithColor(slog.LevelDebug, nl.prefix, msg, args...)
+	// Nil-receiver safe (R2-P3-034 out-of-scope item 3, wave7-t2c):
+	// a nil *NodeLog logs with the empty prefix instead of panicking
+	// on nl.prefix, matching the Core() fallback philosophy.
+	prefix := ""
+	if nl != nil {
+		prefix = nl.prefix
+	}
+	logWithColor(slog.LevelDebug, prefix, msg, args...)
 }
 
 func (nl *NodeLog) Info(msg string, args ...any) {
-	logWithColor(slog.LevelInfo, nl.prefix, msg, args...)
+	// Nil-receiver safe (R2-P3-034 out-of-scope item 3, wave7-t2c):
+	// a nil *NodeLog logs with the empty prefix instead of panicking
+	// on nl.prefix, matching the Core() fallback philosophy.
+	prefix := ""
+	if nl != nil {
+		prefix = nl.prefix
+	}
+	logWithColor(slog.LevelInfo, prefix, msg, args...)
 }
 
 func (nl *NodeLog) Warn(msg string, args ...any) {
-	logWithColor(slog.LevelWarn, nl.prefix, msg, args...)
+	// Nil-receiver safe (R2-P3-034 out-of-scope item 3, wave7-t2c):
+	// a nil *NodeLog logs with the empty prefix instead of panicking
+	// on nl.prefix, matching the Core() fallback philosophy.
+	prefix := ""
+	if nl != nil {
+		prefix = nl.prefix
+	}
+	logWithColor(slog.LevelWarn, prefix, msg, args...)
 }
 
 func (nl *NodeLog) Error(msg string, args ...any) {
-	logWithColor(slog.LevelError, nl.prefix, msg, args...)
+	// Nil-receiver safe (R2-P3-034 out-of-scope item 3, wave7-t2c):
+	// a nil *NodeLog logs with the empty prefix instead of panicking
+	// on nl.prefix, matching the Core() fallback philosophy.
+	prefix := ""
+	if nl != nil {
+		prefix = nl.prefix
+	}
+	logWithColor(slog.LevelError, prefix, msg, args...)
 }
 
 // logWithColor writes one line to the configured writer (see Init).
