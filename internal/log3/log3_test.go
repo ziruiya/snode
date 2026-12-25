@@ -151,9 +151,15 @@ func TestRingEvictionAndEncryptedRoundTrip(t *testing.T) {
 	if err := r.Append(row); err != nil {
 		t.Fatal(err)
 	}
-	entries, _ := os.ReadDir(dir)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, e := range entries {
-		b, _ := os.ReadFile(filepath.Join(dir, e.Name()))
+		b, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
 		// Substring check (NU-6 M-3540): the previous assertion
 		// compared the whole file content for equality with the
 		// domain, which can never be true for a framed record —
@@ -162,13 +168,20 @@ func TestRingEvictionAndEncryptedRoundTrip(t *testing.T) {
 			t.Fatal("plaintext domain found in ring")
 		}
 	}
-	if _, err := r.ReadSlice([]int{2}, h, h.Add(time.Hour)); err != nil {
+	rows, err := r.ReadSlice([]int{2}, h, h.Add(time.Hour))
+	if err != nil {
 		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0] != row {
+		t.Fatalf("decrypted round trip = %+v, want the written row %+v", rows, row)
 	}
 	if err := r.Evict(time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
-	rows, _ := r.ReadSlice([]int{2}, h, h.Add(time.Hour))
+	rows, err = r.ReadSlice([]int{2}, h, h.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(rows) != 0 {
 		t.Errorf("old row survived time eviction")
 	}
@@ -555,16 +568,16 @@ func TestFreezeHashMismatchRetriesThenAckFailed(t *testing.T) {
 	if err := r.Append(Row{WindowStartUTC: h.Format(time.RFC3339), UserID: 1, FactSource: "requested_ip", DestIP: "1.1.1.1"}); err != nil {
 		t.Fatal(err)
 	}
-	attempts, failed := 0, 0
+	var attempts, failed atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
 		switch {
 		case rq.URL.Path == "/api/v2/diagnostics/dest/commands":
 			_ = json.NewEncoder(w).Encode(FreezePoll{Commands: []FreezeCommand{{CommandID: 3, WindowStartUTC: h.Format(time.RFC3339), WindowEndUTC: h.Add(time.Hour).Format(time.RFC3339)}}})
 		case rq.URL.Path == "/api/v2/diagnostics/dest/slices":
-			attempts++
+			attempts.Add(1)
 			_ = json.NewEncoder(w).Encode(SliceReply{HashOK: false})
 		default:
-			failed++
+			failed.Add(1)
 			_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
 		}
 	}))
@@ -574,11 +587,11 @@ func TestFreezeHashMismatchRetriesThenAckFailed(t *testing.T) {
 	if err := c.PollOnce(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if attempts != 3 {
-		t.Errorf("attempts=%d want 3", attempts)
+	if attempts.Load() != 3 {
+		t.Errorf("attempts=%d want 3", attempts.Load())
 	}
-	if failed != 1 {
-		t.Errorf("failed ack=%d want 1", failed)
+	if failed.Load() != 1 {
+		t.Errorf("failed ack=%d want 1", failed.Load())
 	}
 }
 
@@ -595,13 +608,16 @@ func TestReadSliceAndFreezeUploadEmptyArray(t *testing.T) {
 	if rows == nil || len(rows) != 0 {
 		t.Fatalf("empty slice = %#v, want non-nil empty slice", rows)
 	}
+	var bodyMu sync.Mutex
 	var body []byte
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
 		switch rq.URL.Path {
 		case "/api/v2/diagnostics/dest/commands":
 			_ = json.NewEncoder(w).Encode(FreezePoll{Commands: []FreezeCommand{{CommandID: 42, UserIDs: []int{5}, WindowStartUTC: h.Format(time.RFC3339), WindowEndUTC: h.Add(time.Hour).Format(time.RFC3339)}}})
 		case "/api/v2/diagnostics/dest/slices":
+			bodyMu.Lock()
 			body, _ = io.ReadAll(rq.Body)
+			bodyMu.Unlock()
 			var p struct {
 				RowCount int    `json:"row_count"`
 				SHA256   string `json:"sha256"`
@@ -619,8 +635,11 @@ func TestReadSliceAndFreezeUploadEmptyArray(t *testing.T) {
 	if err := c.PollOnce(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if string(body) == "" || !bytes.Contains(body, []byte(`"rows":[]`)) || bytes.Contains(body, []byte(`"rows":null`)) {
-		t.Fatalf("empty upload rows shape: %s", body)
+	bodyMu.Lock()
+	gotBody := body
+	bodyMu.Unlock()
+	if string(gotBody) == "" || !bytes.Contains(gotBody, []byte(`"rows":[]`)) || bytes.Contains(gotBody, []byte(`"rows":null`)) {
+		t.Fatalf("empty upload rows shape: %s", gotBody)
 	}
 }
 
@@ -630,16 +649,16 @@ func TestFreezeCommandNodeScopeAcksFailedWithoutPin(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := HourStart(time.Now())
-	posts, acks := 0, 0
+	var posts, acks atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
 		switch rq.URL.Path {
 		case "/api/v2/diagnostics/dest/commands":
 			_ = json.NewEncoder(w).Encode(FreezePoll{Commands: []FreezeCommand{{CommandID: 7, NodeID: 9, UserIDs: []int{2}, WindowStartUTC: h.Format(time.RFC3339), WindowEndUTC: h.Add(time.Hour).Format(time.RFC3339)}}})
 		case "/api/v2/diagnostics/dest/slices":
-			posts++
+			posts.Add(1)
 			w.WriteHeader(http.StatusOK)
 		default:
-			acks++
+			acks.Add(1)
 			w.WriteHeader(http.StatusOK)
 		}
 	}))
@@ -656,8 +675,8 @@ func TestFreezeCommandNodeScopeAcksFailedWithoutPin(t *testing.T) {
 	// failed ack (so the panel stops re-issuing it) instead of
 	// being silently skipped; it still creates no pin and uploads
 	// no slice.
-	if posts != 0 || acks != 1 || pins != 0 {
-		t.Fatalf("wrong-node command side effects: posts=%d acks=%d pins=%d", posts, acks, pins)
+	if posts.Load() != 0 || acks.Load() != 1 || pins != 0 {
+		t.Fatalf("wrong-node command side effects: posts=%d acks=%d pins=%d", posts.Load(), acks.Load(), pins)
 	}
 }
 
@@ -671,7 +690,8 @@ func TestFreezeAckFailureKeepsPinAndAckPrecedesUnpin(t *testing.T) {
 	if err := r.Append(Row{WindowStartUTC: h.Format(time.RFC3339), UserID: 5, FactSource: "requested_ip"}); err != nil {
 		t.Fatal(err)
 	}
-	ackCalls, pinPresentAtAck := 0, false
+	var ackCalls atomic.Int32
+	var pinPresentAtAck atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
 		switch rq.URL.Path {
 		case "/api/v2/diagnostics/dest/commands":
@@ -679,9 +699,9 @@ func TestFreezeAckFailureKeepsPinAndAckPrecedesUnpin(t *testing.T) {
 		case "/api/v2/diagnostics/dest/slices":
 			_ = json.NewEncoder(w).Encode(SliceReply{SliceID: 15, HashOK: true})
 		default:
-			ackCalls++
+			ackCalls.Add(1)
 			r.mu.Lock()
-			pinPresentAtAck = len(r.pinSpecs) == 1
+			pinPresentAtAck.Store(len(r.pinSpecs) == 1)
 			r.mu.Unlock()
 			w.WriteHeader(http.StatusInternalServerError)
 		}
@@ -695,8 +715,8 @@ func TestFreezeAckFailureKeepsPinAndAckPrecedesUnpin(t *testing.T) {
 	r.mu.Lock()
 	pinsAfter := len(r.pinSpecs)
 	r.mu.Unlock()
-	if ackCalls != 1 || !pinPresentAtAck || pinsAfter != 1 {
-		t.Fatalf("ack ordering/pin preservation: calls=%d present_at_ack=%v pins_after=%d", ackCalls, pinPresentAtAck, pinsAfter)
+	if ackCalls.Load() != 1 || !pinPresentAtAck.Load() || pinsAfter != 1 {
+		t.Fatalf("ack ordering/pin preservation: calls=%d present_at_ack=%v pins_after=%d", ackCalls.Load(), pinPresentAtAck.Load(), pinsAfter)
 	}
 }
 
@@ -706,7 +726,8 @@ func TestFreezeExistingSliceHashMismatchRetriesAndFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := HourStart(time.Now())
-	attempts, acks := 0, 0
+	var attempts, acks atomic.Int32
+	var ackMu sync.Mutex
 	var ackBody struct {
 		Status  string `json:"status"`
 		SliceID int    `json:"slice_id"`
@@ -714,11 +735,13 @@ func TestFreezeExistingSliceHashMismatchRetriesAndFails(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
 		switch rq.URL.Path {
 		case "/api/v2/diagnostics/dest/slices":
-			attempts++
+			attempts.Add(1)
 			_ = json.NewEncoder(w).Encode(SliceReply{SliceID: 77, ExistingSlice: true, HashOK: false})
 		default:
-			acks++
+			acks.Add(1)
+			ackMu.Lock()
 			_ = json.NewDecoder(rq.Body).Decode(&ackBody)
+			ackMu.Unlock()
 			w.WriteHeader(http.StatusOK)
 		}
 	}))
@@ -729,8 +752,11 @@ func TestFreezeExistingSliceHashMismatchRetriesAndFails(t *testing.T) {
 	if err := c.process(t.Context(), cmd); err != nil {
 		t.Fatal(err)
 	}
-	if attempts != 3 || acks != 1 || ackBody.Status != "failed" {
-		t.Fatalf("existing slice hash mismatch: attempts=%d acks=%d ack=%+v", attempts, acks, ackBody)
+	ackMu.Lock()
+	gotAckBody := ackBody
+	ackMu.Unlock()
+	if attempts.Load() != 3 || acks.Load() != 1 || gotAckBody.Status != "failed" {
+		t.Fatalf("existing slice hash mismatch: attempts=%d acks=%d ack=%+v", attempts.Load(), acks.Load(), gotAckBody)
 	}
 	if len(r.pinSpecs) != 0 {
 		t.Fatalf("pin remained after delivered failed ack: %+v", r.pinSpecs)
@@ -753,8 +779,9 @@ func TestFreezeRetryAfterResponseLossReuploadsIdenticalPayload(t *testing.T) {
 	if err := r.Append(Row{WindowStartUTC: h.Format(time.RFC3339), UserID: 4, DestIP: "192.0.2.4", FactSource: "requested_ip"}); err != nil {
 		t.Fatal(err)
 	}
+	var bodiesMu sync.Mutex
 	var requestBodies [][]byte
-	var posts int
+	var posts atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
 		switch rq.URL.Path {
 		case "/api/v2/diagnostics/dest/commands":
@@ -763,9 +790,10 @@ func TestFreezeRetryAfterResponseLossReuploadsIdenticalPayload(t *testing.T) {
 			}}})
 		case "/api/v2/diagnostics/dest/slices":
 			body, _ := io.ReadAll(rq.Body)
+			bodiesMu.Lock()
 			requestBodies = append(requestBodies, body)
-			posts++
-			if posts == 1 {
+			bodiesMu.Unlock()
+			if posts.Add(1) == 1 {
 				conn, _, err := w.(http.Hijacker).Hijack()
 				if err == nil {
 					_ = conn.Close()
@@ -786,11 +814,14 @@ func TestFreezeRetryAfterResponseLossReuploadsIdenticalPayload(t *testing.T) {
 	if err := c.process(t.Context(), cmd); err != nil {
 		t.Fatal(err)
 	}
-	if len(requestBodies) < 2 {
-		t.Fatalf("upload attempts=%d, want response-loss retry", len(requestBodies))
+	bodiesMu.Lock()
+	gotBodies := append([][]byte(nil), requestBodies...)
+	bodiesMu.Unlock()
+	if len(gotBodies) < 2 {
+		t.Fatalf("upload attempts=%d, want response-loss retry", len(gotBodies))
 	}
-	if !bytes.Equal(requestBodies[0], requestBodies[1]) {
-		t.Fatalf("retry payload changed:\nfirst: %s\nretry: %s", requestBodies[0], requestBodies[1])
+	if !bytes.Equal(gotBodies[0], gotBodies[1]) {
+		t.Fatalf("retry payload changed:\nfirst: %s\nretry: %s", gotBodies[0], gotBodies[1])
 	}
 }
 
@@ -804,25 +835,30 @@ func TestFreezeRestoredPinRetriesPersistedPayload(t *testing.T) {
 	if err := r.Append(Row{WindowStartUTC: h.Format(time.RFC3339), UserID: 8, DestIP: "198.51.100.8", FactSource: "requested_ip"}); err != nil {
 		t.Fatal(err)
 	}
+	var bodiesMu sync.Mutex
 	var firstRunBodies [][]byte
-	var retryRestarted bool
-	var ackCalls int
+	var retryRestarted atomic.Bool
+	var ackCalls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
 		switch rq.URL.Path {
 		case "/api/v2/diagnostics/dest/slices":
 			body, _ := io.ReadAll(rq.Body)
-			if retryRestarted {
+			if retryRestarted.Load() {
+				bodiesMu.Lock()
 				firstRunBodies = append(firstRunBodies, body)
+				bodiesMu.Unlock()
 				var payload freezeSlicePayload
 				_ = json.Unmarshal(body, &payload)
 				_ = json.NewEncoder(w).Encode(SliceReply{SliceID: 88, HashOK: payload.SHA256 == CanonicalHash(payload.Rows)})
 			} else {
+				bodiesMu.Lock()
 				firstRunBodies = append(firstRunBodies, body)
+				bodiesMu.Unlock()
 				w.WriteHeader(http.StatusServiceUnavailable)
 			}
 		case "/api/v2/diagnostics/dest/commands/32/ack":
-			ackCalls++
-			if !retryRestarted {
+			ackCalls.Add(1)
+			if !retryRestarted.Load() {
 				w.WriteHeader(http.StatusInternalServerError)
 				return
 			}
@@ -838,33 +874,39 @@ func TestFreezeRestoredPinRetriesPersistedPayload(t *testing.T) {
 	if err := c.process(t.Context(), cmd); err == nil {
 		t.Fatal("expected failed terminal ack to retain pin")
 	}
-	if len(firstRunBodies) != 3 || len(r.pinSpecs) != 1 {
-		t.Fatalf("pre-restart attempts=%d pins=%d, want 3 and 1", len(firstRunBodies), len(r.pinSpecs))
+	bodiesMu.Lock()
+	preBodies := append([][]byte(nil), firstRunBodies...)
+	bodiesMu.Unlock()
+	if len(preBodies) != 3 || len(r.pinSpecs) != 1 {
+		t.Fatalf("pre-restart attempts=%d pins=%d, want 3 and 1", len(preBodies), len(r.pinSpecs))
 	}
-	for i := 1; i < len(firstRunBodies); i++ {
-		if !bytes.Equal(firstRunBodies[0], firstRunBodies[i]) {
+	for i := 1; i < len(preBodies); i++ {
+		if !bytes.Equal(preBodies[0], preBodies[i]) {
 			t.Fatalf("pre-restart retry %d changed payload", i)
 		}
 	}
 	persisted, ok := r.PinPayload("32", h, h.Add(time.Hour))
-	if !ok || !bytes.Equal(persisted, firstRunBodies[0]) {
+	if !ok || !bytes.Equal(persisted, preBodies[0]) {
 		t.Fatal("freeze payload was not persisted with the pin")
 	}
 	restarted, err := NewRing(dir, 1, "token")
 	if err != nil {
 		t.Fatal(err)
 	}
-	retryRestarted = true
+	retryRestarted.Store(true)
 	c = NewFreezeClient(server.URL, "token", 1, 1, 1, restarted)
 	c.SetHTTPClient(server.Client())
 	if err := c.process(t.Context(), cmd); err != nil {
 		t.Fatal(err)
 	}
-	if len(firstRunBodies) != 4 || !bytes.Equal(firstRunBodies[0], firstRunBodies[3]) {
-		t.Fatalf("post-restart retry payload differed: first=%s restored=%s", firstRunBodies[0], firstRunBodies[len(firstRunBodies)-1])
+	bodiesMu.Lock()
+	allBodies := append([][]byte(nil), firstRunBodies...)
+	bodiesMu.Unlock()
+	if len(allBodies) != 4 || !bytes.Equal(allBodies[0], allBodies[3]) {
+		t.Fatalf("post-restart retry payload differed: first=%s restored=%s", allBodies[0], allBodies[len(allBodies)-1])
 	}
-	if ackCalls != 2 || len(restarted.pinSpecs) != 0 {
-		t.Fatalf("terminal ack/pin cleanup: ack_calls=%d pins=%d", ackCalls, len(restarted.pinSpecs))
+	if ackCalls.Load() != 2 || len(restarted.pinSpecs) != 0 {
+		t.Fatalf("terminal ack/pin cleanup: ack_calls=%d pins=%d", ackCalls.Load(), len(restarted.pinSpecs))
 	}
 }
 
@@ -874,14 +916,14 @@ func TestFreezeSliceIDWithoutExistingSliceOrHashIsRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := HourStart(time.Now())
-	attempts, failedAcks := 0, 0
+	var attempts, failedAcks atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
 		switch rq.URL.Path {
 		case "/api/v2/diagnostics/dest/slices":
-			attempts++
+			attempts.Add(1)
 			_ = json.NewEncoder(w).Encode(SliceReply{SliceID: 91, HashOK: false})
 		default:
-			failedAcks++
+			failedAcks.Add(1)
 			w.WriteHeader(http.StatusOK)
 		}
 	}))
@@ -892,8 +934,8 @@ func TestFreezeSliceIDWithoutExistingSliceOrHashIsRejected(t *testing.T) {
 	if err := c.process(t.Context(), cmd); err != nil {
 		t.Fatal(err)
 	}
-	if attempts != 3 || failedAcks != 1 {
-		t.Fatalf("unverified slice handling: attempts=%d failed_acks=%d, want 3 and 1", attempts, failedAcks)
+	if attempts.Load() != 3 || failedAcks.Load() != 1 {
+		t.Fatalf("unverified slice handling: attempts=%d failed_acks=%d, want 3 and 1", attempts.Load(), failedAcks.Load())
 	}
 }
 
@@ -903,13 +945,13 @@ func TestFreezeCancelledContextUsesFreshAckContext(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := HourStart(time.Now())
-	acks := 0
+	var acks atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
 		if rq.URL.Path != "/api/v2/diagnostics/dest/commands/34/ack" {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		acks++
+		acks.Add(1)
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer server.Close()
@@ -921,8 +963,8 @@ func TestFreezeCancelledContextUsesFreshAckContext(t *testing.T) {
 	if err := c.process(ctx, cmd); err != nil {
 		t.Fatal(err)
 	}
-	if acks != 1 || len(r.pinSpecs) != 0 {
-		t.Fatalf("cancelled-context terminal ack: acks=%d pins=%d", acks, len(r.pinSpecs))
+	if acks.Load() != 1 || len(r.pinSpecs) != 0 {
+		t.Fatalf("cancelled-context terminal ack: acks=%d pins=%d", acks.Load(), len(r.pinSpecs))
 	}
 }
 
@@ -1273,6 +1315,9 @@ func TestEvidenceQualityMergesByMinimum(t *testing.T) {
 	a.Record(obs)
 	obs.EvidenceQuality = 1
 	a.Record(obs)
+	if len(a.rows) != 1 {
+		t.Fatalf("merged rows=%d, want 1", len(a.rows))
+	}
 	for _, row := range a.rows {
 		if row.EvidenceQuality != 0 {
 			t.Fatalf("quality merged to %d, want minimum 0", row.EvidenceQuality)
