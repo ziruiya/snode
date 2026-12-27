@@ -34,7 +34,7 @@ func TestR2P111RecordRejectsNegativeIDs(t *testing.T) {
 	if err := a.Flush(); err != nil {
 		t.Fatalf("flush after rejected poison observations: %v", err)
 	}
-	rows, err := r.ReadSlice(nil, h, h.Add(time.Hour))
+	rows, err := r.ReadAllSlice(h, h.Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestR2P111FlushDeadLettersPoisonRow(t *testing.T) {
 	if err := a.Flush(); err != nil {
 		t.Fatalf("flush with poison row: %v", err)
 	}
-	rows, err := r.ReadSlice(nil, h, h.Add(time.Hour))
+	rows, err := r.ReadAllSlice(h, h.Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}

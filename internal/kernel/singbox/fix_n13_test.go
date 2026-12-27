@@ -276,8 +276,16 @@ func TestOutboundSettingsReservedStructuralKeysBlocked(t *testing.T) {
 		},
 	}
 	m := outboundConfigToSingbox(oc)
-	if m["proxy_tag"] != "chain-next" {
-		t.Fatalf("structured proxy_tag not applied / settings injection won: %v", m)
+	// Merge note (train-node): R2-P3-024 F-N-13-27 superseded the
+	// proxy_tag key on the sing-box side — the structured field is
+	// emitted as "detour" (sing-box vocabulary); "proxy_tag" was
+	// silently ignored by sing-box. The settings-injection half of
+	// this assertion is unchanged.
+	if m["detour"] != "chain-next" {
+		t.Fatalf("structured proxy_tag not applied as detour / settings injection won: %v", m)
+	}
+	if _, ok := m["proxy_tag"]; ok {
+		t.Fatalf("proxy_tag key must not be emitted on the sing-box side: %v", m)
 	}
 }
 

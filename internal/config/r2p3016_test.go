@@ -43,7 +43,18 @@ func TestR2P3016StandaloneUUIDCaseDedup(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "duplicates") {
 		t.Fatalf("expected duplicate error for case-variant UUIDs, got %v", err)
 	}
-	if err := standaloneCfg([]StandaloneUser{{ID: 1, UUID: "Secret"}, {ID: 2, UUID: "secret"}}).validateStandalone(); err != nil {
+	// Merge note (train-node): the password case runs under a
+	// password protocol (shadowsocks). Under vless the values would
+	// be rejected by R2-P2-014 F-N-05-03 protocol-typed UUID format
+	// validation before dedup is even reached; F-N-05-05 dedup-key
+	// semantics for non-UUID credentials apply to password-type
+	// protocols (see the F-N-05-05 finding text itself).
+	ssCfg := &Config{Standalone: &StandaloneConfig{
+		Enabled: true,
+		Node:    StandaloneNodeConfig{Protocol: "shadowsocks", ServerPort: 443},
+		Users:   []StandaloneUser{{ID: 1, UUID: "Secret"}, {ID: 2, UUID: "secret"}},
+	}}
+	if err := ssCfg.validateStandalone(); err != nil {
 		t.Fatalf("case-distinct non-UUID passwords must not be deduped: %v", err)
 	}
 }

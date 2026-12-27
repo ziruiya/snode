@@ -66,6 +66,12 @@ func TestTranslateWSEventRejectsInvalidCustomOutbounds(t *testing.T) {
 // F-N-05-20: without this check the handlers answered any request, so a
 // client regression that dropped or garbled the token stayed invisible.
 func panelTestTokenOK(r *http.Request) bool {
+	// Merge note (train-node): since R2-P3-035 F-N-24-01 the panel
+	// client sends the token in the X-Machine-Token header instead of
+	// the URL query; the mock accepts the header form as well.
+	if r.Header.Get("X-Machine-Token") == "token" {
+		return true
+	}
 	if r.URL.Query().Get("token") == "token" {
 		return true
 	}

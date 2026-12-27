@@ -91,16 +91,31 @@ func syncDirPath(dir string) error {
 // record shape "%020d-%08d-%08d-%08d.bin". Non-record files in the
 // ring directory (pin state, folded logs, sidecars, temp files)
 // follow other names and must not be fed to record parsers.
+// recordNameHour extracts the hour field from a record file name.
+// reserveRecordName mints names with a fixed-width %020d hour, so
+// the field is exactly the first 20 bytes, sign included. Splitting
+// on "-" instead misreads negative (pre-1970) hours — their names
+// begin with the sign — and classifies such records as non-records:
+// Append accepts and writes them, then every read path skips them
+// forever. (Surfaced by the train merge: R2-P2-029's reserved names
+// meet R2-P3-031's year-1 spill-group hour.)
+func recordNameHour(name string) (int64, bool) {
+	if len(name) <= 20 || name[20] != '-' {
+		return 0, false
+	}
+	unix, err := strconv.ParseInt(name[:20], 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return unix, true
+}
+
 func isRecordName(name string) bool {
 	if !strings.HasSuffix(name, ".bin") {
 		return false
 	}
-	part, _, ok := strings.Cut(name, "-")
-	if !ok {
-		return false
-	}
-	_, err := strconv.ParseInt(part, 10, 64)
-	return err == nil
+	_, ok := recordNameHour(name)
+	return ok
 }
 
 type RingStats struct {
@@ -1822,12 +1837,8 @@ func (r *Ring) readSlice(userIDs []int, start, end time.Time) ([]Row, error) {
 }
 
 func fileInWindow(name string, start, end time.Time) bool {
-	part, _, ok := strings.Cut(name, "-")
+	unix, ok := recordNameHour(name)
 	if !ok {
-		return false
-	}
-	unix, err := strconv.ParseInt(part, 10, 64)
-	if err != nil {
 		return false
 	}
 	ts := time.Unix(unix, 0)
