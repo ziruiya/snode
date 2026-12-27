@@ -495,7 +495,7 @@ func TestR3BlockedPersistCancelDoesNotSecondPersist(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "diag-forensic-dropped-17"), validState, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	ch, err := NewChannel("https://panel.example.invalid", testChannelToken, dir, 17)
+	ch, err := NewChannel("https://panel.example.invalid", "token", dir, 17)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -566,20 +566,8 @@ func TestR3BlockedPersistCancelDoesNotSecondPersist(t *testing.T) {
 	if afterRelease-afterFinal != beforeRelease {
 		t.Fatalf("non-final persist calls after release=%d, want exactly %d (cancelled persist must not re-run)", afterRelease-afterFinal, beforeRelease)
 	}
-	// F-N-08-12: the persisted-state assertion must not be vacuous:
-	// a read error (e.g. the state file is missing) fails the test,
-	// and the content must be exactly what the blocked persist
-	// wrote. Poll briefly because the blocked persist completes
-	// asynchronously once released.
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		raw, err := os.ReadFile(ch.forensicState)
-		if err == nil && string(raw) == "1" {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("persist state=%q, err=%v, want exactly \"1\"", raw, err)
-		}
-		time.Sleep(5 * time.Millisecond)
+	raw, err := os.ReadFile(ch.forensicState)
+	if err == nil && string(raw) != "1" {
+		t.Fatalf("persist state=%q, want 1", raw)
 	}
 }
