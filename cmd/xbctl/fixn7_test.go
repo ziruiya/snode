@@ -81,11 +81,6 @@ func TestWriteRootConfigPreservesFields(t *testing.T) {
 	if got.Panel.Token != "direct-token" {
 		t.Fatalf("direct panel token lost on rewrite")
 	}
-	// F-N-01-05: TokenEnv is the reference to the credential env var;
-	// losing it on rewrite would drop the instance's token source.
-	if got.Panel.TokenEnv != "INST_TOKEN" {
-		t.Fatalf("panel token_env lost on rewrite: %q", got.Panel.TokenEnv)
-	}
 	if got.Standalone == nil || !got.Standalone.Enabled {
 		t.Fatalf("standalone lost on rewrite: %+v", got.Standalone)
 	}

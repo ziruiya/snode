@@ -246,6 +246,11 @@ func TestR2P2011SingleManifestSnapshot(t *testing.T) {
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
+	// Merge contract sync (train-node): P1-09 validateDownloadBase
+	// guard (in downloadFile) refuses plaintext http bases; local test
+	// servers use the same SNODE_ALLOW_INSECURE_DOWNLOAD=1 override as
+	// P1-09's own download tests (main_r2p109_test.go).
+	t.Setenv("SNODE_ALLOW_INSECURE_DOWNLOAD", "1")
 	old := downloadBase
 	downloadBase = srv.URL + "/releases"
 	t.Cleanup(func() { downloadBase = old })
