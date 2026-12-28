@@ -111,7 +111,10 @@ validate_download_base() {
 ACTION="${DEFAULT_ACTION}"
 MODE=""
 PANEL_URL=""
-TOKEN="${SNODE_TOKEN:-}"
+# Token seed (F-P-24-11): XBOARD_NODE_TOKEN -- the env channel the
+# panel machine install command issues -- wins; SNODE_TOKEN is the
+# legacy env fallback; --token argv stays available (deprecated).
+TOKEN="${XBOARD_NODE_TOKEN:-${SNODE_TOKEN:-}}"
 NODE_ID=""
 NODE_TYPE=""
 MACHINE_ID=""
@@ -364,7 +367,7 @@ usage() {
 
   REQUIRED FOR MACHINE MODE:
     --panel, -a       Panel URL
-    --token, -t       Machine token (deprecated: visible in ps/history; prefer SNODE_TOKEN env)
+    --token, -t       Machine token (deprecated: visible in ps/history; prefer XBOARD_NODE_TOKEN env for panel-issued installs, SNODE_TOKEN env otherwise)
     --machine-id      Machine ID
 
   OPTIONAL:
@@ -384,7 +387,7 @@ usage() {
 
   EXAMPLES:
     sudo env SNODE_TOKEN=TOKEN bash install.sh --panel https://panel.example.com --node-id 1
-    sudo env SNODE_TOKEN=TOKEN bash install.sh --panel https://panel.example.com --machine-id 1
+    sudo env XBOARD_NODE_TOKEN=TOKEN bash install.sh --panel https://panel.example.com --machine-id 1
     sudo bash install.sh upgrade
     sudo bash install.sh uninstall --purge --yes
 
