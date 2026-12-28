@@ -4,9 +4,9 @@ import (
 	"context"
 	"testing"
 
-	"github.com/ziruiya/xboard-node/internal/config"
-	"github.com/ziruiya/xboard-node/internal/model"
-	panelapi "github.com/ziruiya/xboard-node/internal/panel"
+	"github.com/ziruiya/snode/internal/config"
+	"github.com/ziruiya/snode/internal/model"
+	panelapi "github.com/ziruiya/snode/internal/panel"
 )
 
 // F-N-05-13: unknown event types must request reconcile + notify.

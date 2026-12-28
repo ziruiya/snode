@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/snode/internal/model"
 )
 
 func TestSpeedTracker_UpdateBuckets(t *testing.T) {

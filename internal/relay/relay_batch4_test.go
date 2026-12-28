@@ -16,8 +16,8 @@ import (
 
 	"github.com/go-gost/x/registry"
 
-	"github.com/ziruiya/xboard-node/internal/config"
-	"github.com/ziruiya/xboard-node/internal/panel"
+	"github.com/ziruiya/snode/internal/config"
+	"github.com/ziruiya/snode/internal/panel"
 )
 
 func batch(code string, seq int64, in int64) panel.RelayTrafficBatch {

@@ -3,7 +3,7 @@ package relay
 import (
 	"sort"
 
-	"github.com/ziruiya/xboard-node/internal/health"
+	"github.com/ziruiya/snode/internal/health"
 )
 
 // HealthSnapshot exposes the effective per-rule targets for the

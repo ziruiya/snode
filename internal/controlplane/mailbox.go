@@ -3,7 +3,7 @@ package controlplane
 import (
 	"sync"
 
-	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/snode/internal/model"
 )
 
 // MailboxState is the coalesced snapshot drained from a NodeMailbox.

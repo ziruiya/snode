@@ -1,4 +1,4 @@
-# xboard-node
+# snode
 
 Node backend. Supports `sing-box` / `xray-core` dual kernels.
 
@@ -19,18 +19,18 @@ Node backend. Supports `sing-box` / `xray-core` dual kernels.
 ```bash
 docker run -d --restart=always --network=host \
   -e PANEL_URL=https://panel.com -e PANEL_TOKEN=TOKEN -e PANEL_NODE_ID=1 \
-  ghcr.io/ziruiya/xboard-node:latest
+  ghcr.io/ziruiya/snode:latest
 ```
 
 ### Installer (Linux systemd)
 
 ```bash
 # Node mode
-curl -fsSL https://raw.githubusercontent.com/ziruiya/xboard-node/main/install.sh | \
+curl -fsSL https://raw.githubusercontent.com/ziruiya/snode/main/install.sh | \
   sudo bash -s -- --mode node --panel https://panel.example.com --token TOKEN --node-id 1
 
 # Machine mode
-curl -fsSL https://raw.githubusercontent.com/ziruiya/xboard-node/main/install.sh | \
+curl -fsSL https://raw.githubusercontent.com/ziruiya/snode/main/install.sh | \
   sudo bash -s -- --mode machine --panel https://panel.example.com --token TOKEN --machine-id 1
 
 ## sctl

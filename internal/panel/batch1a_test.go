@@ -18,8 +18,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/ziruiya/xboard-node/internal/config"
-	"github.com/ziruiya/xboard-node/internal/nlog"
+	"github.com/ziruiya/snode/internal/config"
+	"github.com/ziruiya/snode/internal/nlog"
 )
 
 type batch1aRoundTrip func(*http.Request) (*http.Response, error)

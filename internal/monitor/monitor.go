@@ -11,7 +11,7 @@ import (
 	"github.com/shirou/gopsutil/v4/load"
 	"github.com/shirou/gopsutil/v4/mem"
 	"github.com/shirou/gopsutil/v4/net"
-	"github.com/ziruiya/xboard-node/internal/nlog"
+	"github.com/ziruiya/snode/internal/nlog"
 )
 
 var startTime = time.Now()

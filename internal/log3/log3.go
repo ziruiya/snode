@@ -23,7 +23,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ziruiya/xboard-node/internal/nlog"
+	"github.com/ziruiya/snode/internal/nlog"
 )
 
 const (

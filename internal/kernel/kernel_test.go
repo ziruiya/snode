@@ -3,7 +3,7 @@ package kernel
 import (
 	"testing"
 
-	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/snode/internal/model"
 )
 
 // A credential rotation (same ID, new UUID) must appear in

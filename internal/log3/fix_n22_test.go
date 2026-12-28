@@ -9,7 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/ziruiya/xboard-node/internal/nlog"
+	"github.com/ziruiya/snode/internal/nlog"
 )
 
 type lockedBuffer struct {

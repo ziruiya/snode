@@ -10,7 +10,7 @@ import (
 
 	connlimiter "github.com/go-gost/core/limiter/conn"
 
-	"github.com/ziruiya/xboard-node/internal/panel"
+	"github.com/ziruiya/snode/internal/panel"
 )
 
 // ─── F-N-25-14: ack POST must not run under m.mu, and must time out ───

@@ -4,9 +4,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/ziruiya/xboard-node/internal/config"
-	"github.com/ziruiya/xboard-node/internal/controlplane"
-	"github.com/ziruiya/xboard-node/internal/panel"
+	"github.com/ziruiya/snode/internal/config"
+	"github.com/ziruiya/snode/internal/controlplane"
+	"github.com/ziruiya/snode/internal/panel"
 )
 
 func TestBatch1AWSDiscoveryCoalescesOnMainLoop(t *testing.T) {

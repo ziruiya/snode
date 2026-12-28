@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/ziruiya/xboard-node/internal/config"
+	"github.com/ziruiya/snode/internal/config"
 )
 
 // F-N-24-01: GET auth token must travel in the X-Machine-Token header,

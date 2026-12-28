@@ -26,8 +26,8 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/ziruiya/xboard-node/internal/config"
-	"github.com/ziruiya/xboard-node/internal/httpua"
+	"github.com/ziruiya/snode/internal/config"
+	"github.com/ziruiya/snode/internal/httpua"
 	"gopkg.in/yaml.v3"
 )
 
@@ -79,7 +79,7 @@ var (
 	// be https (an http:// override needs the explicit
 	// SNODE_ALLOW_INSECURE_DOWNLOAD=1 opt-in), and redirects may not
 	// downgrade https to http (see downloadHTTPClient).
-	downloadBase = "https://github.com/ziruiya/xboard-node/releases"
+	downloadBase = "https://github.com/ziruiya/snode/releases"
 )
 
 // effectiveDownloadBase returns SNODE_DOWNLOAD_BASE when set,
@@ -291,7 +291,7 @@ func loadRootConfigLenient(path string) (*config.RootConfig, error) {
 }
 
 // effectiveHealthPort mirrors the node runtime: the health listener is
-// started for the FIRST normalised instance only (cmd/xboard-node
+// started for the FIRST normalised instance only (cmd/snode
 // main.go startHealth on instances[0]); a legacy single-instance config
 // resolves to its top-level health_port through the same path.
 func effectiveHealthPort(root *config.RootConfig) (int, error) {

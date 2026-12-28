@@ -5,7 +5,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/ziruiya/xboard-node/internal/config"
+	"github.com/ziruiya/snode/internal/config"
 )
 
 // F-N-01-101 regression: when a reload snapshot is already pending, a

@@ -26,10 +26,10 @@ import (
 
 	"github.com/caddyserver/certmagic"
 
-	"github.com/ziruiya/xboard-node/internal/cert/dnsproviders"
-	"github.com/ziruiya/xboard-node/internal/config"
-	"github.com/ziruiya/xboard-node/internal/kernel"
-	"github.com/ziruiya/xboard-node/internal/nlog"
+	"github.com/ziruiya/snode/internal/cert/dnsproviders"
+	"github.com/ziruiya/snode/internal/config"
+	"github.com/ziruiya/snode/internal/kernel"
+	"github.com/ziruiya/snode/internal/nlog"
 )
 
 // Manager handles TLS certificate lifecycle.

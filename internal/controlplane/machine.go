@@ -4,10 +4,10 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/ziruiya/xboard-node/internal/config"
-	"github.com/ziruiya/xboard-node/internal/model"
-	"github.com/ziruiya/xboard-node/internal/nlog"
-	"github.com/ziruiya/xboard-node/internal/panel"
+	"github.com/ziruiya/snode/internal/config"
+	"github.com/ziruiya/snode/internal/model"
+	"github.com/ziruiya/snode/internal/nlog"
+	"github.com/ziruiya/snode/internal/panel"
 )
 
 // MachinePanelControlPlane implements ControlPlane for a single node running

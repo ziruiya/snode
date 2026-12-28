@@ -7,9 +7,9 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/ziruiya/xboard-node/internal/config"
-	"github.com/ziruiya/xboard-node/internal/controlplane"
-	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/snode/internal/config"
+	"github.com/ziruiya/snode/internal/controlplane"
+	"github.com/ziruiya/snode/internal/model"
 )
 
 func assertWSUsers(t *testing.T, s *Service, wantRevision uint64, wantUsers []model.UserSpec) {

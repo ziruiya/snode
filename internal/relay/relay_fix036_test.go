@@ -10,7 +10,7 @@ import (
 
 	xconfig "github.com/go-gost/x/config"
 
-	"github.com/ziruiya/xboard-node/internal/panel"
+	"github.com/ziruiya/snode/internal/panel"
 )
 
 func fix036ServiceCfg(name, handlerType string) *xconfig.ServiceConfig {

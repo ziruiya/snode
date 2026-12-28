@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ziruiya/xboard-node/internal/config"
+	"github.com/ziruiya/snode/internal/config"
 )
 
 // F-N-03-11: parseMemLimit must reject trailing garbage, negatives and

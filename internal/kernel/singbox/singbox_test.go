@@ -10,7 +10,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	singM "github.com/sagernet/sing/common/metadata"
-	"github.com/ziruiya/xboard-node/internal/config"
+	"github.com/ziruiya/snode/internal/config"
 	"golang.org/x/time/rate"
 )
 

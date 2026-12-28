@@ -1,7 +1,7 @@
 package kernel
 
 import (
-	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/snode/internal/model"
 )
 
 func NeedsGeoIPRules(rules []model.CustomRouteRule) bool {

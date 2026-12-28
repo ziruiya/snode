@@ -15,7 +15,7 @@ import (
 	"github.com/xtls/xray-core/common/uuid"
 	"github.com/xtls/xray-core/proxy/vmess"
 
-	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/snode/internal/model"
 )
 
 // fakeUserManager mimics xray's UserManager semantics: one account

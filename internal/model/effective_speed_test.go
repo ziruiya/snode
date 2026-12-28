@@ -3,7 +3,7 @@ package model
 import (
 	"testing"
 
-	"github.com/ziruiya/xboard-node/internal/panel"
+	"github.com/ziruiya/snode/internal/panel"
 )
 
 // SB-GOV G1: unit consistency of the speed_limit_bps field — bytes/sec

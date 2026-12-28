@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ziruiya/xboard-node/internal/nlog"
+	"github.com/ziruiya/snode/internal/nlog"
 )
 
 // F-N-12-08: post must drain the response body before Close, or the

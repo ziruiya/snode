@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ziruiya/xboard-node/internal/nlog"
+	"github.com/ziruiya/snode/internal/nlog"
 	"golang.org/x/term"
 	"gopkg.in/yaml.v3"
 )

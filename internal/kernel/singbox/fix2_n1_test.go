@@ -16,7 +16,7 @@ package singbox
 import (
 	"testing"
 
-	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/snode/internal/model"
 )
 
 func fix2N1IndexOfOutbound(rules []M, outbound string, cidr string) int {

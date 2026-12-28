@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ziruiya/xboard-node/internal/config"
+	"github.com/ziruiya/snode/internal/config"
 )
 
 func generateRSAPair(t *testing.T, bits int, notBefore, notAfter time.Time) (certPEM, keyPEM []byte) {

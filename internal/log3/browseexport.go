@@ -21,8 +21,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/ziruiya/xboard-node/internal/httpua"
-	"github.com/ziruiya/xboard-node/internal/nlog"
+	"github.com/ziruiya/snode/internal/httpua"
+	"github.com/ziruiya/snode/internal/nlog"
 )
 
 // BrowseLog hourly exporter (design SS5): folds one sealed hour of

@@ -10,10 +10,10 @@ import (
 	"strings"
 
 	"github.com/go-viper/mapstructure/v2"
-	"github.com/ziruiya/xboard-node/internal/config"
-	"github.com/ziruiya/xboard-node/internal/kernel"
-	"github.com/ziruiya/xboard-node/internal/model"
-	"github.com/ziruiya/xboard-node/internal/nlog"
+	"github.com/ziruiya/snode/internal/config"
+	"github.com/ziruiya/snode/internal/kernel"
+	"github.com/ziruiya/snode/internal/model"
+	"github.com/ziruiya/snode/internal/nlog"
 )
 
 // M is a shorthand for building JSON-like maps

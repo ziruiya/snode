@@ -26,7 +26,7 @@ import (
 	statswrapper "github.com/go-gost/x/observer/stats/wrapper"
 	xservice "github.com/go-gost/x/service"
 
-	"github.com/ziruiya/xboard-node/internal/panel"
+	"github.com/ziruiya/snode/internal/panel"
 )
 
 type batch5Panel struct {

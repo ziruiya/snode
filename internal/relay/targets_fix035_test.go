@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ziruiya/xboard-node/internal/panel"
+	"github.com/ziruiya/snode/internal/panel"
 )
 
 // F-N-26-16 regression: net.InterfaceAddrs may return *net.IPAddr

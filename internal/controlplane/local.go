@@ -4,8 +4,8 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/ziruiya/xboard-node/internal/config"
-	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/snode/internal/config"
+	"github.com/ziruiya/snode/internal/model"
 )
 
 type LocalControlPlane struct {

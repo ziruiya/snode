@@ -17,9 +17,9 @@ import (
 	"github.com/sagernet/sing/protocol/socks"
 	"github.com/sagernet/sing/protocol/socks/socks5"
 
-	"github.com/ziruiya/xboard-node/internal/config"
-	"github.com/ziruiya/xboard-node/internal/kernel"
-	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/snode/internal/config"
+	"github.com/ziruiya/snode/internal/kernel"
+	"github.com/ziruiya/snode/internal/model"
 )
 
 // listenOrSkip is the single listen-failure policy for this file

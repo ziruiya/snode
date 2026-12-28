@@ -3,7 +3,7 @@ package controlplane
 import (
 	"context"
 
-	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/snode/internal/model"
 )
 
 type EventType string

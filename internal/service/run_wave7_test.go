@@ -6,10 +6,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ziruiya/xboard-node/internal/config"
-	"github.com/ziruiya/xboard-node/internal/controlplane"
-	"github.com/ziruiya/xboard-node/internal/model"
-	"github.com/ziruiya/xboard-node/internal/tracker"
+	"github.com/ziruiya/snode/internal/config"
+	"github.com/ziruiya/snode/internal/controlplane"
+	"github.com/ziruiya/snode/internal/model"
+	"github.com/ziruiya/snode/internal/tracker"
 )
 
 // F-N-27-14-Run (wave7-t2c, ex R2-P3-038 escalation): drive the REAL

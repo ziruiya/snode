@@ -3,7 +3,7 @@ package kernel
 import (
 	"strings"
 
-	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/snode/internal/model"
 )
 
 // geoPrefixed reports whether value carries the given geo prefix

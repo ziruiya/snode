@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/snode/internal/model"
 )
 
 // SB-GOV G1: the governance speed_limit_bps field (bytes/sec) takes

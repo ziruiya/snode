@@ -31,8 +31,8 @@ import (
 	singJSON "github.com/sagernet/sing/common/json"
 	singM "github.com/sagernet/sing/common/metadata"
 
-	"github.com/ziruiya/xboard-node/internal/log3"
-	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/snode/internal/log3"
+	"github.com/ziruiya/snode/internal/model"
 )
 
 type fixN5Flow struct {

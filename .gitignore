@@ -1,6 +1,8 @@
 # Binaries
-/xboard-node
-/xboard-node-linux-*
+/snode
+/snode-linux-*
+/sctl
+/sctl-linux-*
 *.exe
 
 # Config files (may contain secrets)
@@ -29,8 +31,8 @@ internal/kernel/singbox/config_bench_test.go
 internal/kernel/xray/config_bench_test.go
 internal/service/service_bench_test.go
 internal/tracker/tracker_bench_test.go
-cmd/xboard-node-bench-compare
-cmd/xboard-node-bench
+cmd/snode-bench-compare
+cmd/snode-bench
 .env
 # Development/test run logs (not source; FP-N/NEW-N-02)
 rd*-logs/

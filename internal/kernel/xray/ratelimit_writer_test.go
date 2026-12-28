@@ -8,8 +8,8 @@ import (
 	"github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/common/buf"
 	featurebandwidth "github.com/xtls/xray-core/features/bandwidth"
-	"github.com/ziruiya/xboard-node/internal/limiter"
-	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/snode/internal/limiter"
+	"github.com/ziruiya/snode/internal/model"
 )
 
 type countingBufWriter struct{ bytes int64 }

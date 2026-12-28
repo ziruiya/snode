@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ziruiya/xboard-node/internal/config"
+	"github.com/ziruiya/snode/internal/config"
 )
 
 // generatePairWithValidity returns a self-signed cert/key PEM pair whose

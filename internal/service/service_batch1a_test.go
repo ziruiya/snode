@@ -6,10 +6,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ziruiya/xboard-node/internal/config"
-	"github.com/ziruiya/xboard-node/internal/controlplane"
-	"github.com/ziruiya/xboard-node/internal/kernel"
-	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/snode/internal/config"
+	"github.com/ziruiya/snode/internal/controlplane"
+	"github.com/ziruiya/snode/internal/kernel"
+	"github.com/ziruiya/snode/internal/model"
 )
 
 // batch1aPollSource is a poll-only controlplane.Source fixture.

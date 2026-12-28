@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ziruiya/xboard-node/internal/controlplane"
-	"github.com/ziruiya/xboard-node/internal/tracker"
+	"github.com/ziruiya/snode/internal/controlplane"
+	"github.com/ziruiya/snode/internal/tracker"
 )
 
 // batch2bReports is a recording controlplane Source+Sink fixture.

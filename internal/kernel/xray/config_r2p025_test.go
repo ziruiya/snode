@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ziruiya/xboard-node/internal/kernel"
-	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/snode/internal/kernel"
+	"github.com/ziruiya/snode/internal/model"
 )
 
 // R2-P2-025 / F-N-16-23: the private-range block must cover the ranges

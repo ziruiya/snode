@@ -11,17 +11,17 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ziruiya/xboard-node/internal/config"
-	"github.com/ziruiya/xboard-node/internal/controlplane"
-	"github.com/ziruiya/xboard-node/internal/diagnostics"
-	"github.com/ziruiya/xboard-node/internal/health"
-	"github.com/ziruiya/xboard-node/internal/jitter"
-	"github.com/ziruiya/xboard-node/internal/model"
-	"github.com/ziruiya/xboard-node/internal/monitor"
-	"github.com/ziruiya/xboard-node/internal/nlog"
-	"github.com/ziruiya/xboard-node/internal/panel"
-	"github.com/ziruiya/xboard-node/internal/relay"
-	"github.com/ziruiya/xboard-node/internal/service"
+	"github.com/ziruiya/snode/internal/config"
+	"github.com/ziruiya/snode/internal/controlplane"
+	"github.com/ziruiya/snode/internal/diagnostics"
+	"github.com/ziruiya/snode/internal/health"
+	"github.com/ziruiya/snode/internal/jitter"
+	"github.com/ziruiya/snode/internal/model"
+	"github.com/ziruiya/snode/internal/monitor"
+	"github.com/ziruiya/snode/internal/nlog"
+	"github.com/ziruiya/snode/internal/panel"
+	"github.com/ziruiya/snode/internal/relay"
+	"github.com/ziruiya/snode/internal/service"
 )
 
 // nodeHandle tracks a running node service.

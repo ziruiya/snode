@@ -3,7 +3,7 @@ package service
 import (
 	"testing"
 
-	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/snode/internal/model"
 )
 
 // SB-GOV G1: a governance-only change (speed_limit_bps appears or is

@@ -1,4 +1,4 @@
-module github.com/ziruiya/xboard-node
+module github.com/ziruiya/snode
 
 go 1.26.3
 

@@ -4,8 +4,8 @@ import (
 	"testing"
 
 	featurebandwidth "github.com/xtls/xray-core/features/bandwidth"
-	"github.com/ziruiya/xboard-node/internal/limiter"
-	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/snode/internal/limiter"
+	"github.com/ziruiya/snode/internal/model"
 	"golang.org/x/time/rate"
 )
 

@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ziruiya/xboard-node/internal/config"
-	panelapi "github.com/ziruiya/xboard-node/internal/panel"
+	"github.com/ziruiya/snode/internal/config"
+	panelapi "github.com/ziruiya/snode/internal/panel"
 )
 
 // F-N-05-08: nil config must be an error, not a panic.

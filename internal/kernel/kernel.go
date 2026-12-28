@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"sort"
 
-	"github.com/ziruiya/xboard-node/internal/model"
-	"github.com/ziruiya/xboard-node/internal/nlog"
+	"github.com/ziruiya/snode/internal/model"
+	"github.com/ziruiya/snode/internal/nlog"
 	"golang.org/x/time/rate"
 )
 

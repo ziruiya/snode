@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ziruiya/xboard-node/internal/panel"
+	"github.com/ziruiya/snode/internal/panel"
 )
 
 // relayLookupNetIP resolves a target hostname. It is a package-level

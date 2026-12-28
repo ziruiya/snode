@@ -17,11 +17,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ziruiya/xboard-node/internal/config"
-	"github.com/ziruiya/xboard-node/internal/machine"
-	"github.com/ziruiya/xboard-node/internal/nlog"
-	"github.com/ziruiya/xboard-node/internal/relay"
-	"github.com/ziruiya/xboard-node/internal/service"
+	"github.com/ziruiya/snode/internal/config"
+	"github.com/ziruiya/snode/internal/machine"
+	"github.com/ziruiya/snode/internal/nlog"
+	"github.com/ziruiya/snode/internal/relay"
+	"github.com/ziruiya/snode/internal/service"
 )
 
 var (

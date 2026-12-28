@@ -19,7 +19,7 @@ RUN CGO_ENABLED=0 go build -ldflags "-s -w \
     -X main.version=$(git describe --tags --always --dirty 2>/dev/null || echo dev) \
     -X main.buildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     -tags "with_quic with_utls with_wireguard with_acme with_clash_api" \
-    -o snode ./cmd/xboard-node
+    -o snode ./cmd/snode
 
 # Runtime stage — sing-box & xray-core are embedded as Go libraries
 FROM alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc

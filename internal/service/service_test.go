@@ -6,11 +6,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ziruiya/xboard-node/internal/cert"
-	"github.com/ziruiya/xboard-node/internal/config"
-	"github.com/ziruiya/xboard-node/internal/kernel"
-	"github.com/ziruiya/xboard-node/internal/limiter"
-	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/snode/internal/cert"
+	"github.com/ziruiya/snode/internal/config"
+	"github.com/ziruiya/snode/internal/kernel"
+	"github.com/ziruiya/snode/internal/limiter"
+	"github.com/ziruiya/snode/internal/model"
 	"golang.org/x/time/rate"
 )
 

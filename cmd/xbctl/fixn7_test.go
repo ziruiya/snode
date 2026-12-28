@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ziruiya/xboard-node/internal/config"
+	"github.com/ziruiya/snode/internal/config"
 )
 
 // F-N-01-46/47/48/51/52 regression: writeRootConfig must round-trip the
@@ -18,7 +18,7 @@ func TestWriteRootConfigPreservesFields(t *testing.T) {
 	root := &config.RootConfig{}
 	root.Config.HealthPort = 65530
 	root.Config.Log3 = config.Log3Config{DataDir: "/var/log3"}
-	root.Config.Kernel = config.KernelConfig{Type: "singbox", LogLevel: "warn", ConfigDir: "/etc/xboard-node", GeoDataDir: "/geo", CustomConfig: "/custom.json"}
+	root.Config.Kernel = config.KernelConfig{Type: "singbox", LogLevel: "warn", ConfigDir: "/etc/snode", GeoDataDir: "/geo", CustomConfig: "/custom.json"}
 	inst := config.Config{
 		InstanceID: "inst-1",
 		HealthPort: 65531,
@@ -30,7 +30,7 @@ func TestWriteRootConfigPreservesFields(t *testing.T) {
 	// (F-N-02-29, wave-7 track-3) makes the environment the sole
 	// source and the inline token is omitted on rewrite instead.
 	inst.Panel.NodeID = 7
-	inst.Kernel = config.KernelConfig{Type: "singbox", ConfigDir: "/etc/xboard-node/instances/inst-1"}
+	inst.Kernel = config.KernelConfig{Type: "singbox", ConfigDir: "/etc/snode/instances/inst-1"}
 	inst.Standalone = &config.StandaloneConfig{Enabled: true}
 	root.Instances = []config.Config{inst}
 	if err := writeRootConfig(path, root); err != nil {
@@ -57,7 +57,7 @@ func TestWriteRootConfigPreservesFields(t *testing.T) {
 	if loaded.Log3.DataDir != "/var/log3" {
 		t.Fatalf("top-level log3 lost: %+v", loaded.Log3)
 	}
-	if loaded.Kernel.Type != "singbox" || loaded.Kernel.LogLevel != "warn" || loaded.Kernel.ConfigDir != "/etc/xboard-node" || loaded.Kernel.GeoDataDir != "/geo" || loaded.Kernel.CustomConfig != "/custom.json" {
+	if loaded.Kernel.Type != "singbox" || loaded.Kernel.LogLevel != "warn" || loaded.Kernel.ConfigDir != "/etc/snode" || loaded.Kernel.GeoDataDir != "/geo" || loaded.Kernel.CustomConfig != "/custom.json" {
 		t.Fatalf("shared kernel fields lost: %+v", loaded.Kernel)
 	}
 	// F-N-01-08: assert the instance count first so a lost instance
@@ -75,7 +75,7 @@ func TestWriteRootConfigPreservesFields(t *testing.T) {
 	if got.Panel.NodeID != 7 {
 		t.Fatalf("instance panel node_id lost: %d", got.Panel.NodeID)
 	}
-	if got.Kernel.Type != "singbox" || got.Kernel.ConfigDir != "/etc/xboard-node/instances/inst-1" {
+	if got.Kernel.Type != "singbox" || got.Kernel.ConfigDir != "/etc/snode/instances/inst-1" {
 		t.Fatalf("instance kernel fields lost: %+v", got.Kernel)
 	}
 	if got.Panel.Token != "direct-token" {

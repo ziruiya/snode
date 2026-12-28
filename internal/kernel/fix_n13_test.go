@@ -3,7 +3,7 @@ package kernel
 import (
 	"testing"
 
-	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/snode/internal/model"
 )
 
 // F-N-13-13: ComputeHash must be stable for identical input and

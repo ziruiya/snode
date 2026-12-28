@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	"github.com/ziruiya/xboard-node/internal/kernel"
-	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/snode/internal/kernel"
+	"github.com/ziruiya/snode/internal/model"
 )
 
 // F-N-26-23: the material hash must be domain-separated — shifting

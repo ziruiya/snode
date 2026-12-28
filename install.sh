@@ -32,7 +32,7 @@ DEFAULT_ACTION="install"
 DEFAULT_RELEASE_VERSION="latest"
 DEFAULT_LOG_LEVEL="info"
 DEFAULT_KERNEL_LOG_LEVEL="warn"
-DEFAULT_DOWNLOAD_BASE="https://github.com/ziruiya/xboard-node/releases"
+DEFAULT_DOWNLOAD_BASE="https://github.com/ziruiya/snode/releases"
 # Pre-rename install layout, recognised only for migration.
 LEGACY_INSTALL_ROOT="/etc/xboard-node"
 LEGACY_BINARY_PATH="/usr/local/bin/xboard-node"

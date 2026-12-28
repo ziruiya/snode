@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ziruiya/xboard-node/internal/nlog"
+	"github.com/ziruiya/snode/internal/nlog"
 )
 
 // F-N-19-01: a ring row whose WindowStartUTC does not parse must not

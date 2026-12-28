@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	log3pkg "github.com/ziruiya/xboard-node/internal/log3"
+	log3pkg "github.com/ziruiya/snode/internal/log3"
 )
 
 func TestJointRingAndFreezeFlow(t *testing.T) {

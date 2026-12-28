@@ -3,8 +3,8 @@ package limiter
 import (
 	"sync"
 
-	"github.com/ziruiya/xboard-node/internal/model"
-	"github.com/ziruiya/xboard-node/internal/nlog"
+	"github.com/ziruiya/snode/internal/model"
+	"github.com/ziruiya/snode/internal/nlog"
 )
 
 // Limiter enforces per-user device limits and detects removed users.

@@ -3,8 +3,8 @@ package model
 import (
 	"testing"
 
-	"github.com/ziruiya/xboard-node/internal/config"
-	"github.com/ziruiya/xboard-node/internal/panel"
+	"github.com/ziruiya/snode/internal/config"
+	"github.com/ziruiya/snode/internal/panel"
 )
 
 // F-N-23-01: CIDR and domain matchers must be content-validated.

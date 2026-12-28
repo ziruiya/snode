@@ -125,15 +125,15 @@ func TestParseSHA256SUMS(t *testing.T) {
 
 func TestChecksumsURLLayout(t *testing.T) {
 	old := downloadBase
-	downloadBase = "https://github.com/ziruiya/xboard-node/releases"
+	downloadBase = "https://github.com/ziruiya/snode/releases"
 	t.Cleanup(func() { downloadBase = old })
-	if got := checksumsURL("latest"); got != "https://github.com/ziruiya/xboard-node/releases/latest/download/SHA256SUMS" {
+	if got := checksumsURL("latest"); got != "https://github.com/ziruiya/snode/releases/latest/download/SHA256SUMS" {
 		t.Fatalf("latest checksums URL = %s", got)
 	}
-	if got := checksumsURL("v1.2.3"); got != "https://github.com/ziruiya/xboard-node/releases/download/v1.2.3/SHA256SUMS" {
+	if got := checksumsURL("v1.2.3"); got != "https://github.com/ziruiya/snode/releases/download/v1.2.3/SHA256SUMS" {
 		t.Fatalf("versioned checksums URL = %s", got)
 	}
-	if !strings.HasPrefix(resolveDownloadURL("sctl-linux-amd64", "latest"), "https://github.com/ziruiya/xboard-node/releases/") {
+	if !strings.HasPrefix(resolveDownloadURL("sctl-linux-amd64", "latest"), "https://github.com/ziruiya/snode/releases/") {
 		t.Fatalf("download base is not the first-party repo: %s", resolveDownloadURL("sctl-linux-amd64", "latest"))
 	}
 }

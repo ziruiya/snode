@@ -3,7 +3,7 @@ package model
 import (
 	"testing"
 
-	"github.com/ziruiya/xboard-node/internal/config"
+	"github.com/ziruiya/snode/internal/config"
 )
 
 func TestNodeSpecFromStandalone(t *testing.T) {

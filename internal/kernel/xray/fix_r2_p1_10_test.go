@@ -31,7 +31,7 @@ import (
 	routingsession "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/infra/conf"
 
-	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/snode/internal/model"
 )
 
 // r2p110DNS is a static dns.Client: LookupIP answers from a table.

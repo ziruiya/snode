@@ -3,7 +3,7 @@ package model
 import (
 	"fmt"
 
-	"github.com/ziruiya/xboard-node/internal/config"
+	"github.com/ziruiya/snode/internal/config"
 )
 
 func NodeSpecFromStandalone(cfg *config.Config) *NodeSpec {

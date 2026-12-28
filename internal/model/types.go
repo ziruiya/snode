@@ -1,6 +1,6 @@
 package model
 
-import "github.com/ziruiya/xboard-node/internal/config"
+import "github.com/ziruiya/snode/internal/config"
 
 type NodeSpec struct {
 	Protocol        string

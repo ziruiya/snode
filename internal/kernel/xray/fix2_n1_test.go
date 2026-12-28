@@ -14,7 +14,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/snode/internal/model"
 )
 
 // fix2N1IPMatches mirrors Xray field-rule evaluation for the ip/port

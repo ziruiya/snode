@@ -23,12 +23,12 @@ import (
 	"github.com/sagernet/sing/service/filemanager"
 	"golang.org/x/time/rate"
 
-	"github.com/ziruiya/xboard-node/internal/config"
-	"github.com/ziruiya/xboard-node/internal/diagnostics"
-	"github.com/ziruiya/xboard-node/internal/kernel"
-	"github.com/ziruiya/xboard-node/internal/log3"
-	"github.com/ziruiya/xboard-node/internal/model"
-	"github.com/ziruiya/xboard-node/internal/nlog"
+	"github.com/ziruiya/snode/internal/config"
+	"github.com/ziruiya/snode/internal/diagnostics"
+	"github.com/ziruiya/snode/internal/kernel"
+	"github.com/ziruiya/snode/internal/log3"
+	"github.com/ziruiya/snode/internal/model"
+	"github.com/ziruiya/snode/internal/nlog"
 )
 
 // drainTimeout is how long stop() waits for in-flight connections to finish

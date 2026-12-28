@@ -54,8 +54,8 @@ import (
 	_ "github.com/go-gost/x/listener/tcp"
 	_ "github.com/go-gost/x/listener/udp"
 
-	"github.com/ziruiya/xboard-node/internal/nlog"
-	"github.com/ziruiya/xboard-node/internal/panel"
+	"github.com/ziruiya/snode/internal/nlog"
+	"github.com/ziruiya/snode/internal/panel"
 )
 
 const (

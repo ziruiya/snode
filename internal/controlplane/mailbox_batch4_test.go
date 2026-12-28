@@ -6,7 +6,7 @@ package controlplane
 import (
 	"testing"
 
-	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/snode/internal/model"
 )
 
 func TestSyncBaselinePreservesExplicitEmptySnapshot(t *testing.T) {

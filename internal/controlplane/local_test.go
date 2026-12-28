@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/ziruiya/xboard-node/internal/config"
+	"github.com/ziruiya/snode/internal/config"
 )
 
 func TestLocalControlPlaneInitial(t *testing.T) {

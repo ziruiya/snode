@@ -7,7 +7,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/ziruiya/xboard-node/internal/nlog"
+	"github.com/ziruiya/snode/internal/nlog"
 	"gopkg.in/yaml.v3"
 )
 

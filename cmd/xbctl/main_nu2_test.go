@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ziruiya/xboard-node/internal/config"
+	"github.com/ziruiya/snode/internal/config"
 )
 
 // NU-2 regression suite: xbctl config-rewrite integrity batch

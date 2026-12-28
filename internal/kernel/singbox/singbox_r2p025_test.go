@@ -3,7 +3,7 @@ package singbox
 import (
 	"testing"
 
-	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/snode/internal/model"
 )
 
 // R2-P2-025 / F-N-16-02: AddUsers must honour a credential rotation —

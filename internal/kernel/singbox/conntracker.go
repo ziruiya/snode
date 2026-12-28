@@ -19,9 +19,9 @@ import (
 	"golang.org/x/net/dns/dnsmessage"
 	"golang.org/x/time/rate"
 
-	"github.com/ziruiya/xboard-node/internal/diagnostics"
-	"github.com/ziruiya/xboard-node/internal/log3"
-	"github.com/ziruiya/xboard-node/internal/nlog"
+	"github.com/ziruiya/snode/internal/diagnostics"
+	"github.com/ziruiya/snode/internal/log3"
+	"github.com/ziruiya/snode/internal/nlog"
 )
 
 // ─── Per-user statistics ────────────────────────────────────────────────────

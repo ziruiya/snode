@@ -7,9 +7,9 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/ziruiya/xboard-node/internal/kernel"
-	"github.com/ziruiya/xboard-node/internal/model"
-	"github.com/ziruiya/xboard-node/internal/nlog"
+	"github.com/ziruiya/snode/internal/kernel"
+	"github.com/ziruiya/snode/internal/model"
+	"github.com/ziruiya/snode/internal/nlog"
 )
 
 // reloadDebounceWindow is the coalescing window for ordinary config

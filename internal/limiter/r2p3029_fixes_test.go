@@ -3,7 +3,7 @@ package limiter
 import (
 	"testing"
 
-	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/snode/internal/model"
 	"golang.org/x/time/rate"
 )
 

@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/snode/internal/model"
 )
 
 // F-N-13-04/F-N-13-08: geo prefix detection is case-insensitive and

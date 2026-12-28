@@ -18,8 +18,8 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/ziruiya/xboard-node/internal/httpua"
-	"github.com/ziruiya/xboard-node/internal/jitter"
+	"github.com/ziruiya/snode/internal/httpua"
+	"github.com/ziruiya/snode/internal/jitter"
 )
 
 const (

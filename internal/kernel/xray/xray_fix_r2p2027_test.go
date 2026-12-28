@@ -18,9 +18,9 @@ import (
 	"github.com/xtls/xray-core/proxy/shadowsocks"
 	"golang.org/x/time/rate"
 
-	"github.com/ziruiya/xboard-node/internal/config"
-	"github.com/ziruiya/xboard-node/internal/kernel"
-	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/snode/internal/config"
+	"github.com/ziruiya/snode/internal/kernel"
+	"github.com/ziruiya/snode/internal/model"
 )
 
 // F-N-18-01: a missing LimitDispatcher must be an explicit error,

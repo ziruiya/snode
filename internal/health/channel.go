@@ -9,9 +9,9 @@ import (
 	"net/url"
 	"time"
 
-	"github.com/ziruiya/xboard-node/internal/httpua"
-	"github.com/ziruiya/xboard-node/internal/jitter"
-	"github.com/ziruiya/xboard-node/internal/nlog"
+	"github.com/ziruiya/snode/internal/httpua"
+	"github.com/ziruiya/snode/internal/jitter"
+	"github.com/ziruiya/snode/internal/nlog"
 )
 
 const ingestPath = "/api/v2/diagnostics/health/ingest"

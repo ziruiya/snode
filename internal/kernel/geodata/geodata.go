@@ -10,8 +10,8 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/ziruiya/xboard-node/internal/httpua"
-	"github.com/ziruiya/xboard-node/internal/nlog"
+	"github.com/ziruiya/snode/internal/httpua"
+	"github.com/ziruiya/snode/internal/nlog"
 )
 
 // F-N-13-09: downloads are pinned to a specific upstream release and

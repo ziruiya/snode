@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ziruiya/xboard-node/internal/config"
+	"github.com/ziruiya/snode/internal/config"
 )
 
 func relayTestClient(t *testing.T, handler http.HandlerFunc) (*Client, func()) {
